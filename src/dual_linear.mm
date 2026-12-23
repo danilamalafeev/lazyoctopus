@@ -1,0 +1,531 @@
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#import <MetalPerformanceShaders/MetalPerformanceShaders.h>
+
+#include "ternary/dual_linear.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <fstream>
+#include <sstream>
+#include <stdexcept>
+#include <unordered_map>
+#include <vector>
+
+namespace ternary {
+
+namespace {
+
+struct alignas(16) LinearParamsGPU {
+    uint32_t M;
+    uint32_t N;
+    uint32_t K;
+    uint32_t N_padded;
+    uint32_t K_padded;
+    uint32_t num_k_blocks;
+    uint32_t w2bit_row_u32_stride;
+    uint32_t pad0;
+};
+
+struct alignas(16) BwCeilingParamsGPU {
+    uint32_t num_vec4;
+    uint32_t pad0;
+    uint32_t pad1;
+    uint32_t pad2;
+};
+
+double median_of(std::vector<double>& v) {
+    if (v.empty()) return 0.0;
+    std::sort(v.begin(), v.end());
+    const std::size_t mid = v.size() / 2;
+    if (v.size() % 2 == 1) return v[mid];
+    return 0.5 * (v[mid - 1] + v[mid]);
+}
+
+} // namespace
+
+const char* kernel_kind_name(KernelKind kind) noexcept {
+    switch (kind) {
+        case KernelKind::AutoRoute:       return "dual_auto";
+        case KernelKind::Gemv2Bit:        return "gemv_2bit";
+        case KernelKind::GemvBase243Mul:  return "gemv_base243_mulshift";
+        case KernelKind::GemvBase243Lut:  return "gemv_base243_lut";
+        case KernelKind::GemvBase243Tmac: return "gemv_base243_tmac";
+        case KernelKind::Gemm2BitTiled:   return "gemm_2bit_tiled";
+        case KernelKind::GemmInt8Tiled:   return "gemm_int8_tiled";
+        case KernelKind::GemmFp16Ref:     return "gemm_fp16_ref";
+        case KernelKind::MpsFp16Ref:      return "mps_fp16_ref";
+    }
+    return "unknown";
+}
+
+// -----------------------------------------------------------------------------
+// MetalBuffer
+// -----------------------------------------------------------------------------
+MetalBuffer::~MetalBuffer() {
+    if (handle_ != nullptr) {
+        CFRelease(handle_);
+        handle_ = nullptr;
+    }
+}
+
+MetalBuffer::MetalBuffer(MetalBuffer&& other) noexcept
+    : handle_(other.handle_), cpu_ptr_(other.cpu_ptr_), size_bytes_(other.size_bytes_) {
+    other.handle_     = nullptr;
+    other.cpu_ptr_    = nullptr;
+    other.size_bytes_ = 0;
+}
+
+MetalBuffer& MetalBuffer::operator=(MetalBuffer&& other) noexcept {
+    if (this != &other) {
+        if (handle_ != nullptr) CFRelease(handle_);
+        handle_           = other.handle_;
+        cpu_ptr_          = other.cpu_ptr_;
+        size_bytes_       = other.size_bytes_;
+        other.handle_     = nullptr;
+        other.cpu_ptr_    = nullptr;
+        other.size_bytes_ = 0;
+    }
+    return *this;
+}
+
+BufferView MetalBuffer::view(std::size_t sub_offset, std::size_t sub_size) const noexcept {
+    BufferView v;
+    v.mtl_buffer = handle_;
+    v.offset     = sub_offset;
+    v.size_bytes = (sub_size == 0 && sub_offset <= size_bytes_) ? (size_bytes_ - sub_offset) : sub_size;
+    v.cpu_ptr    = (cpu_ptr_ != nullptr) ? static_cast<uint8_t*>(cpu_ptr_) + sub_offset : nullptr;
+    return v;
+}
+
+// -----------------------------------------------------------------------------
+// MetalContext
+// -----------------------------------------------------------------------------
+struct MetalContext::Impl {
+    id<MTLDevice>       device           = nil;
+    id<MTLCommandQueue> queue            = nil;
+    id<MTLLibrary>      library          = nil;
+    bool                offline_metallib = false;
+    std::unordered_map<std::string, id<MTLComputePipelineState>> pipelines;
+
+    id<MTLComputePipelineState> pipeline(const char* name) {
+        auto it = pipelines.find(name);
+        if (it != pipelines.end()) return it->second;
+
+        NSString* ns_name = [NSString stringWithUTF8String:name];
+        id<MTLFunction> fn = [library newFunctionWithName:ns_name];
+        if (!fn) {
+            throw std::runtime_error(std::string("Metal function not found in library: ") + name);
+        }
+        NSError* err = nil;
+        id<MTLComputePipelineState> pso = [device newComputePipelineStateWithFunction:fn error:&err];
+        if (!pso) {
+            std::string msg = err ? [[err localizedDescription] UTF8String] : "unknown error";
+            throw std::runtime_error(std::string("Failed creating pipeline for ") + name + ": " + msg);
+        }
+        pipelines.emplace(name, pso);
+        return pso;
+    }
+};
+
+MetalContext::MetalContext() : impl_(std::make_unique<Impl>()) {
+    @autoreleasepool {
+        impl_->device = MTLCreateSystemDefaultDevice();
+        if (!impl_->device) {
+            throw std::runtime_error("MTLCreateSystemDefaultDevice returned nil (no Metal GPU)");
+        }
+        impl_->queue = [impl_->device newCommandQueue];
+        if (!impl_->queue) {
+            throw std::runtime_error("Failed to create MTLCommandQueue");
+        }
+
+        NSError* err = nil;
+#ifdef TERNARY_METALLIB_PATH
+        NSString* lib_path = [NSString stringWithUTF8String:TERNARY_METALLIB_PATH];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:lib_path]) {
+            NSURL* url = [NSURL fileURLWithPath:lib_path];
+            impl_->library = [impl_->device newLibraryWithURL:url error:&err];
+            if (impl_->library) {
+                impl_->offline_metallib = true;
+            }
+        }
+#endif
+        if (!impl_->library) {
+            std::ifstream ifs(TERNARY_METAL_SRC_PATH);
+            if (!ifs) {
+                throw std::runtime_error(std::string("Cannot open shader source: ") + TERNARY_METAL_SRC_PATH);
+            }
+            std::stringstream ss;
+            ss << ifs.rdbuf();
+            const std::string src_str = ss.str();
+
+            MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+            if (@available(macOS 15.0, *)) {
+                opts.mathMode = MTLMathModeFast;
+            }
+            opts.languageVersion = MTLLanguageVersion3_1;
+
+            NSString* ns_src = [NSString stringWithUTF8String:src_str.c_str()];
+            err = nil;
+            impl_->library = [impl_->device newLibraryWithSource:ns_src options:opts error:&err];
+            if (!impl_->library) {
+                std::string msg = err ? [[err localizedDescription] UTF8String] : "unknown compile error";
+                throw std::runtime_error("Metal runtime shader compile failed:\n" + msg);
+            }
+            impl_->offline_metallib = false;
+        }
+    }
+}
+
+MetalContext::~MetalContext() = default;
+
+std::string MetalContext::device_name() const {
+    return std::string([[impl_->device name] UTF8String]);
+}
+
+bool MetalContext::using_offline_metallib() const noexcept {
+    return impl_->offline_metallib;
+}
+
+MetalBuffer MetalContext::allocate_buffer(std::size_t size_bytes, const void* init_data) {
+    const std::size_t aligned_bytes = std::max<std::size_t>(16, align_up(size_bytes, 16));
+    id<MTLBuffer> buf = [impl_->device newBufferWithLength:aligned_bytes
+                                                   options:MTLResourceStorageModeShared];
+    if (!buf) {
+        throw std::runtime_error("Failed to allocate MTLBuffer of size " + std::to_string(aligned_bytes));
+    }
+    void* ptr = [buf contents];
+    if (init_data != nullptr && size_bytes > 0) {
+        std::memcpy(ptr, init_data, size_bytes);
+        if (aligned_bytes > size_bytes) {
+            std::memset(static_cast<uint8_t*>(ptr) + size_bytes, 0, aligned_bytes - size_bytes);
+        }
+    } else {
+        // Touch/zero pages upfront so page faults never pollute GPU timing
+        std::memset(ptr, 0, aligned_bytes);
+    }
+
+    MetalBuffer out;
+    out.handle_     = const_cast<void*>(CFBridgingRetain(buf));
+    out.cpu_ptr_    = ptr;
+    out.size_bytes_ = size_bytes;
+    return out;
+}
+
+double MetalContext::measure_bandwidth_ceiling_gbps(
+    std::size_t buffer_bytes,
+    int         warmup_runs,
+    int         timed_runs
+) {
+    const std::size_t aligned = align_up(buffer_bytes, 32768);
+    MetalBuffer src  = allocate_buffer(aligned);
+    // Fill non-trivial pattern across pages
+    uint64_t* p64 = static_cast<uint64_t*>(src.data());
+    const std::size_t n64 = aligned / sizeof(uint64_t);
+    for (std::size_t i = 0; i < n64; i += 512) {
+        p64[i] = 0x9E3779B97F4A7C15ULL ^ i;
+    }
+    const uint32_t num_vec4 = static_cast<uint32_t>(aligned / 16);
+    const uint32_t num_tgs  = (num_vec4 + 2047u) / 2048u;
+    MetalBuffer sink = allocate_buffer(static_cast<std::size_t>(num_tgs) * sizeof(uint32_t));
+
+    BwCeilingParamsGPU params{num_vec4, 0, 0, 0};
+    id<MTLComputePipelineState> pso = impl_->pipeline("bw_read_ceiling");
+    id<MTLBuffer> mtl_src  = (__bridge id<MTLBuffer>)src.view().mtl_buffer;
+    id<MTLBuffer> mtl_sink = (__bridge id<MTLBuffer>)sink.view().mtl_buffer;
+
+    auto run_once = [&]() -> double {
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:mtl_src  offset:0 atIndex:0];
+            [enc setBuffer:mtl_sink offset:0 atIndex:1];
+            [enc setBytes:&params length:sizeof(params) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(num_tgs, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            return ([cb GPUEndTime] - [cb GPUStartTime]);
+        }
+    };
+
+    for (int i = 0; i < warmup_runs; ++i) (void)run_once();
+    std::vector<double> secs;
+    secs.reserve(timed_runs);
+    for (int i = 0; i < timed_runs; ++i) secs.push_back(run_once());
+
+    const double med_s = median_of(secs);
+    return (static_cast<double>(aligned) / 1e9) / med_s;
+}
+
+// -----------------------------------------------------------------------------
+// DualTernaryLinear
+// -----------------------------------------------------------------------------
+DualTernaryLinear::DualTernaryLinear(
+    MetalContext&        ctx,
+    const PackedWeights& packed,
+    PrefillLayout        prefill_layout,
+    std::size_t          m_crossover,
+    KernelKind           decode_kernel
+)
+    : ctx_(&ctx),
+      N_(packed.N),
+      K_(packed.K),
+      N_padded_(packed.N_padded),
+      K_padded_(packed.K_padded),
+      num_k_blocks_(packed.num_k_blocks),
+      w2bit_row_u32_(packed.w_2bit_row_u32_stride),
+      m_crossover_(m_crossover),
+      prefill_layout_(prefill_layout),
+      decode_kernel_(decode_kernel) {
+    w_base243_buf_     = ctx.allocate_buffer(packed.w_base243.size(), packed.w_base243.data());
+    w_2bit_decode_buf_ = ctx.allocate_buffer(packed.w_2bit_decode.size() * sizeof(uint32_t), packed.w_2bit_decode.data());
+    scales_decode_buf_ = ctx.allocate_buffer(packed.scales_decode.size() * sizeof(uint16_t), packed.scales_decode.data());
+    w_2bit_prefill_buf_= ctx.allocate_buffer(packed.w_2bit_prefill.size() * sizeof(uint32_t), packed.w_2bit_prefill.data());
+    w_int8_prefill_buf_= ctx.allocate_buffer(packed.w_int8_prefill.size(), packed.w_int8_prefill.data());
+    scales_prefill_buf_= ctx.allocate_buffer(packed.scales_prefill.size() * sizeof(uint16_t), packed.scales_prefill.data());
+}
+
+void DualTernaryLinear::init_fp16_reference(const int8_t* W_trits, const uint16_t* scales_fp16) {
+    std::vector<uint16_t> w_fp16(N_padded_ * K_padded_, 0);
+    for (std::size_t n = 0; n < N_; ++n) {
+        for (std::size_t k = 0; k < K_; ++k) {
+            const float s = fp16_to_float(scales_fp16[n * num_k_blocks_ + (k / kScaleBlockSize)]);
+            const float v = static_cast<float>(W_trits[n * K_ + k]) * s;
+            w_fp16[n * K_padded_ + k] = float_to_fp16(v);
+        }
+    }
+    w_fp16_ref_buf_ = ctx_->allocate_buffer(w_fp16.size() * sizeof(uint16_t), w_fp16.data());
+}
+
+std::size_t DualTernaryLinear::active_weight_bytes(KernelKind kind, std::size_t M) const noexcept {
+    if (kind == KernelKind::AutoRoute) {
+        kind = (M < m_crossover_)
+                   ? decode_kernel_
+                   : (prefill_layout_ == PrefillLayout::TwoBit ? KernelKind::Gemm2BitTiled : KernelKind::GemmInt8Tiled);
+    }
+    const std::size_t scale_bytes = N_ * num_k_blocks_ * sizeof(uint16_t);
+    switch (kind) {
+        case KernelKind::Gemv2Bit:
+        case KernelKind::Gemm2BitTiled:   return (N_ * K_padded_) / 4 + scale_bytes;
+        case KernelKind::GemvBase243Mul:
+        case KernelKind::GemvBase243Lut:
+        case KernelKind::GemvBase243Tmac: return (N_ * K_padded_) / 5 + scale_bytes;
+        case KernelKind::GemmInt8Tiled:   return (N_ * K_padded_) + scale_bytes;
+        case KernelKind::GemmFp16Ref:
+        case KernelKind::MpsFp16Ref:      return (N_ * K_padded_) * sizeof(uint16_t);
+        case KernelKind::AutoRoute:       break;
+    }
+    return 0;
+}
+
+void DualTernaryLinear::encode(
+    void*             compute_encoder,
+    const BufferView& X,
+    const BufferView& Y,
+    std::size_t       M,
+    KernelKind        override_kind
+) const {
+    KernelKind kind = override_kind;
+    if (kind == KernelKind::AutoRoute) {
+        kind = (M < m_crossover_)
+                   ? decode_kernel_
+                   : (prefill_layout_ == PrefillLayout::TwoBit ? KernelKind::Gemm2BitTiled : KernelKind::GemmInt8Tiled);
+    }
+
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)compute_encoder;
+    id<MTLComputePipelineState> pso  = ctx_->impl()->pipeline(kernel_kind_name(kind));
+
+    BufferView W_view;
+    BufferView S_view = scales_decode_buf_.view();
+    MTLSize grid{};
+    MTLSize tg = MTLSizeMake(128, 1, 1);
+
+    switch (kind) {
+        case KernelKind::Gemv2Bit:
+            W_view = w_2bit_decode_buf_.view();
+            grid   = MTLSizeMake((N_padded_ + 15) / 16, (M + 7) / 8, 1);
+            break;
+        case KernelKind::GemvBase243Mul:
+        case KernelKind::GemvBase243Lut:
+            W_view = w_base243_buf_.view();
+            grid   = MTLSizeMake((N_padded_ + 15) / 16, (M + 7) / 8, 1);
+            break;
+        case KernelKind::GemvBase243Tmac:
+            W_view = w_base243_buf_.view();
+            grid   = MTLSizeMake((N_padded_ + 127) / 128, M, 1);
+            break;
+        case KernelKind::Gemm2BitTiled:
+            W_view = w_2bit_prefill_buf_.view();
+            S_view = scales_prefill_buf_.view();
+            grid   = MTLSizeMake((N_padded_ + 63) / 64, (M + 63) / 64, 1);
+            tg     = MTLSizeMake(256, 1, 1);
+            break;
+        case KernelKind::GemmInt8Tiled:
+            W_view = w_int8_prefill_buf_.view();
+            S_view = scales_prefill_buf_.view();
+            grid   = MTLSizeMake((N_padded_ + 63) / 64, (M + 63) / 64, 1);
+            tg     = MTLSizeMake(256, 1, 1);
+            break;
+        case KernelKind::GemmFp16Ref:
+            if (!w_fp16_ref_buf_.valid()) {
+                throw std::runtime_error("gemm_fp16_ref requested before init_fp16_reference()");
+            }
+            W_view = w_fp16_ref_buf_.view();
+            S_view = scales_prefill_buf_.view();
+            grid   = MTLSizeMake((N_padded_ + 63) / 64, (M + 63) / 64, 1);
+            tg     = MTLSizeMake(256, 1, 1);
+            break;
+        case KernelKind::MpsFp16Ref:
+            throw std::runtime_error("MpsFp16Ref requires encode_mps_fp16() / forward(), not compute encoder");
+        case KernelKind::AutoRoute:
+            break;
+    }
+
+    LinearParamsGPU params{
+        static_cast<uint32_t>(M),
+        static_cast<uint32_t>(N_),
+        static_cast<uint32_t>(K_),
+        static_cast<uint32_t>(N_padded_),
+        static_cast<uint32_t>(K_padded_),
+        static_cast<uint32_t>(num_k_blocks_),
+        static_cast<uint32_t>(w2bit_row_u32_),
+        0u
+    };
+
+    [enc setComputePipelineState:pso];
+    [enc setBuffer:(__bridge id<MTLBuffer>)X.mtl_buffer      offset:X.offset      atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)W_view.mtl_buffer offset:W_view.offset atIndex:1];
+    [enc setBuffer:(__bridge id<MTLBuffer>)S_view.mtl_buffer offset:S_view.offset atIndex:2];
+    [enc setBuffer:(__bridge id<MTLBuffer>)Y.mtl_buffer      offset:Y.offset      atIndex:3];
+    [enc setBytes:&params length:sizeof(params) atIndex:4];
+    [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+}
+
+void DualTernaryLinear::encode_mps_fp16(
+    void*             command_buffer,
+    const BufferView& X,
+    const BufferView& Y,
+    std::size_t       M
+) const {
+    if (!w_fp16_ref_buf_.valid()) {
+        throw std::runtime_error("mps_fp16_ref requested before init_fp16_reference()");
+    }
+    id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)command_buffer;
+    id<MTLBuffer> buf_x = (__bridge id<MTLBuffer>)X.mtl_buffer;
+    id<MTLBuffer> buf_w = (__bridge id<MTLBuffer>)w_fp16_ref_buf_.view().mtl_buffer;
+    id<MTLBuffer> buf_y = (__bridge id<MTLBuffer>)Y.mtl_buffer;
+
+    MPSMatrixDescriptor* desc_x = [MPSMatrixDescriptor
+        matrixDescriptorWithRows:M columns:K_ rowBytes:K_ * sizeof(uint16_t) dataType:MPSDataTypeFloat16];
+    MPSMatrixDescriptor* desc_w = [MPSMatrixDescriptor
+        matrixDescriptorWithRows:N_ columns:K_ rowBytes:K_padded_ * sizeof(uint16_t) dataType:MPSDataTypeFloat16];
+    MPSMatrixDescriptor* desc_y = [MPSMatrixDescriptor
+        matrixDescriptorWithRows:M columns:N_ rowBytes:N_ * sizeof(uint16_t) dataType:MPSDataTypeFloat16];
+
+    MPSMatrix* mat_x = [[MPSMatrix alloc] initWithBuffer:buf_x offset:X.offset descriptor:desc_x];
+    MPSMatrix* mat_w = [[MPSMatrix alloc] initWithBuffer:buf_w offset:0 descriptor:desc_w];
+    MPSMatrix* mat_y = [[MPSMatrix alloc] initWithBuffer:buf_y offset:Y.offset descriptor:desc_y];
+
+    MPSMatrixMultiplication* mm = [[MPSMatrixMultiplication alloc]
+        initWithDevice:ctx_->impl()->device
+         transposeLeft:NO
+        transposeRight:YES
+            resultRows:M
+         resultColumns:N_
+       interiorColumns:K_
+                 alpha:1.0
+                  beta:0.0];
+    [mm encodeToCommandBuffer:cb leftMatrix:mat_x rightMatrix:mat_w resultMatrix:mat_y];
+}
+
+void DualTernaryLinear::forward(
+    const BufferView& X,
+    const BufferView& Y,
+    std::size_t       M,
+    KernelKind        override_kind
+) const {
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = [ctx_->impl()->queue commandBuffer];
+        if (override_kind == KernelKind::MpsFp16Ref) {
+            encode_mps_fp16((__bridge void*)cb, X, Y, M);
+        } else {
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            encode((__bridge void*)enc, X, Y, M, override_kind);
+            [enc endEncoding];
+        }
+        [cb commit];
+        [cb waitUntilCompleted];
+    }
+}
+
+double benchmark_kernel_batched_us(
+    MetalContext&                           ctx,
+    const std::vector<DualTernaryLinear*>&  layer_ring,
+    const BufferView&                       X,
+    const BufferView&                       Y,
+    std::size_t                             M,
+    KernelKind                              kind,
+    int                                     batch_count,
+    int                                     warmup_iters,
+    int                                     timed_iters
+) {
+    if (layer_ring.empty() || batch_count <= 0) return 0.0;
+    const std::size_t ring_n = layer_ring.size();
+
+    auto run_batch = [&]() -> double {
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = [ctx.impl()->queue commandBuffer];
+            if (kind == KernelKind::MpsFp16Ref) {
+                for (int b = 0; b < batch_count; ++b) {
+                    layer_ring[static_cast<std::size_t>(b) % ring_n]->encode_mps_fp16(
+                        (__bridge void*)cb, X, Y, M
+                    );
+                }
+            } else {
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                for (int b = 0; b < batch_count; ++b) {
+                    layer_ring[static_cast<std::size_t>(b) % ring_n]->encode(
+                        (__bridge void*)enc, X, Y, M, kind
+                    );
+                }
+                [enc endEncoding];
+            }
+            [cb commit];
+            [cb waitUntilCompleted];
+            const double elapsed_us = ([cb GPUEndTime] - [cb GPUStartTime]) * 1e6;
+            return elapsed_us / static_cast<double>(batch_count);
+        }
+    };
+
+    for (int i = 0; i < warmup_iters; ++i) (void)run_batch();
+    std::vector<double> samples;
+    samples.reserve(timed_iters);
+    for (int i = 0; i < timed_iters; ++i) samples.push_back(run_batch());
+    return median_of(samples);
+}
+
+std::size_t DualTernaryLinear::calibrate_crossover(std::size_t max_m) {
+    MetalBuffer X = ctx_->allocate_buffer(max_m * K_ * sizeof(uint16_t));
+    MetalBuffer Y = ctx_->allocate_buffer(max_m * N_ * sizeof(uint16_t));
+    const KernelKind prefill_k =
+        (prefill_layout_ == PrefillLayout::TwoBit) ? KernelKind::Gemm2BitTiled : KernelKind::GemmInt8Tiled;
+    std::vector<DualTernaryLinear*> single{this};
+
+    std::size_t best_crossover = max_m + 1;
+    for (std::size_t m = 1; m <= max_m; m *= 2) {
+        const double t_dec = benchmark_kernel_batched_us(*ctx_, single, X.view(), Y.view(), m, decode_kernel_, 20, 2, 5);
+        const double t_pre = benchmark_kernel_batched_us(*ctx_, single, X.view(), Y.view(), m, prefill_k,      20, 2, 5);
+        if (t_pre < t_dec) {
+            best_crossover = m;
+            break;
+        }
+    }
+    m_crossover_ = best_crossover;
+    return m_crossover_;
+}
+
+} // namespace ternary
