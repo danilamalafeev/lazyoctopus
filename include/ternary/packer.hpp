@@ -73,6 +73,10 @@ struct PackedWeights {
     std::vector<uint32_t> w_2bit_prefill;
     // Layout B2 (Prefill int8): pre-swizzled [N_tiles, K_tiles, 128 * 16] int8 (16 trits/thread)
     std::vector<int8_t>   w_int8_prefill;
+    // Layout B3 (Metal 4 MPP int4b_format): row-major [N_padded, K_padded / 2] (~4.10 bpw with scales)
+    std::vector<uint8_t>  w_int4_mpp;
+    // Layout B4 (Metal 4 MPP int8): row-major [N_padded, K_padded] (~8.10 bpw with scales)
+    std::vector<int8_t>   w_int8_mpp;
     // Scales for Prefill: [num_k_blocks, N_padded] contiguous along N
     std::vector<uint16_t> scales_prefill;
 };

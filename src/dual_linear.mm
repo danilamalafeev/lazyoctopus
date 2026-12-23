@@ -54,8 +54,11 @@ const char* kernel_kind_name(KernelKind kind) noexcept {
         case KernelKind::GemvBase243Tmac: return "gemv_base243_tmac";
         case KernelKind::Gemm2BitTiled:   return "gemm_2bit_tiled";
         case KernelKind::GemmInt8Tiled:   return "gemm_int8_tiled";
-        case KernelKind::GemmFp16Ref:     return "gemm_fp16_ref";
-        case KernelKind::MpsFp16Ref:      return "mps_fp16_ref";
+        case KernelKind::GemmFp16Ref:      return "gemm_fp16_ref";
+        case KernelKind::MpsFp16Ref:       return "mps_fp16_ref";
+        case KernelKind::GemmInt4Mpp:      return "gemm_int4_mpp";
+        case KernelKind::GemmInt8Mpp:      return "gemm_int8_mpp";
+        case KernelKind::GemmInt4MppPerCh: return "gemm_int4_mpp_perch";
     }
     return "unknown";
 }
@@ -106,6 +109,7 @@ struct MetalContext::Impl {
     id<MTLDevice>       device           = nil;
     id<MTLCommandQueue> queue            = nil;
     id<MTLLibrary>      library          = nil;
+    id<MTLLibrary>      mpp_library      = nil;
     bool                offline_metallib = false;
     std::unordered_map<std::string, id<MTLComputePipelineState>> pipelines;
 
@@ -115,6 +119,9 @@ struct MetalContext::Impl {
 
         NSString* ns_name = [NSString stringWithUTF8String:name];
         id<MTLFunction> fn = [library newFunctionWithName:ns_name];
+        if (!fn && mpp_library) {
+            fn = [mpp_library newFunctionWithName:ns_name];
+        }
         if (!fn) {
             throw std::runtime_error(std::string("Metal function not found in library: ") + name);
         }
@@ -175,6 +182,25 @@ MetalContext::MetalContext() : impl_(std::make_unique<Impl>()) {
             }
             impl_->offline_metallib = false;
         }
+
+#ifdef TERNARY_METAL_MPP_SRC_PATH
+        if (@available(macOS 27.0, *)) {
+            std::ifstream mpp_ifs(TERNARY_METAL_MPP_SRC_PATH);
+            if (mpp_ifs) {
+                std::stringstream mpp_ss;
+                mpp_ss << mpp_ifs.rdbuf();
+                const std::string mpp_src = mpp_ss.str();
+                MTLCompileOptions* mpp_opts = [[MTLCompileOptions alloc] init];
+                mpp_opts.languageVersion = MTLLanguageVersion4_1;
+                NSString* ns_mpp = [NSString stringWithUTF8String:mpp_src.c_str()];
+                NSError* mpp_err = nil;
+                impl_->mpp_library = [impl_->device newLibraryWithSource:ns_mpp options:mpp_opts error:&mpp_err];
+                if (!impl_->mpp_library && mpp_err) {
+                    NSLog(@"Metal 4.1 MPP shader compile warning: %@", [mpp_err localizedDescription]);
+                }
+            }
+        }
+#endif
     }
 }
 
@@ -186,6 +212,10 @@ std::string MetalContext::device_name() const {
 
 bool MetalContext::using_offline_metallib() const noexcept {
     return impl_->offline_metallib;
+}
+
+bool MetalContext::has_mpp_tensor_ops() const noexcept {
+    return impl_->mpp_library != nil;
 }
 
 MetalBuffer MetalContext::allocate_buffer(std::size_t size_bytes, const void* init_data) {
@@ -286,6 +316,8 @@ DualTernaryLinear::DualTernaryLinear(
     scales_decode_buf_ = ctx.allocate_buffer(packed.scales_decode.size() * sizeof(uint16_t), packed.scales_decode.data());
     w_2bit_prefill_buf_= ctx.allocate_buffer(packed.w_2bit_prefill.size() * sizeof(uint32_t), packed.w_2bit_prefill.data());
     w_int8_prefill_buf_= ctx.allocate_buffer(packed.w_int8_prefill.size(), packed.w_int8_prefill.data());
+    w_int4_mpp_buf_    = ctx.allocate_buffer(packed.w_int4_mpp.size(), packed.w_int4_mpp.data());
+    w_int8_mpp_buf_    = ctx.allocate_buffer(packed.w_int8_mpp.size(), packed.w_int8_mpp.data());
     scales_prefill_buf_= ctx.allocate_buffer(packed.scales_prefill.size() * sizeof(uint16_t), packed.scales_prefill.data());
 }
 
@@ -303,21 +335,28 @@ void DualTernaryLinear::init_fp16_reference(const int8_t* W_trits, const uint16_
 
 std::size_t DualTernaryLinear::active_weight_bytes(KernelKind kind, std::size_t M) const noexcept {
     if (kind == KernelKind::AutoRoute) {
-        kind = (M < m_crossover_)
-                   ? decode_kernel_
-                   : (prefill_layout_ == PrefillLayout::TwoBit ? KernelKind::Gemm2BitTiled : KernelKind::GemmInt8Tiled);
+        if (M < m_crossover_) {
+            kind = decode_kernel_;
+        } else if (prefill_layout_ == PrefillLayout::Int4Mpp) {
+            kind = KernelKind::GemmInt4Mpp;
+        } else {
+            kind = (prefill_layout_ == PrefillLayout::TwoBit) ? KernelKind::Gemm2BitTiled : KernelKind::GemmInt8Tiled;
+        }
     }
     const std::size_t scale_bytes = N_ * num_k_blocks_ * sizeof(uint16_t);
     switch (kind) {
         case KernelKind::Gemv2Bit:
-        case KernelKind::Gemm2BitTiled:   return (N_ * K_padded_) / 4 + scale_bytes;
+        case KernelKind::Gemm2BitTiled:    return (N_ * K_padded_) / 4 + scale_bytes;
         case KernelKind::GemvBase243Mul:
         case KernelKind::GemvBase243Lut:
-        case KernelKind::GemvBase243Tmac: return (N_ * K_padded_) / 5 + scale_bytes;
-        case KernelKind::GemmInt8Tiled:   return (N_ * K_padded_) + scale_bytes;
+        case KernelKind::GemvBase243Tmac:  return (N_ * K_padded_) / 5 + scale_bytes;
+        case KernelKind::GemmInt4Mpp:      return (N_ * K_padded_) / 2 + scale_bytes;
+        case KernelKind::GemmInt4MppPerCh: return (N_ * K_padded_) / 2 + N_ * sizeof(uint16_t);
+        case KernelKind::GemmInt8Tiled:
+        case KernelKind::GemmInt8Mpp:      return (N_ * K_padded_) + scale_bytes;
         case KernelKind::GemmFp16Ref:
-        case KernelKind::MpsFp16Ref:      return (N_ * K_padded_) * sizeof(uint16_t);
-        case KernelKind::AutoRoute:       break;
+        case KernelKind::MpsFp16Ref:       return (N_ * K_padded_) * sizeof(uint16_t);
+        case KernelKind::AutoRoute:        break;
     }
     return 0;
 }
@@ -331,9 +370,13 @@ void DualTernaryLinear::encode(
 ) const {
     KernelKind kind = override_kind;
     if (kind == KernelKind::AutoRoute) {
-        kind = (M < m_crossover_)
-                   ? decode_kernel_
-                   : (prefill_layout_ == PrefillLayout::TwoBit ? KernelKind::Gemm2BitTiled : KernelKind::GemmInt8Tiled);
+        if (M < m_crossover_) {
+            kind = decode_kernel_;
+        } else if (prefill_layout_ == PrefillLayout::Int4Mpp) {
+            kind = KernelKind::GemmInt4Mpp;
+        } else {
+            kind = (prefill_layout_ == PrefillLayout::TwoBit) ? KernelKind::Gemm2BitTiled : KernelKind::GemmInt8Tiled;
+        }
     }
 
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)compute_encoder;
@@ -378,6 +421,24 @@ void DualTernaryLinear::encode(
             S_view = scales_prefill_buf_.view();
             grid   = MTLSizeMake((N_padded_ + 63) / 64, (M + 63) / 64, 1);
             tg     = MTLSizeMake(256, 1, 1);
+            break;
+        case KernelKind::GemmInt4Mpp:
+            W_view = w_int4_mpp_buf_.view();
+            S_view = scales_prefill_buf_.view();
+            grid   = MTLSizeMake((N_ + 63) / 64, (M + 31) / 32, 1);
+            tg     = MTLSizeMake(128, 1, 1);
+            break;
+        case KernelKind::GemmInt8Mpp:
+            W_view = w_int8_mpp_buf_.view();
+            S_view = scales_prefill_buf_.view();
+            grid   = MTLSizeMake((N_ + 63) / 64, (M + 31) / 32, 1);
+            tg     = MTLSizeMake(128, 1, 1);
+            break;
+        case KernelKind::GemmInt4MppPerCh:
+            W_view = w_int4_mpp_buf_.view();
+            S_view = scales_prefill_buf_.view();
+            grid   = MTLSizeMake((N_ + 63) / 64, (M + 63) / 64, 1);
+            tg     = MTLSizeMake(128, 1, 1);
             break;
         case KernelKind::MpsFp16Ref:
             throw std::runtime_error("MpsFp16Ref requires encode_mps_fp16() / forward(), not compute encoder");
@@ -512,7 +573,8 @@ std::size_t DualTernaryLinear::calibrate_crossover(std::size_t max_m) {
     MetalBuffer X = ctx_->allocate_buffer(max_m * K_ * sizeof(uint16_t));
     MetalBuffer Y = ctx_->allocate_buffer(max_m * N_ * sizeof(uint16_t));
     const KernelKind prefill_k =
-        (prefill_layout_ == PrefillLayout::TwoBit) ? KernelKind::Gemm2BitTiled : KernelKind::GemmInt8Tiled;
+        (prefill_layout_ == PrefillLayout::Int4Mpp) ? KernelKind::GemmInt4Mpp
+        : (prefill_layout_ == PrefillLayout::TwoBit ? KernelKind::Gemm2BitTiled : KernelKind::GemmInt8Tiled);
     std::vector<DualTernaryLinear*> single{this};
 
     std::size_t best_crossover = max_m + 1;

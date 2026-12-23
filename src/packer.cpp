@@ -238,6 +238,23 @@ PackedWeights pack_all_layouts(
         }
     }
 
+    // 4. Metal 4 MPP row-major int4b_format ([N_padded, K_padded/2]) & int8 ([N_padded, K_padded])
+    p.w_int4_mpp.assign(p.N_padded * (p.K_padded / 2), 0);
+    p.w_int8_mpp.assign(p.N_padded * p.K_padded, 0);
+    for (std::size_t n = 0; n < N; ++n) {
+        const int8_t* w_row = W_trits + n * K;
+        uint8_t*      dst4  = p.w_int4_mpp.data() + n * (p.K_padded / 2);
+        int8_t*       dst8  = p.w_int8_mpp.data() + n * p.K_padded;
+        for (std::size_t k = 0; k < K; ++k) {
+            dst8[k] = w_row[k];
+        }
+        for (std::size_t k = 0; k < K; k += 2) {
+            const uint8_t lo = static_cast<uint8_t>(w_row[k]) & 0xFu;
+            const uint8_t hi = (k + 1 < K) ? (static_cast<uint8_t>(w_row[k + 1]) & 0xFu) : 0u;
+            dst4[k / 2] = static_cast<uint8_t>(lo | (hi << 4));
+        }
+    }
+
     return p;
 }
 

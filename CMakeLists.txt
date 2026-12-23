@@ -66,9 +66,12 @@ set_source_files_properties(src/dual_linear.mm PROPERTIES
     COMPILE_FLAGS "-fobjc-arc"
 )
 
+set(METAL_MPP_SRC "${CMAKE_CURRENT_SOURCE_DIR}/shaders/kernels_mpp.metal")
+
 target_compile_definitions(ternary_metal PUBLIC
     TERNARY_METALLIB_PATH="${METAL_LIB_OUT}"
     TERNARY_METAL_SRC_PATH="${METAL_SHADER_SRC}"
+    TERNARY_METAL_MPP_SRC_PATH="${METAL_MPP_SRC}"
     TERNARY_HAS_OFFLINE_METALLIB=${TERNARY_HAS_OFFLINE_METALLIB}
 )
 

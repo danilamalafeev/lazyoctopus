@@ -10,8 +10,9 @@
 namespace ternary {
 
 enum class PrefillLayout : uint8_t {
-    TwoBit = 0, // Pre-swizzled 2-bit (~2.10 bpw)
-    Int8   = 1, // Pre-swizzled int8  (~8.10 bpw)
+    TwoBit  = 0, // Pre-swizzled 2-bit (~2.10 bpw, Metal 3.1)
+    Int8    = 1, // Pre-swizzled int8  (~8.10 bpw, Metal 3.1)
+    Int4Mpp = 2, // Row-major int4b_format (~4.10 bpw, Metal 4.1 MPP tensor_ops)
 };
 
 enum class KernelKind : uint8_t {
@@ -24,6 +25,9 @@ enum class KernelKind : uint8_t {
     GemmInt8Tiled   = 6,
     GemmFp16Ref     = 7,
     MpsFp16Ref      = 8,
+    GemmInt4Mpp     = 9,
+    GemmInt8Mpp     = 10,
+    GemmInt4MppPerCh= 11,
 };
 
 const char* kernel_kind_name(KernelKind kind) noexcept;
@@ -68,6 +72,7 @@ public:
 
     std::string device_name() const;
     bool        using_offline_metallib() const noexcept;
+    bool        has_mpp_tensor_ops() const noexcept;
 
     MetalBuffer allocate_buffer(std::size_t size_bytes, const void* init_data = nullptr);
 
@@ -156,6 +161,8 @@ private:
     MetalBuffer scales_decode_buf_;
     MetalBuffer w_2bit_prefill_buf_;
     MetalBuffer w_int8_prefill_buf_;
+    MetalBuffer w_int4_mpp_buf_;
+    MetalBuffer w_int8_mpp_buf_;
     MetalBuffer scales_prefill_buf_;
     MetalBuffer w_fp16_ref_buf_;
 };

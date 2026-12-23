@@ -61,7 +61,7 @@ bool verify_kernel(
 void run_verification(ternary::MetalContext& ctx) {
     using namespace ternary;
     std::printf("--- Kernel Verification vs CPU FP32 Reference ---\n");
-    const KernelKind all_kernels[] = {
+    std::vector<KernelKind> all_kernels = {
         KernelKind::Gemv2Bit,
         KernelKind::GemvBase243Mul,
         KernelKind::GemvBase243Lut,
@@ -71,6 +71,10 @@ void run_verification(ternary::MetalContext& ctx) {
         KernelKind::GemmFp16Ref,
         KernelKind::MpsFp16Ref
     };
+    if (ctx.has_mpp_tensor_ops()) {
+        all_kernels.push_back(KernelKind::GemmInt4Mpp);
+        all_kernels.push_back(KernelKind::GemmInt8Mpp);
+    }
 
     const std::pair<std::size_t, std::size_t> shapes[] = {
         {1005, 1000}, {1024, 1000}, {1024, 1024}, {4096, 14336}
@@ -107,7 +111,7 @@ void run_full_sweep(ternary::MetalContext& ctx, double bw_ceiling_gbps) {
         {5120, 17408},
     };
     const std::vector<std::size_t> ms = {1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024};
-    const KernelKind bench_kernels[] = {
+    std::vector<KernelKind> bench_kernels = {
         KernelKind::Gemv2Bit,
         KernelKind::GemvBase243Mul,
         KernelKind::GemvBase243Lut,
@@ -116,8 +120,16 @@ void run_full_sweep(ternary::MetalContext& ctx, double bw_ceiling_gbps) {
         KernelKind::GemmInt8Tiled,
         KernelKind::GemmFp16Ref,
         KernelKind::MpsFp16Ref,
-        KernelKind::AutoRoute
     };
+    if (ctx.has_mpp_tensor_ops()) {
+        bench_kernels.push_back(KernelKind::GemmInt4Mpp);
+        bench_kernels.push_back(KernelKind::GemmInt8Mpp);
+        bench_kernels.push_back(KernelKind::GemmInt4MppPerCh);
+    }
+    bench_kernels.push_back(KernelKind::AutoRoute);
+
+    const PrefillLayout auto_prefill =
+        ctx.has_mpp_tensor_ops() ? PrefillLayout::Int4Mpp : PrefillLayout::TwoBit;
 
     for (auto [N, K] : shapes) {
         const std::string shape_str = std::to_string(N) + "x" + std::to_string(K);
@@ -135,7 +147,7 @@ void run_full_sweep(ternary::MetalContext& ctx, double bw_ceiling_gbps) {
         pool.reserve(ring_slots);
         ring.reserve(ring_slots);
         for (int i = 0; i < ring_slots; ++i) {
-            pool.push_back(std::make_unique<DualTernaryLinear>(ctx, packed, PrefillLayout::TwoBit, 16, KernelKind::GemvBase243Lut));
+            pool.push_back(std::make_unique<DualTernaryLinear>(ctx, packed, auto_prefill, 16, KernelKind::GemvBase243Lut));
             pool.back()->init_fp16_reference(sw.trits.data(), sw.scales_fp16.data());
             ring.push_back(pool.back().get());
         }
@@ -163,8 +175,9 @@ void run_full_sweep(ternary::MetalContext& ctx, double bw_ceiling_gbps) {
                 const double sp     = (base_us > 0.0) ? (base_us / us) : 1.0;
 
                 if (k == KernelKind::Gemv2Bit || k == KernelKind::GemvBase243Lut ||
-                    k == KernelKind::Gemm2BitTiled || k == KernelKind::GemmInt8Tiled ||
-                    k == KernelKind::MpsFp16Ref || k == KernelKind::AutoRoute) {
+                    k == KernelKind::Gemm2BitTiled || k == KernelKind::GemmInt4Mpp ||
+                    k == KernelKind::GemmInt4MppPerCh || k == KernelKind::MpsFp16Ref ||
+                    k == KernelKind::AutoRoute) {
                     std::printf("  M=%-4zu | %-22s | %8.2f us | %6.1f GB/s | %6.2f TF/s | %4.2fx\n",
                                 M, kernel_kind_name(k), us, gbps, tflops, sp);
                 }
@@ -187,6 +200,8 @@ int main() {
         std::printf("Device           : %s\n", ctx.device_name().c_str());
         std::printf("Shader Pipeline  : %s\n",
                     ctx.using_offline_metallib() ? "Offline (.metallib)" : "Runtime compiled (-O3)");
+        std::printf("Metal 4.1 MPP    : %s\n",
+                    ctx.has_mpp_tensor_ops() ? "ENABLED (mpp::tensor_ops::matmul2d)" : "unavailable (Metal 3.1 fallback)");
         const double bw_1g = ctx.measure_bandwidth_ceiling_gbps(1024ULL * 1024ULL * 1024ULL, 3, 10);
         std::printf("DRAM Read Ceiling: %.2f GB/s (1024 MB)\n\n", bw_1g);
 
