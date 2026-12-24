@@ -39,8 +39,12 @@ except Exception as exc:  # pragma: no cover
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BIN = ROOT / "build/bonsai2_llm"
-MODEL = ROOT / "models/bonsai-2.5-27b.bq35"
-MTP = ROOT / "models/bonsai-2.5-27b-mtp.bm2"
+MODEL = pathlib.Path(os.environ.get("BONSAI_MODEL", str(ROOT / "models/bonsai-2.5-27b.bq35")))
+MTP = pathlib.Path(os.environ.get("BONSAI_MTP", str(ROOT / "models/bonsai-2.5-27b-mtp.bm2")))
+if not MODEL.is_absolute():
+    MODEL = (ROOT / MODEL).resolve()
+if not MTP.is_absolute():
+    MTP = (ROOT / MTP).resolve()
 DEFAULT_SNAP_GLOB = os.path.expanduser(
     "~/.cache/huggingface/hub/models--prism-ml--Ternary-Bonsai-2.5-27B-mlx-2bit/snapshots/*/tokenizer.json"
 )
@@ -183,6 +187,12 @@ def main() -> int:
     run_cmd_ok = BIN.exists() and MODEL.exists() and MTP.exists()
     if not run_cmd_ok:
         raise SystemExit(f"Missing binary/model: {BIN} / {MODEL} / {MTP}")
+    with open(MODEL, "rb") as mf:
+        model_magic = mf.read(8)
+    b243_model = (model_magic == b"BQ350002")
+    print(f"MODEL: {MODEL} ({model_magic.decode('ascii', 'replace')}) | BONSAI_MODEL/BONSAI_MTP override supported")
+    if b243_model:
+        print("NOTE: BQ350002 (v2) has no --prefill-fp16 path; FP16 NIAH/boundary checks are skipped (not counted as PASS).")
     print(f"HAYSTACK: {ROOT}")
 
     parts = []
@@ -217,9 +227,14 @@ def main() -> int:
         variants = [
             ("W8A8 Base", []),
             ("W8A8 MTP", ["--mtp", str(MTP), "--draft-k", "0"]),
-            ("FP16 Base", ["--prefill-fp16"]),
-            ("FP16 MTP", ["--prefill-fp16", "--mtp", str(MTP), "--draft-k", "0"]),
         ]
+        if b243_model:
+            print(f"NIAH P={P}: SKIP FP16 Base/FP16 MTP (--prefill-fp16 unsupported for BQ350002)")
+        else:
+            variants += [
+                ("FP16 Base", ["--prefill-fp16"]),
+                ("FP16 MTP", ["--prefill-fp16", "--mtp", str(MTP), "--draft-k", "0"]),
+            ]
         for name, extra in variants:
             args = [
                 "--model", str(MODEL), "--prompt-ids", ",".join(map(str, prompt_ids)),
@@ -259,10 +274,11 @@ def main() -> int:
         assert len(prompt_ids) == P
         variants = [
             ("default", []),
-            ("fp16", ["--prefill-fp16"]),
             ("chunk512", ["--prefill-chunk", "512"]),
             ("chunk0", ["--prefill-chunk", "0"]),
         ]
+        if not b243_model:
+            variants.insert(1, ("fp16", ["--prefill-fp16"]))
         runs = {}
         for name, extra in variants:
             args = [
@@ -274,26 +290,39 @@ def main() -> int:
             m = metrics_text(tok, r["tokens"], text) if r["tokens"] else {}
             coherent = bool(r["tokens"]) and coherence_ok(m)
             runs[name] = {"r": r, "text": text, "m": m, "coherent": coherent}
-        d, f, c5, c0 = runs["default"], runs["fp16"], runs["chunk512"], runs["chunk0"]
-        m_df, n_df, div_df = exact_match(d["r"]["tokens"], f["r"]["tokens"])
+        d, c5, c0 = runs["default"], runs["chunk512"], runs["chunk0"]
         chunk_exact = d["r"]["tokens"] == c5["r"]["tokens"] == c0["r"]["tokens"]
         no_crash = all(x["r"]["rc"] == 0 and not x["r"]["timeout"] for x in runs.values())
         rss_vals = [x["r"]["rss_gb"] for x in runs.values() if x["r"]["rss_gb"]]
         rss_clean = bool(rss_vals) and max(rss_vals) < 12.0
         ok = no_crash and chunk_exact and rss_clean and all(x["coherent"] for x in runs.values())
-        status = "PASS" if ok else "FAIL"
-        print(
-            f"BOUNDARY P={P}: {status} | W8A8-vs-FP16 greedy={m_df}/{n_df} first_diff={div_df} | "
-            f"chunk512-vs-0 exact={chunk_exact} | rss={[round(v,2) for v in rss_vals]}GB"
-        )
-        print(f"  default snippet: {d['text'].strip()[:160]!r}")
-        if d["text"] != f["text"]:
-            print(f"  fp16 snippet:    {f['text'].strip()[:160]!r}")
-        overall.append((
-            "Boundary", f"P={P}", status,
-            f"W8A8-vs-FP16 {m_df}/{n_df}, chunk exact={chunk_exact}, "
-            f"RSS={[round(v,2) for v in rss_vals]}GB",
-        ))
+        if b243_model:
+            m_df, n_df, div_df = 0, 0, None
+            print(
+                f"BOUNDARY P={P}: {'PASS' if ok else 'FAIL'} | FP16 skipped (BQ350002 unsupported) | "
+                f"chunk512-vs-0 exact={chunk_exact} | rss={[round(v,2) for v in rss_vals]}GB"
+            )
+            print(f"  default snippet: {d['text'].strip()[:160]!r}")
+            overall.append((
+                "Boundary", f"P={P}", "PASS" if ok else "FAIL",
+                f"FP16 skipped (BQ350002), chunk exact={chunk_exact}, "
+                f"RSS={[round(v,2) for v in rss_vals]}GB",
+            ))
+        else:
+            f = runs["fp16"]
+            m_df, n_df, div_df = exact_match(d["r"]["tokens"], f["r"]["tokens"])
+            print(
+                f"BOUNDARY P={P}: {'PASS' if ok else 'FAIL'} | W8A8-vs-FP16 greedy={m_df}/{n_df} first_diff={div_df} | "
+                f"chunk512-vs-0 exact={chunk_exact} | rss={[round(v,2) for v in rss_vals]}GB"
+            )
+            print(f"  default snippet: {d['text'].strip()[:160]!r}")
+            if d["text"] != f["text"]:
+                print(f"  fp16 snippet:    {f['text'].strip()[:160]!r}")
+            overall.append((
+                "Boundary", f"P={P}", "PASS" if ok else "FAIL",
+                f"W8A8-vs-FP16 {m_df}/{n_df}, chunk exact={chunk_exact}, "
+                f"RSS={[round(v,2) for v in rss_vals]}GB",
+            ))
 
     # ------------------------------------------------------------------
     # 3. Long generation stability (--max-new 512)

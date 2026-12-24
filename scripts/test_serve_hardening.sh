@@ -541,17 +541,21 @@ PFX="$DIR/prefix_v2.bin"
 "$BIN" --model "$MODEL" --prompt-ids "$PREFIX_CSV" --max-new 1 --max-seq 256 \
   --save-prefix "$PFX" >"$DIR/save.out" 2>"$DIR/save.err" || { tail -n 10 "$DIR/save.err" >&2 || true; fail "--save-prefix failed"; }
 [ -s "$PFX" ] || fail "snapshot not created"
-python3 - "$PFX" <<'PY' || fail "snapshot v2 header invalid"
+python3 - "$PFX" "$MODEL" <<'PY' || fail "snapshot v2 header invalid"
 import struct, sys
 h = open(sys.argv[1], "rb").read(104)
 assert len(h) == 104, len(h)
 magic = h[:8]
 ver = struct.unpack_from("<I", h, 8)[0]
+fmt = struct.unpack_from("<I", h, 92)[0]
 fp = struct.unpack_from("<Q", h, 96)[0]
+mmagic = open(sys.argv[2], "rb").read(8)
+expect_fmt = 1 if mmagic == b"BQ350001" else (2 if mmagic == b"BQ350002" else 0)
 assert magic == b"B2PFX002", magic
 assert ver == 2, ver
+assert fmt == expect_fmt, (fmt, expect_fmt, mmagic)
 assert fp != 0, fp
-print(f"PASS: snapshot v2 header magic=B2PFX002 version=2 fingerprint={fp:016x} size={len(open(sys.argv[1],'rb').read())} bytes")
+print(f"PASS: snapshot v2 header magic=B2PFX002 version=2 model_format={fmt} ({mmagic.decode('ascii','replace')}) fingerprint={fp:016x} size={len(open(sys.argv[1],'rb').read())} bytes")
 PY
 
 # untampered load must restore
@@ -578,6 +582,91 @@ if [ "$RC_BAD" = "0" ]; then
 fi
 grep -qi "fingerprint mismatch" "$DIR/bad.err" || { tail -n 10 "$DIR/bad.err" >&2 || true; fail "tampered load missing clear fingerprint mismatch error"; }
 pass "tampered snapshot fingerprint byte rejected (rc=$RC_BAD, clear mismatch error)"
+
+# optional cross-format rejection: snapshot from this model loaded with ALT_MODEL (v1<->v2)
+if [ -n "${ALT_MODEL:-}" ] && [ -f "${ALT_MODEL:-}" ]; then
+  RC_X=0
+  "$BIN" --model "$ALT_MODEL" --prompt-ids "$FULL_CSV" --max-new 2 --max-seq 256 \
+    --load-prefix "$PFX" >"$DIR/cross.out" 2>"$DIR/cross.err" || RC_X=$?
+  if [ "$RC_X" = "0" ]; then
+    fail "cross-format snapshot accepted (rc=0) by ALT_MODEL=$ALT_MODEL"
+  fi
+  grep -qi "model format mismatch" "$DIR/cross.err" || { tail -n 10 "$DIR/cross.err" >&2 || true; fail "cross-format load missing clear model format mismatch error"; }
+  pass "cross-format snapshot rejected by ALT_MODEL (rc=$RC_X, model format mismatch)"
+else
+  echo "[test] ALT_MODEL not set; skipping cross-format snapshot rejection check"
+fi
+
+# G) Repeated identical --serve --mtp requests must be bit-deterministic (no state leak)
+MTP="${MTP:-$ROOT/models/bonsai-2.5-27b-mtp.bm2}"
+if [ -f "$MTP" ]; then
+python3 - "$ROOT" "$BIN" "$MODEL" "$MTP" <<'PY' || fail "repeated --serve --mtp determinism"
+import json, os, socket, subprocess, sys, time, urllib.request
+root, binp, model, mtp = sys.argv[1:5]
+prompt = [((i * 1103515245 + 12345) % 50000) + 100 for i in range(128)]
+s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
+proc = subprocess.Popen([binp, "--model", model, "--mtp", mtp, "--draft-k", "0",
+                         "--serve", str(port), "--max-seq", "1024", "--max-new", "64"],
+                        cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+try:
+    t0 = time.time()
+    while time.time() - t0 < 120:
+        if proc.poll() is not None:
+            raise RuntimeError(f"server exited rc={proc.returncode}")
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as r:
+                if r.status == 200: break
+        except Exception:
+            time.sleep(0.2)
+    def req_stream(max_tokens):
+        body = json.dumps({"model": "bonsai-2.5-27b", "stream": True, "max_tokens": max_tokens,
+                           "prompt_ids": prompt}).encode()
+        rq = (b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+              b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+        c = socket.create_connection(("127.0.0.1", port), timeout=120); c.settimeout(120)
+        c.sendall(rq); buf = b""; raw = b""
+        while True:
+            ch = c.recv(4096)
+            if not ch: break
+            raw += ch; buf += ch
+            if b"data: [DONE]" in raw: break
+        c.close()
+        toks = []
+        for ln in raw.split(b"\n"):
+            ln = ln.strip()
+            if ln.startswith(b"data: ") and ln != b"data: [DONE]":
+                try: ev = json.loads(ln[6:])
+                except Exception: continue
+                if ev.get("choices") and "token_id" in ev: toks.append(int(ev["token_id"]))
+        return toks
+    req_stream(4)  # warmup
+    t1 = req_stream(64); t2 = req_stream(64)
+    diff = next((i for i, (a, b) in enumerate(zip(t1, t2)) if a != b), None)
+    if t1 != t2 or len(t1) != 64:
+        print(f"REPEAT-MTP FAIL: len={len(t1)}/{len(t2)} first_diff={diff}")
+        print("t1:", ",".join(map(str, t1)))
+        print("t2:", ",".join(map(str, t2)))
+        sys.exit(1)
+    # CLI reference for the same prompt (adaptive MTP)
+    csv = ",".join(map(str, prompt))
+    p = subprocess.run([binp, "--model", model, "--mtp", mtp, "--draft-k", "0",
+                        "--prompt-ids", csv, "--max-new", "64", "--max-seq", "1024"],
+                       cwd=root, capture_output=True, text=True, timeout=180)
+    cli = [int(x) for x in p.stdout.strip().splitlines()[-1].split(",")] if p.returncode == 0 else []
+    if t1 != cli:
+        print(f"REPEAT-MTP CLI MISMATCH: server==cli {t1 == cli}")
+        print("srv:", ",".join(map(str, t1)))
+        print("cli:", ",".join(map(str, cli)))
+        sys.exit(1)
+    print(f"PASS: repeated --serve --mtp identical tokens ({len(t1)}) and == CLI adaptive MTP")
+finally:
+    proc.terminate()
+    try: proc.wait(timeout=5)
+    except Exception: proc.kill(); proc.wait()
+PY
+else
+  echo "[test] MTP file not found ($MTP); skipping repeated --serve --mtp determinism"
+fi
 
 echo "ALL HARDENING TESTS PASSED"
 exit 0

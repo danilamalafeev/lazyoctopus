@@ -2583,7 +2583,7 @@ inline void gemv_b243_row_m1(
             h = fma(half4(hi0, lo1.x, lo1.y, lo1.z), x4[xbase + 31u], h);
         }
         const float sg = float(rowS[g]);
-        acc += ((float(h.x + h.y) + float(h.z + h.w)) - GS[g]) * sg;
+        acc += gemv_g128_group_term(h, GS[g], sg);
     }
     acc += simd_shuffle_xor(acc, 4u); acc += simd_shuffle_xor(acc, 2u); acc += simd_shuffle_xor(acc, 1u);
     if (sl == 0u) Y[row] = half(acc);
@@ -2803,10 +2803,10 @@ inline void gemv_b243_row_mt(
                 B243_MT_APPLY(wt1, xbase + 31u)
             }
             const float sg = float(rowS[g]);
-            if (MT >= 1u) a0 += ((float(h0.x + h0.y) + float(h0.z + h0.w)) - GS_blk[g]) * sg;
-            if (MT >= 2u) a1 += ((float(h1.x + h1.y) + float(h1.z + h1.w)) - GS_blk[1u * ng + g]) * sg;
-            if (MT >= 3u) a2 += ((float(h2.x + h2.y) + float(h2.z + h2.w)) - GS_blk[2u * ng + g]) * sg;
-            if (MT >= 4u) a3 += ((float(h3.x + h3.y) + float(h3.z + h3.w)) - GS_blk[3u * ng + g]) * sg;
+            if (MT >= 1u) a0 += gemv_g128_group_term(h0, GS_blk[g], sg);
+            if (MT >= 2u) a1 += gemv_g128_group_term(h1, GS_blk[1u * ng + g], sg);
+            if (MT >= 3u) a2 += gemv_g128_group_term(h2, GS_blk[2u * ng + g], sg);
+            if (MT >= 4u) a3 += gemv_g128_group_term(h3, GS_blk[3u * ng + g], sg);
         }
     }
     {

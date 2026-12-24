@@ -856,6 +856,12 @@ inline void q35_b243_int8row_mpp_impl(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         auto mA1s = tA.slice(int(g * 128u + 64u), m0);
         op.run(mA1s, tB1, acc);
+        // Next iteration refills BOTH B0/B1 (d0v/d1v) before its barrier; without
+        // this barrier a fast thread overwrites B1 while slower threads are still in
+        // op.run on tB1 (observed nondeterministic BQ350002 prefill in repeated
+        // --serve requests). The v1 double-buffer fills B0 first + barriers before
+        // filling B1, so it did not need this trailing barrier.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     auto out_h = op.template get_destination_cooperative_tensor<decltype(mA0), decltype(tB0), half>();
     #pragma clang loop unroll(full)

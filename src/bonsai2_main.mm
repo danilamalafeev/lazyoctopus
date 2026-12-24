@@ -842,11 +842,28 @@ struct PrefixHeader {
     uint32_t prefix_len;
     uint32_t max_seq;
     uint32_t conv_dim;
-    uint32_t reserved;
+    uint32_t model_format; // 0 = legacy v2 snapshot (fingerprint only), 1 = BQ350001, 2 = BQ350002
     uint64_t model_fingerprint; // FNV-1a 64 over model header/size/sampled weight bytes
 };
 #pragma pack(pop)
 static_assert(sizeof(PrefixHeader) == 104, "PrefixHeader must be 104 bytes");
+
+// Explicit model-format identity so BQ350001/v1 and BQ350002/v2 snapshots can never
+// silently cross-load even if headers/sample windows happened to collide. Stored in
+// the former `reserved` word: 0 keeps legacy B2PFX002 snapshots readable (they are
+// still guarded by the FNV-1a fingerprint over the BQ35 header + sampled weights).
+static uint32_t model_format_tag(const Bq35Header& hdr) {
+    if (std::memcmp(hdr.magic, "BQ350001", 8) == 0) return 1u;
+    if (std::memcmp(hdr.magic, "BQ350002", 8) == 0) return 2u;
+    return 0u;
+}
+static const char* model_format_name(uint32_t tag) {
+    switch (tag) {
+        case 1u: return "BQ350001";
+        case 2u: return "BQ350002";
+        default: return "unknown";
+    }
+}
 
 static void write_prefix_snapshot(const std::string& path, const Bq35Header& hdr,
                                   const std::vector<Q35Layer>& layers, const std::vector<uint8_t>& flags,
@@ -862,7 +879,8 @@ static void write_prefix_snapshot(const std::string& path, const Bq35Header& hdr
     ph.nk = hdr.nk; ph.nv = hdr.nv; ph.dk = hdr.dk; ph.dv = hdr.dv; ph.conv_k = hdr.conv_k;
     ph.vocab = hdr.vocab; ph.tie_emb = hdr.tie_emb; ph.had_block = hdr.had_block; ph.rotary_dim = hdr.rotary_dim;
     ph.eps = hdr.eps; ph.rope_theta = hdr.rope_theta;
-    ph.prefix_len = prefix_len; ph.max_seq = max_seq; ph.conv_dim = conv_dim; ph.reserved = 0u;
+    ph.prefix_len = prefix_len; ph.max_seq = max_seq; ph.conv_dim = conv_dim;
+    ph.model_format = model_format_tag(hdr);
     std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
     if (!ofs) throw std::runtime_error("Cannot open prefix snapshot for write: " + path);
     ofs.write(reinterpret_cast<const char*>(&ph), sizeof(ph));
@@ -921,9 +939,19 @@ static PrefixRestoreInfo load_prefix_snapshot(const std::string& path, const Bq3
         ph.nh != hdr.nh || ph.nkv != hdr.nkv || ph.hd != hdr.hd || ph.nk != hdr.nk || ph.nv != hdr.nv ||
         ph.dk != hdr.dk || ph.dv != hdr.dv || ph.conv_k != hdr.conv_k || ph.vocab != hdr.vocab ||
         ph.tie_emb != hdr.tie_emb || ph.had_block != hdr.had_block || ph.rotary_dim != hdr.rotary_dim ||
-        ph.conv_dim != conv_dim || ph.reserved != 0u ||
+        ph.conv_dim != conv_dim ||
         std::memcmp(&ph.eps, &hdr.eps, 4) != 0 || std::memcmp(&ph.rope_theta, &hdr.rope_theta, 4) != 0)
         throw std::runtime_error("Prefix snapshot model/shape mismatch");
+    const uint32_t cur_format = model_format_tag(hdr);
+    if (ph.model_format != 0u) {
+        if (ph.model_format > 2u)
+            throw std::runtime_error("Unsupported prefix snapshot model format tag " +
+                                     std::to_string(ph.model_format) + " (expected BQ350001 or BQ350002); regenerate with --save-prefix");
+        if (ph.model_format != cur_format)
+            throw std::runtime_error(std::string("Prefix snapshot model format mismatch (snapshot=") +
+                                     model_format_name(ph.model_format) + ", current=" + model_format_name(cur_format) +
+                                     "); v1/v2 snapshots are not interchangeable, regenerate with --save-prefix");
+    }
     if (ph.model_fingerprint != model_fp)
         throw std::runtime_error("Prefix snapshot model fingerprint mismatch (snapshot=" + hex64(ph.model_fingerprint) +
                                  ", current=" + hex64(model_fp) + "); snapshot was saved from a different model/checkpoint, regenerate with --save-prefix");
@@ -1944,6 +1972,10 @@ int main(int argc, char** argv) { @autoreleasepool {
         const double t0_s = load_now_s();
         double t_after_hdr_emb = t0_s, t_after_layers = t0_s, t_after_work = t0_s;
         g_load_fd = open(model_path.c_str(), O_RDONLY);
+        // Optional cold-vs-warm load measurement hook: bypass the unified buffer cache
+        // for parallel weight preads when BONSAI2_LOAD_NOCACHE is set (default off).
+        if (g_load_fd >= 0 && std::getenv("BONSAI2_LOAD_NOCACHE") != nullptr)
+            (void)fcntl(g_load_fd, F_NOCACHE, 1);
         std::ifstream ifs(model_path, std::ios::binary);
         if (!ifs) throw std::runtime_error("Cannot open " + model_path);
         Bq35Header hdr{};

@@ -269,6 +269,9 @@ def main() -> int:
     ap.add_argument("--out", type=pathlib.Path, default=DEFAULT_OUT)
     ap.add_argument("--binary", type=pathlib.Path, default=DEFAULT_BINARY)
     ap.add_argument("--model", type=pathlib.Path, default=DEFAULT_MODEL)
+    ap.add_argument("--baseline-model", type=pathlib.Path, default=None,
+                    help="optional model used for --prefill-fp16 baseline runs (default: --model); "
+                         "for BQ350002 (v2) pass the equivalent BQ350001 v1 model because v2 has no FP16 prefill path")
     ap.add_argument("--max-new", type=int, default=32)
     ap.add_argument("--max-seq", type=int, default=DEFAULT_MAX_SEQ)
     ap.add_argument("--only", default="", help="comma-separated prompt ids to run (default: all)")
@@ -279,6 +282,11 @@ def main() -> int:
     out_path = args.out if args.out.is_absolute() else (REPO_ROOT / args.out)
     binary = args.binary if args.binary.is_absolute() else (REPO_ROOT / args.binary)
     model = args.model if args.model.is_absolute() else (REPO_ROOT / args.model)
+    baseline_model = (args.baseline_model if args.baseline_model is not None else model)
+    if not baseline_model.is_absolute():
+        baseline_model = (REPO_ROOT / baseline_model)
+    if not baseline_model.exists():
+        raise SystemExit(f"Baseline model not found: {baseline_model}")
     if not prompts_path.exists():
         raise SystemExit(f"Prompts JSON not found: {prompts_path}")
     if not binary.exists():
@@ -300,6 +308,10 @@ def main() -> int:
         "timestamp": now_iso(),
         "binary": str(binary),
         "model": str(model),
+        "baseline_model": str(baseline_model),
+        "baseline_model_note": ("FP16 baseline uses --baseline-model (defaults to --model); "
+                                "pass the equivalent BQ350001 v1 model when auditing BQ350002 v2 "
+                                "because --prefill-fp16 is unsupported for BQ350002"),
         "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
         "prompts_json": str(prompts_path),
         "prompts_json_sha256": hashlib.sha256(prompts_path.read_bytes()).hexdigest(),
@@ -351,13 +363,13 @@ def main() -> int:
             # 1) final-token logits capture (max-new 1, full ps.lm logits + greedy argmax)
             run_w_log = run_engine(binary, model, ids, 1, args.max_seq, False, logits_w_path, args.timeout)
             lw = load_logits(logits_w_path, vocab)
-            run_f_log = run_engine(binary, model, ids, 1, args.max_seq, True, logits_f_path, args.timeout)
+            run_f_log = run_engine(binary, baseline_model, ids, 1, args.max_seq, True, logits_f_path, args.timeout)
             lf = load_logits(logits_f_path, vocab)
             lm = logits_metrics(lw, lf, vocab)
 
             # 2) default greedy 32-token runs (no --dump-logits -> unmodified default path)
             run_w_g = run_engine(binary, model, ids, args.max_new, args.max_seq, False, None, args.timeout)
-            run_f_g = run_engine(binary, model, ids, args.max_new, args.max_seq, True, None, args.timeout)
+            run_f_g = run_engine(binary, baseline_model, ids, args.max_new, args.max_seq, True, None, args.timeout)
             gr = greedy_compare(run_w_g["tokens"], run_f_g["tokens"], args.max_new)
 
             # Sanity: full-logits greedy argmax should match default anti-argmax first token.
