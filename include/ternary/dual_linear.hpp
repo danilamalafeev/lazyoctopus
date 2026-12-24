@@ -42,6 +42,8 @@ enum class KernelKind : uint8_t {
     Gemv2BitPerCh        = 15,
     Gemv2BitG128         = 16,
     GemmInt4MppG128      = 17,
+    Gemv2BitG128M        = 18, // compile-time-M specialized g128 GEMV (M=2..5 verify)
+    Gemv2BitG128MNoSx    = 19, // compile-time-M NOSX g128 GEMV using precomputed group sums
 };
 
 const char* kernel_kind_name(KernelKind kind) noexcept;
@@ -204,6 +206,14 @@ public:
         const BufferView& X,               // [1, K] FP16
         const BufferView& Y,               // [1, N] FP16
         const BufferView& grp_sum          // [K/128] FP32
+    ) const;
+
+    void encode_g128_m_nosx(
+        void*             compute_encoder, // id<MTLComputeCommandEncoder>
+        const BufferView& X,               // [M, K] FP16
+        const BufferView& Y,               // [M, N] FP16
+        const BufferView& grp_sum,         // [M, K/128] FP32
+        std::size_t       M                // 2..5
     ) const;
 
     void record_m1_icb(

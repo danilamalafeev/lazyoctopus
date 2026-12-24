@@ -98,6 +98,23 @@ inline void encode_rmsnorm(
     [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
+inline void encode_gs_g128(
+    id<MTLComputeCommandEncoder> enc,
+    MetalContext&                ctx,
+    const BufferView&            X,
+    const BufferView&            gs,
+    std::size_t                  M,
+    std::size_t                  K
+) {
+    BlockOpParamsGPU p{static_cast<uint32_t>(M), static_cast<uint32_t>(K), 0.0f, 0u};
+    const uint32_t ng = static_cast<uint32_t>(K >> 7);
+    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)ctx.get_pipeline("gs_g128_f16")];
+    [enc setBuffer:(__bridge id<MTLBuffer>)X.mtl_buffer offset:X.offset atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)gs.mtl_buffer offset:gs.offset atIndex:1];
+    [enc setBytes:&p length:sizeof(p) atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake(ng, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+}
+
 inline void encode_rmsnorm_quant_i8(
     id<MTLComputeCommandEncoder> enc,
     MetalContext&                ctx,
@@ -211,6 +228,8 @@ BlockWorkspace BlockWorkspace::allocate(MetalContext& ctx, const TransformerBloc
     ws.v_split      = ctx.allocate_buffer(M * cfg.kv_dim() * sizeof(uint16_t));
     ws.aux_buf      = ctx.allocate_buffer(256 * sizeof(float));
     ws.split_kv_buf = ctx.allocate_buffer(32 * 8 * 130 * sizeof(float));
+    const std::size_t gs_groups = std::max(max_d, cfg.q_dim()) / 128 + 2;
+    ws.gs_buf       = ctx.allocate_buffer(M * gs_groups * sizeof(float));
     return ws;
 }
 
@@ -316,6 +335,16 @@ void TernaryTransformerBlock::encode(
     const KernelKind lin_k  = is_prefill ? prefill_override : decode_override;
     const bool use_fused_i8 = fused_norm_quant && is_prefill &&
                               (lin_k == KernelKind::GemmW4A8MppPerCh || lin_k == KernelKind::GemmW8A8MppPerCh);
+    const bool use_m_nosx = (lin_k == KernelKind::Gemv2BitG128MNoSx);
+    auto enc_lin = [&](const DualTernaryLinear& proj, const BufferView& Xin, const BufferView& Yout, std::size_t Kdim) {
+        if (use_m_nosx) {
+            const BufferView gs = ws.gs_buf.view();
+            encode_gs_g128(enc, *ctx_, Xin, gs, M, Kdim);
+            proj.encode_g128_m_nosx(compute_encoder, Xin, Yout, gs, M);
+        } else {
+            proj.encode(compute_encoder, Xin, Yout, M, lin_k);
+        }
+    };
 
     // 1. Copy X -> Y on GPU so residual_add accumulates cleanly in-place (skipped when X == Y!)
     if (Y.mtl_buffer != X.mtl_buffer || Y.offset != X.offset) {
@@ -493,13 +522,13 @@ void TernaryTransformerBlock::encode(
         [enc setBuffer:(__bridge id<MTLBuffer>)ws.norm_out.view().mtl_buffer offset:ws.norm_out.view().offset atIndex:3];
         [enc setBytes:&fp_norm length:sizeof(fp_norm) atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        proj_qkv_.encode(compute_encoder, ws.norm_out.view(), ws.qkv_out.view(), M, lin_k);
+        enc_lin(proj_qkv_, ws.norm_out.view(), ws.qkv_out.view(), D);
     } else {
         if (pending_residual != nullptr) {
             encode_residual_add(enc, *ctx_, Y, *pending_residual, M * D);
         }
         encode_rmsnorm(enc, *ctx_, Y, attn_norm_buf_.view(), ws.norm_out.view(), M, D, cfg_.rms_norm_eps);
-        proj_qkv_.encode(compute_encoder, ws.norm_out.view(), ws.qkv_out.view(), M, lin_k);
+        enc_lin(proj_qkv_, ws.norm_out.view(), ws.qkv_out.view(), D);
     }
 
     // 3. Split fused QKV [M, qkv_dim] -> contiguous Q, K, V (zero-cost slice for M==1!)
@@ -614,10 +643,10 @@ void TernaryTransformerBlock::encode(
             proj_o_.encode_prequantized_i8(compute_encoder, ws.q_scratch_i8.view(), ws.q_scale_f16.view(), ws.proj_out.view(), M, lin_k);
         } else {
             encode_rmsnorm(enc, *ctx_, ws.attn_out.view(), attn_sub_norm_buf_.view(), ws.norm_out.view(), M, q_dim, cfg_.rms_norm_eps);
-            proj_o_.encode(compute_encoder, ws.norm_out.view(), ws.proj_out.view(), M, lin_k);
+            enc_lin(proj_o_, ws.norm_out.view(), ws.proj_out.view(), q_dim);
         }
     } else {
-        proj_o_.encode(compute_encoder, ws.attn_out.view(), ws.proj_out.view(), M, lin_k);
+        enc_lin(proj_o_, ws.attn_out.view(), ws.proj_out.view(), q_dim);
     }
 
     // 6. Fused residual_add(Y, proj_out) + FFN RMSNorm -> Gate+Up
@@ -645,11 +674,11 @@ void TernaryTransformerBlock::encode(
         [enc setBuffer:(__bridge id<MTLBuffer>)ws.norm_out.view().mtl_buffer offset:ws.norm_out.view().offset atIndex:3];
         [enc setBytes:&fp_norm length:sizeof(fp_norm) atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        proj_gate_up_.encode(compute_encoder, ws.norm_out.view(), ws.gate_up_out.view(), M, lin_k);
+        enc_lin(proj_gate_up_, ws.norm_out.view(), ws.gate_up_out.view(), D);
     } else {
         encode_residual_add(enc, *ctx_, Y, ws.proj_out.view(), M * D);
         encode_rmsnorm(enc, *ctx_, Y, ffn_norm_buf_.view(), ws.norm_out.view(), M, D, cfg_.rms_norm_eps);
-        proj_gate_up_.encode(compute_encoder, ws.norm_out.view(), ws.gate_up_out.view(), M, lin_k);
+        enc_lin(proj_gate_up_, ws.norm_out.view(), ws.gate_up_out.view(), D);
     }
 
     if (m1_fast_down) {
@@ -673,7 +702,7 @@ void TernaryTransformerBlock::encode(
         [enc setBuffer:(__bridge id<MTLBuffer>)ws.norm_out.view().mtl_buffer offset:0 atIndex:2];
         [enc setBytes:&fsp length:sizeof(fsp) atIndex:3];
         [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        proj_down_.encode(compute_encoder, ws.norm_out.view(), ws.proj_out.view(), M, lin_k);
+        enc_lin(proj_down_, ws.norm_out.view(), ws.proj_out.view(), D_ff);
     } else if (cfg_.has_subln) {
         // Also use FP32 fused activation+subnorm before quantizing for W4A8/W8A8!
         struct alignas(16) FfnSubGPU { uint32_t M, D_ff, act_mode; float eps; } fsp{
@@ -684,7 +713,7 @@ void TernaryTransformerBlock::encode(
         [enc setBuffer:(__bridge id<MTLBuffer>)ws.ffn_act_out.view().mtl_buffer offset:0 atIndex:2];
         [enc setBytes:&fsp length:sizeof(fsp) atIndex:3];
         [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        proj_down_.encode(compute_encoder, ws.ffn_act_out.view(), ws.proj_out.view(), M, lin_k);
+        enc_lin(proj_down_, ws.ffn_act_out.view(), ws.proj_out.view(), D_ff);
     } else {
         FfnParamsGPU fp{static_cast<uint32_t>(M), static_cast<uint32_t>(D_ff), static_cast<uint32_t>(cfg_.ffn_act), 0u};
         [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)pso_ffn_act_];
@@ -692,7 +721,7 @@ void TernaryTransformerBlock::encode(
         [enc setBuffer:(__bridge id<MTLBuffer>)ws.ffn_act_out.view().mtl_buffer offset:0 atIndex:1];
         [enc setBytes:&fp length:sizeof(fp) atIndex:2];
         [enc dispatchThreadgroups:MTLSizeMake((D_ff + 255) / 256, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        proj_down_.encode(compute_encoder, ws.ffn_act_out.view(), ws.proj_out.view(), M, lin_k);
+        enc_lin(proj_down_, ws.ffn_act_out.view(), ws.proj_out.view(), D_ff);
     }
     if (!skip_final_residual) {
         encode_residual_add(enc, *ctx_, Y, ws.proj_out.view(), M * D);

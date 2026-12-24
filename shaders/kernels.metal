@@ -1517,6 +1517,191 @@ kernel void gemv_2bit_g128(
 }
 
 // -----------------------------------------------------------------------------
+// Specialized compile-time-M multi-row g128 GEMV (M=2..5 verify path).
+// Same arithmetic order as gemv_2bit_g128 MT branch, but unused m branches and
+// per-row address multiplies are gone (hoisted row pointers, exact template MT).
+// -----------------------------------------------------------------------------
+template <uint MT, bool WIDE = false>
+inline void gemv_2bit_g128_mt_impl(
+    device const half*     X,
+    device const uint4*    W_row,
+    device const half*     S_row,
+    device half*           Y,
+    constant LinearParams& p,
+    uint                   row,
+    uint                   sub_lane
+) {
+    const uint num_g = p.K >> 7;
+    float acc[MT];
+    #pragma clang loop unroll(full)
+    for (uint m = 0u; m < MT; ++m) acc[m] = 0.0f;
+    if (row < p.N) {
+        device const half* xrow[MT];
+        #pragma clang loop unroll(full)
+        for (uint m = 0u; m < MT; ++m) xrow[m] = X + ulong(m) * ulong(p.K);
+        for (uint g = sub_lane; g < num_g; g += (WIDE ? 8u : 4u)) {
+            const uint4 r0 = W_row[g * 2u + 0u];
+            const uint4 r1 = W_row[g * 2u + 1u];
+            const float sg = float(S_row[g]);
+            half4 gsum[MT];
+            #pragma clang loop unroll(full)
+            for (uint m = 0u; m < MT; ++m) gsum[m] = half4(0.0h);
+            #pragma clang loop unroll(full)
+            for (uint half_i = 0u; half_i < 2u; ++half_i) {
+                const uint4 rr = (half_i == 0u) ? r0 : r1;
+                const uint k_off = g * 128u + half_i * 64u;
+                #pragma clang loop unroll(full)
+                for (uint c = 0u; c < 4u; ++c) {
+                    const uint u = rr[c];
+                    const half4 w0 = half4(as_type<uchar4>((u >> 0) & 0x03030303u)) - 1.0h;
+                    const half4 w1 = half4(as_type<uchar4>((u >> 2) & 0x03030303u)) - 1.0h;
+                    const half4 w2 = half4(as_type<uchar4>((u >> 4) & 0x03030303u)) - 1.0h;
+                    const half4 w3 = half4(as_type<uchar4>((u >> 6) & 0x03030303u)) - 1.0h;
+                    #pragma clang loop unroll(full)
+                    for (uint m = 0u; m < MT; ++m) {
+                        device const half4* xp = reinterpret_cast<device const half4*>(xrow[m] + k_off + c * 16u);
+                        gsum[m] = fma(w0, xp[0], gsum[m]);
+                        gsum[m] = fma(w1, xp[1], gsum[m]);
+                        gsum[m] = fma(w2, xp[2], gsum[m]);
+                        gsum[m] = fma(w3, xp[3], gsum[m]);
+                    }
+                }
+            }
+            #pragma clang loop unroll(full)
+            for (uint m = 0u; m < MT; ++m) {
+                acc[m] += (float(gsum[m].x + gsum[m].y) + float(gsum[m].z + gsum[m].w)) * sg;
+            }
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (uint m = 0u; m < MT; ++m) {
+        float v = acc[m];
+        if (WIDE) {
+            v += simd_shuffle_xor(v, 4u);
+            v += simd_shuffle_xor(v, 2u);
+            v += simd_shuffle_xor(v, 1u);
+        } else {
+            v += simd_shuffle_xor(v, 2u);
+            v += simd_shuffle_xor(v, 1u);
+        }
+        if (sub_lane == 0u && row < p.N) Y[ulong(m) * ulong(p.N) + row] = half(v);
+    }
+}
+
+#define DEF_G128_MT_KERNEL(NAME, MT)                                                        \
+kernel void NAME(                                                                           \
+    device const half*     X      [[buffer(0)]],                                            \
+    device const uint4*    W      [[buffer(1)]],                                            \
+    device const half*     scales [[buffer(2)]],                                            \
+    device half*           Y      [[buffer(3)]],                                            \
+    constant LinearParams& p      [[buffer(4)]],                                            \
+    uint                   sg_id  [[simdgroup_index_in_threadgroup]],                       \
+    uint                   lane   [[thread_index_in_simdgroup]],                            \
+    uint                   tg_id  [[threadgroup_position_in_grid]]                          \
+) {                                                                                         \
+    const uint row_in_sg = lane >> 2;                                                       \
+    const uint sub_lane  = lane & 3u;                                                       \
+    const uint row       = tg_id * 16u + sg_id * 8u + row_in_sg;                            \
+    const uint num_g     = p.K >> 7;                                                        \
+    device const uint4* W_row = W + ulong(row) * (num_g * 2u);                              \
+    device const half*  S_row = scales + ulong(row) * num_g;                                \
+    gemv_2bit_g128_mt_impl<MT>(X, W_row, S_row, Y, p, row, sub_lane);                       \
+}
+
+DEF_G128_MT_KERNEL(gemv_2bit_g128_mt2, 2u)
+DEF_G128_MT_KERNEL(gemv_2bit_g128_mt3, 3u)
+DEF_G128_MT_KERNEL(gemv_2bit_g128_mt5, 5u)
+#undef DEF_G128_MT_KERNEL
+
+// Multi-row NOSX g128 GEMV: raw 2-bit (0..3) accumulation then float (sum - GS) * scale,
+// matching gemv_2bit_g128_m1_nosx arithmetic per row (GS precomputed by gs_g128_f16).
+template <uint MT>
+inline void gemv_2bit_g128_m_nosx_impl(
+    device const half*     X,
+    device const uint4*    W_row,
+    device const half*     S_row,
+    device const float*    GS,
+    device half*           Y,
+    constant LinearParams& p,
+    uint                   row,
+    uint                   sub_lane
+) {
+    const uint ng = p.K >> 7;
+    float acc[MT];
+    #pragma clang loop unroll(full)
+    for (uint m = 0u; m < MT; ++m) acc[m] = 0.0f;
+    if (row < p.N) {
+        device const half* xrow[MT];
+        #pragma clang loop unroll(full)
+        for (uint m = 0u; m < MT; ++m) xrow[m] = X + (m * p.K);
+        for (uint g = sub_lane; g < ng; g += 4u) {
+            const uint4 r0 = W_row[g * 2u + 0u];
+            const uint4 r1 = W_row[g * 2u + 1u];
+            half4 h[MT];
+            #pragma clang loop unroll(full)
+            for (uint m = 0u; m < MT; ++m) h[m] = half4(0.0h);
+            #pragma clang loop unroll(full)
+            for (uint hi = 0u; hi < 2u; ++hi) {
+                const uint4 rr = (hi == 0u) ? r0 : r1;
+                const uint idx0 = g * 32u + hi * 16u;
+                #pragma clang loop unroll(full)
+                for (uint c = 0u; c < 4u; ++c) {
+                    const uint u = rr[c];
+                    #pragma clang loop unroll(full)
+                    for (uint j = 0u; j < 4u; ++j) {
+                        const half4 wm = half4(as_type<uchar4>((u >> (j * 2u)) & 0x03030303u));
+                        const uint off = (idx0 + c * 4u + j) * 4u;
+                        #pragma clang loop unroll(full)
+                        for (uint m = 0u; m < MT; ++m)
+                            h[m] = fma(wm, *reinterpret_cast<device const half4*>(xrow[m] + off), h[m]);
+                    }
+                }
+            }
+            const float sg = float(S_row[g]);
+            #pragma clang loop unroll(full)
+            for (uint m = 0u; m < MT; ++m) {
+                const float hs = float(h[m].x + h[m].y) + float(h[m].z + h[m].w);
+                acc[m] += (hs - GS[m * ng + g]) * sg;
+            }
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (uint m = 0u; m < MT; ++m) {
+        float v = acc[m];
+        v += simd_shuffle_xor(v, 2u);
+        v += simd_shuffle_xor(v, 1u);
+        if (sub_lane == 0u && row < p.N) Y[m * p.N + row] = half(v);
+    }
+}
+
+#define DEF_G128_M_NOSX_KERNEL(NAME, MT)                                                    \
+kernel void NAME(                                                                           \
+    device const half*     X      [[buffer(0)]],                                            \
+    device const uint4*    W      [[buffer(1)]],                                            \
+    device const half*     scales [[buffer(2)]],                                            \
+    device half*           Y      [[buffer(3)]],                                            \
+    device const float*    GS     [[buffer(4)]],                                            \
+    constant LinearParams& p      [[buffer(5)]],                                            \
+    uint                   sg_id  [[simdgroup_index_in_threadgroup]],                       \
+    uint                   lane   [[thread_index_in_simdgroup]],                            \
+    uint                   tg_id  [[threadgroup_position_in_grid]]                          \
+) {                                                                                         \
+    const uint row_in_sg = lane >> 2;                                                       \
+    const uint sub_lane  = lane & 3u;                                                       \
+    const uint row       = tg_id * 16u + sg_id * 8u + row_in_sg;                            \
+    const uint ng        = p.K >> 7;                                                        \
+    device const uint4* W_row = W + ulong(row) * (ng * 2u);                                 \
+    device const half*  S_row = scales + ulong(row) * ng;                                   \
+    gemv_2bit_g128_m_nosx_impl<MT>(X, W_row, S_row, GS, Y, p, row, sub_lane);               \
+}
+
+DEF_G128_M_NOSX_KERNEL(gemv_2bit_g128_m_nosx2, 2u)
+DEF_G128_M_NOSX_KERNEL(gemv_2bit_g128_m_nosx3, 3u)
+DEF_G128_M_NOSX_KERNEL(gemv_2bit_g128_m_nosx4, 4u)
+DEF_G128_M_NOSX_KERNEL(gemv_2bit_g128_m_nosx5, 5u)
+#undef DEF_G128_M_NOSX_KERNEL
+
+// -----------------------------------------------------------------------------
 // Stage 6: Zero-branch NOSX+ONEW g128 M=1 GEMV (SG=2, LR=4 -> 16 rows/TG, 64T)
 // Probe winner on Bonsai-4B: 204-249 GB/s (up to 2.6x faster than b_4_8 on QKV)
 // -----------------------------------------------------------------------------
