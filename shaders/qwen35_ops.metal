@@ -526,7 +526,7 @@ kernel void gdn_conv_silu_q35(
 }
 
 // 9. Fused Gated DeltaNet recurrent step + L2 normalize_qk + RMSNormGated(y, z)
-//    grid = (nv, 1, 1), tg = (128, 1, 1) (4 SG x 32 lanes; lane holds float4 of dk=128)
+//    grid = (nv, 1, 1), tg = (256, 1, 1) (8 SG x 32 lanes; lane holds float4 of dk=128)
 kernel void gdn_recurrent_norm_q35(
     device const half*     qkv_conv [[buffer(0)]], // [M, conv_dim]
     device const half*     z_buf    [[buffer(1)]], // [M, nv * dv]
@@ -561,7 +561,7 @@ kernel void gdn_recurrent_norm_q35(
     device const float4* Si = pool4 + ulong(s_in) * slot_st4 + hv_off4;
 
     threadgroup float y_tg[128];
-    threadgroup float sg_ss[4];
+    threadgroup float sg_ss[8];
 
     for (uint m = 0u; m < p.M; ++m) {
         const uint so_slot = (snap != 0u && m < 4u) ? s_out[m] : s_out[0];
@@ -581,7 +581,7 @@ kernel void gdn_recurrent_norm_q35(
 
         device const half* v_row = row + 2u * kd + hv * 128u;
         float my_y_ss = 0.0f;
-        for (uint r = sgid; r < 128u; r += 4u) {
+        for (uint r = sgid; r < 128u; r += 8u) {
             device const float4* si_r = Si + ulong(r) * 32u;
             device float4*       so_r = So + ulong(r) * 32u;
             float4 s = si_r[lane] * g;
@@ -594,10 +594,16 @@ kernel void gdn_recurrent_norm_q35(
         }
         if (lane == 0u) sg_ss[sgid] = my_y_ss;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        const float y_ir = rsqrt(((sg_ss[0] + sg_ss[1]) + (sg_ss[2] + sg_ss[3])) / 128.0f + p.eps);
-        const float yv = y_tg[tid] * y_ir * float(norm_w[tid]);
-        const float zv = float(z_buf[ulong(m) * vd + hv * 128u + tid]);
-        out[ulong(m) * vd + hv * 128u + tid] = half(yv * (zv / (1.0f + exp(-zv))));
+        if (tid < 128u) {
+            const float s0 = sg_ss[0] + sg_ss[4];
+            const float s1 = sg_ss[1] + sg_ss[5];
+            const float s2 = sg_ss[2] + sg_ss[6];
+            const float s3 = sg_ss[3] + sg_ss[7];
+            const float y_ir = rsqrt(((s0 + s1) + (s2 + s3)) / 128.0f + p.eps);
+            const float yv = y_tg[tid] * y_ir * float(norm_w[tid]);
+            const float zv = float(z_buf[ulong(m) * vd + hv * 128u + tid]);
+            out[ulong(m) * vd + hv * 128u + tid] = half(yv * (zv / (1.0f + exp(-zv))));
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         Si = So;
     }
