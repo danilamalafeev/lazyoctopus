@@ -132,8 +132,8 @@ static uint32_t sample_residual(const ProbDist& p, const ProbDist& q, std::mt199
 struct Q35Psos {
     id<MTLComputePipelineState> fwht, rms, fused_add_rms, dense_mv, swiglu, embed, q2_m1, q2_m2, q2_m3, q2_m4;
     id<MTLComputePipelineState> lm, lm_arg, arg_red, lm_top2, top2_red, lm2, lm3, lm4, arg_red_mt, q4, q4_m2, cat2;
-    id<MTLComputePipelineState> gdn_conv, gdn_rec, full_attn;
-    id<MTLComputePipelineState> q2_mpp32, q2_mpp64;
+    id<MTLComputePipelineState> gdn_conv, gdn_rec, full_attn, attn_kv, attn_prefill;
+    id<MTLComputePipelineState> q2_mpp32, q2_mpp64, q2_mpp128;
 };
 
 static id<MTLComputePipelineState> make_pso(id<MTLDevice> dev, id<MTLLibrary> lib, const char* nm) {
@@ -160,9 +160,11 @@ static void enc_q2(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MTLBuff
     const uint32_t ng = pr.K >> 7;
     if (M >= 8u && ps.q2_mpp32 != nil) {
         const bool use64 = (M > 48u && ps.q2_mpp64 != nil);
-        const uint32_t bm = use64 ? 64u : 32u;
+        const bool use128 = use64 && (M > 96u) && ps.q2_mpp128 != nil;
+        const uint32_t bm = use128 ? 128u : (use64 ? 64u : 32u);
+        id<MTLComputePipelineState> mpp_ps = use128 ? ps.q2_mpp128 : (use64 ? ps.q2_mpp64 : ps.q2_mpp32);
         Q35LinearParams lp{M, pr.N, pr.K, ng};
-        [e setComputePipelineState:(use64 ? ps.q2_mpp64 : ps.q2_mpp32)];
+        [e setComputePipelineState:mpp_ps];
         [e setBuffer:x offset:0 atIndex:0]; [e setBuffer:pr.w offset:0 atIndex:1];
         [e setBuffer:pr.s offset:0 atIndex:2]; [e setBuffer:y offset:0 atIndex:3];
         [e setBytes:&lp length:sizeof(lp) atIndex:4];
@@ -213,6 +215,24 @@ static void enc_q35_attn(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, cons
     [e setComputePipelineState:ps.full_attn];
     const uint32_t qkv_stride = hdr.nh * 512u + 2u * hdr.nkv * 256u;
     const uint32_t o_stride   = hdr.nh * 256u;
+    if (M >= 8u) {
+        Q35AttnParams ap{M, hdr.nh, hdr.nkv, hdr.hd, hdr.rotary_dim, pos, max_seq, 0u,
+                         hdr.eps, hdr.rope_theta, 1.0f / std::sqrt(float(hdr.hd)), 0.0f};
+        [e setComputePipelineState:ps.attn_kv];
+        [e setBuffer:qkv offset:0 atIndex:0];
+        [e setBuffer:ly.k_cache offset:0 atIndex:1]; [e setBuffer:ly.v_cache offset:0 atIndex:2];
+        [e setBuffer:ly.k_norm offset:0 atIndex:3];
+        [e setBytes:&ap length:sizeof(ap) atIndex:4];
+        [e dispatchThreadgroups:MTLSizeMake(hdr.nkv, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [e setComputePipelineState:ps.attn_prefill];
+        [e setBuffer:qkv offset:0 atIndex:0];
+        [e setBuffer:ly.k_cache offset:0 atIndex:1]; [e setBuffer:ly.v_cache offset:0 atIndex:2];
+        [e setBuffer:attn_out offset:0 atIndex:3];
+        [e setBuffer:ly.q_norm offset:0 atIndex:4]; [e setBuffer:ly.k_norm offset:0 atIndex:5];
+        [e setBytes:&ap length:sizeof(ap) atIndex:6];
+        [e dispatchThreadgroups:MTLSizeMake(hdr.nh, (M + 3u) / 4u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return;
+    }
     for (uint32_t m = 0; m < M; ++m) {
         Q35AttnParams ap{1u, hdr.nh, hdr.nkv, hdr.hd, hdr.rotary_dim, pos + m, max_seq, 0u,
                          hdr.eps, hdr.rope_theta, 1.0f / std::sqrt(float(hdr.hd)), 0.0f};
@@ -280,7 +300,8 @@ int main(int argc, char** argv) { @autoreleasepool {
             make_pso(dev, lib, "rmsnorm_concat2_f16_q35"),
             make_pso(dev, lib, "gdn_conv_silu_q35"), make_pso(dev, lib, "gdn_recurrent_norm_q35"),
             make_pso(dev, lib, "qwen35_full_attn"),
-            nil, nil,
+            make_pso(dev, lib, "qwen35_attn_kv_prolog"), make_pso(dev, lib, "qwen35_full_attn_prefill"),
+            nil, nil, nil,
         };
         {
             std::ifstream mfs("shaders/qwen35_mpp.metal");
@@ -293,6 +314,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                 if (mlib) {
                     ps.q2_mpp32 = make_pso(dev, mlib, "q35_g128_mpp_bm32");
                     ps.q2_mpp64 = make_pso(dev, mlib, "q35_g128_mpp_bm64");
+                    ps.q2_mpp128 = make_pso(dev, mlib, "q35_g128_mpp_bm128");
                 }
             }
         }
