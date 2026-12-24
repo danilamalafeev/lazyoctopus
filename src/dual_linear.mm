@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <sstream>
@@ -243,10 +244,21 @@ MetalContext::MetalContext() : impl_(std::make_unique<Impl>()) {
                 NSString* ns_mpp = [NSString stringWithUTF8String:mpp_src.c_str()];
                 NSError* mpp_err = nil;
                 impl_->mpp_library = [impl_->device newLibraryWithSource:ns_mpp options:mpp_opts error:&mpp_err];
-                if (!impl_->mpp_library && mpp_err) {
-                    NSLog(@"Metal 4 MPP shader compile warning: %@", [mpp_err localizedDescription]);
+                if (!impl_->mpp_library) {
+                    std::string msg = mpp_err ? [[mpp_err localizedDescription] UTF8String] : "unknown compile error";
+                    std::fprintf(stderr,
+                        "Warning: Metal 4 MPP shader compile failed (%s); falling back to Metal 3.1 prefill "
+                        "(requires macOS 26+ and an Apple M5-family GPU).\n", msg.c_str());
                 }
+            } else {
+                std::fprintf(stderr,
+                    "Warning: Metal 4 MPP shader source not found; falling back to Metal 3.1 prefill "
+                    "(requires macOS 26+ and an Apple M5-family GPU).\n");
             }
+        } else {
+            std::fprintf(stderr,
+                "Warning: Metal 4 MPP tensor ops require macOS 26+ (Metal 4.1 on macOS 27+) and an Apple M5-family GPU; "
+                "falling back to Metal 3.1 prefill.\n");
         }
 #endif
 

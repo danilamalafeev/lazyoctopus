@@ -167,7 +167,10 @@ static id<MTLComputePipelineState> make_pso(id<MTLDevice> dev, id<MTLLibrary> li
     id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:nm]];
     if (!fn) throw std::runtime_error(std::string("Missing Q35 kernel: ") + nm);
     id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:fn error:&err];
-    if (!p) throw std::runtime_error(std::string("PSO error for ") + nm);
+    if (!p) {
+        std::string msg = err ? [[err localizedDescription] UTF8String] : "unknown error";
+        throw std::runtime_error(std::string("PSO error for ") + nm + ": " + msg);
+    }
     return p;
 }
 
@@ -944,9 +947,12 @@ int main(int argc, char** argv) { @autoreleasepool {
         if (prompt.empty()) throw std::runtime_error("Empty prompt");
 
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (!dev) throw std::runtime_error(
+            "No Metal device found (MTLCreateSystemDefaultDevice returned nil). "
+            "Requires Apple Silicon with Metal support; Metal 4.x MPP prefill additionally requires macOS 26+ and an Apple M5-family GPU.");
         id<MTLCommandQueue> q = [dev newCommandQueue];
         std::ifstream sfs("shaders/qwen35_ops.metal");
-        if (!sfs) throw std::runtime_error("Cannot open shaders/qwen35_ops.metal");
+        if (!sfs) throw std::runtime_error("Cannot open shaders/qwen35_ops.metal (run from the repository root so shaders/ is found)");
         std::stringstream ss; ss << sfs.rdbuf();
         NSError* err = nil;
         MTLCompileOptions* opts = [MTLCompileOptions new];
@@ -979,23 +985,48 @@ int main(int argc, char** argv) { @autoreleasepool {
             nil, nil, nil, nil, nil, nil, nil, nil,
         };
         {
-            std::ifstream mfs("shaders/qwen35_mpp.metal");
-            if (mfs) {
-                std::stringstream mss; mss << mfs.rdbuf();
-                MTLCompileOptions* mopts = [MTLCompileOptions new];
-                mopts.languageVersion = MTLLanguageVersion4_0; mopts.mathMode = MTLMathModeFast;
-                NSError* merr = nil;
-                id<MTLLibrary> mlib = [dev newLibraryWithSource:[NSString stringWithUTF8String:mss.str().c_str()] options:mopts error:&merr];
-                if (mlib) {
-                    ps.q2_mpp32 = make_pso(dev, mlib, "q35_g128_mpp_bm32");
-                    ps.q2_mpp64 = make_pso(dev, mlib, "q35_g128_mpp_bm64");
-                    ps.q2_mpp128 = make_pso(dev, mlib, "q35_g128_mpp_bm128");
-                    ps.q2_mpp128_256 = make_pso(dev, mlib, "q35_g128_mpp_bm128_bk256");
-                    ps.q2_mpp256_256 = make_pso(dev, mlib, "q35_g128_mpp_bm256_bk256");
-                    ps.q2_mpp256 = make_pso(dev, mlib, "q35_g128_mpp_bm256");
-                    ps.q2_quant = make_pso(dev, mlib, "q35_quantize_x_row_int8");
-                    ps.q2_int8_mpp = make_pso(dev, mlib, "q35_int8row_mpp_bm128_bn64");
+            bool mpp_ok = false;
+            std::string mpp_err_msg;
+            if (@available(macOS 26.0, *)) {
+                std::ifstream mfs("shaders/qwen35_mpp.metal");
+                if (!mfs) {
+                    mpp_err_msg = "cannot open shaders/qwen35_mpp.metal (run from the repository root)";
+                } else {
+                    std::stringstream mss; mss << mfs.rdbuf();
+                    MTLCompileOptions* mopts = [MTLCompileOptions new];
+                    mopts.languageVersion = MTLLanguageVersion4_0; mopts.mathMode = MTLMathModeFast;
+                    NSError* merr = nil;
+                    id<MTLLibrary> mlib = [dev newLibraryWithSource:[NSString stringWithUTF8String:mss.str().c_str()] options:mopts error:&merr];
+                    if (!mlib) {
+                        mpp_err_msg = merr ? [[merr localizedDescription] UTF8String] : "shader compile error";
+                    } else {
+                        try {
+                            ps.q2_mpp32 = make_pso(dev, mlib, "q35_g128_mpp_bm32");
+                            ps.q2_mpp64 = make_pso(dev, mlib, "q35_g128_mpp_bm64");
+                            ps.q2_mpp128 = make_pso(dev, mlib, "q35_g128_mpp_bm128");
+                            ps.q2_mpp128_256 = make_pso(dev, mlib, "q35_g128_mpp_bm128_bk256");
+                            ps.q2_mpp256_256 = make_pso(dev, mlib, "q35_g128_mpp_bm256_bk256");
+                            ps.q2_mpp256 = make_pso(dev, mlib, "q35_g128_mpp_bm256");
+                            ps.q2_quant = make_pso(dev, mlib, "q35_quantize_x_row_int8");
+                            ps.q2_int8_mpp = make_pso(dev, mlib, "q35_int8row_mpp_bm128_bn64");
+                            mpp_ok = (ps.q2_mpp32 != nil);
+                        } catch (const std::exception& ex) {
+                            mpp_err_msg = ex.what();
+                        }
+                    }
                 }
+            } else {
+                mpp_err_msg = "macOS version is older than macOS 26";
+            }
+            if (mpp_ok) {
+                std::fprintf(stderr, "Metal 4.x MPP prefill ENABLED (qwen35_mpp.metal, Metal 4.0)\n");
+            } else {
+                ps.q2_mpp32 = ps.q2_mpp64 = ps.q2_mpp128 = ps.q2_mpp128_256 = nil;
+                ps.q2_mpp256_256 = ps.q2_mpp256 = ps.q2_quant = ps.q2_int8_mpp = nil;
+                std::fprintf(stderr,
+                    "Warning: Metal 4.x MPP prefill unavailable (%s). Falling back to slower Metal 3.1 2-bit GEMV prefill; "
+                    "requires macOS 26+ (Metal 4.1 on macOS 27+) and an Apple M5-family GPU.\n",
+                    mpp_err_msg.c_str());
             }
         }
 
