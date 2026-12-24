@@ -361,11 +361,12 @@ class BenchDaemon:
 
     def _run_suite(self, suite: str, is_base: bool, worktree: str,
                    env_extra: dict | None = None, timeout: int = 420) -> dict:
+        bin_name = "ternary_llm" if SUITES.get(suite, {}).get("kind") == "ternary" else "bonsai2_llm"
         if is_base:
-            exe = os.path.join(self.base_dir, "bonsai2_llm")
+            exe = os.path.join(self.base_dir, bin_name)
             cwd = self.repo_root
         else:
-            exe = os.path.join(worktree, "build", "bonsai2_llm")
+            exe = os.path.join(worktree, "build", bin_name)
             cwd = worktree
         args = validation_args(suite) if env_extra else suite_args(suite)
         r = self._run([exe] + args, cwd, env_extra=env_extra, timeout=timeout)
@@ -448,7 +449,7 @@ class BenchDaemon:
 
     def _append_leaderboard(self, result: dict) -> None:
         compact = {k: v for k, v in result.items()
-                   if k not in ("base_metrics", "cand_metrics", "unit_gates_detail")}
+                   if k not in ("base_metrics", "cand_metrics", "unit_gates_detail", "cand_tail")}
         with self.lock:
             with open(self.log_path, "a") as f:
                 f.write(json.dumps(compact, separators=(",", ":")) + "\n")
@@ -499,7 +500,7 @@ class BenchDaemon:
                    re.search(r"validation error|Shader validation|Fatal:", vr["stderr"], re.I) is not None)
             if bad:
                 return {**meta, "verdict": "FAIL_SHADER_VAL",
-                        "error": tail_snippet(vr["stderr"] or vr["stdout"], 700),
+                        "error": tail_snippet(vr["stderr"] or vr["stdout"], 4000),
                         "primary_metric": SUITES[suite]["primary"], "parity": "N/A",
                         "elapsed_s": round(time.time() - t0, 2)}
 
@@ -536,6 +537,7 @@ class BenchDaemon:
         base_samples: list[dict] = []
         cand_samples: list[dict] = []
         cand_tokens = None
+        last_cand_tail = ""
 
         if pairs == 0:
             c = self._run_suite(suite, False, wt, timeout=420)
@@ -588,6 +590,7 @@ class BenchDaemon:
                         "base_samples": base_samples,
                         "elapsed_s": round(time.time() - t0, 2)}
             cand_samples.append(c["metrics"])
+            last_cand_tail = tail_snippet(c["stderr"], 700)
 
         def med(samples: list[dict], key: str) -> float | None:
             vals = [s[key] for s in samples if key in s and s[key] is not None]
@@ -626,6 +629,7 @@ class BenchDaemon:
             "base_metrics": _rn(base_med),
             "cand_metrics": _rn(cand_med),
             "unit_gates": ug,
+            "cand_tail": last_cand_tail,
             "elapsed_s": round(time.time() - t0, 2),
         }
 
