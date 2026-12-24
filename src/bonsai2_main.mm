@@ -245,7 +245,7 @@ static void enc_q2(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MTLBuff
             [e setBuffer:pr.sma offset:0 atIndex:2];
             [e setBuffer:pr.w offset:0 atIndex:3]; [e setBuffer:pr.s offset:0 atIndex:4];
             [e setBuffer:y offset:0 atIndex:5]; [e setBytes:&lpi length:sizeof(lpi) atIndex:6];
-            [e dispatchThreadgroups:MTLSizeMake((pr.N + 63u) / 64u, (M + 127u) / 128u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [e dispatchThreadgroups:MTLSizeMake((pr.N + 127u) / 128u, (M + 63u) / 64u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             return;
         }
         const bool use64 = (M > 48u && ps.q2_mpp64 != nil);
@@ -1108,7 +1108,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                             ps.q2_mpp256_256 = make_pso(dev, mlib, "q35_g128_mpp_bm256_bk256");
                             ps.q2_mpp256 = make_pso(dev, mlib, "q35_g128_mpp_bm256");
                             ps.q2_quant = make_pso(dev, mlib, "q35_quantize_x_row_int8");
-                            ps.q2_int8_mpp = make_pso(dev, mlib, "q35_int8row_mpp_bm128_bn64");
+                            ps.q2_int8_mpp = make_pso(dev, mlib, "q35_int8row_mpp_bm64_bn128");
                             ps.attn_prefill_mpp = make_pso(dev, mlib, "qwen35_attn_prefill_mpp");
                             mpp_ok = (ps.q2_mpp32 != nil);
                         } catch (const std::exception& ex) {
@@ -1632,7 +1632,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                         [e setBuffer:pr.sma offset:0 atIndex:2];
                         [e setBuffer:pr.w offset:0 atIndex:3]; [e setBuffer:pr.s offset:0 atIndex:4];
                         [e setBuffer:y offset:0 atIndex:5]; [e setBytes:&lpi length:sizeof(lpi) atIndex:6];
-                        [e dispatchThreadgroups:MTLSizeMake((pr.N + 63u) / 64u, (M_p + 127u) / 128u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        [e dispatchThreadgroups:MTLSizeMake((pr.N + 127u) / 128u, (M_p + 63u) / 64u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     });
                     return;
                 }

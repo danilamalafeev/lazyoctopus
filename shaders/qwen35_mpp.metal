@@ -529,3 +529,119 @@ kernel void qwen35_attn_prefill_mpp(
         }
     }
 }
+
+// H1 (w1_prefill_otf): BM=64/BN=128/BK=64 double-buffered OTF W8A8 tile.
+// Two 8 KB threadgroup int8 buffers (16 KB array = 32 KB MPP budget): 1 barrier per
+// BK=64 tile, and the next tile's unpack overlaps the previous MMA. 128 threads = 1
+// per N row; each thread unpacks a full g128 group (2 uint4 W loads -> 8 uint4 TG
+// stores, 16 weights each). SWAR unpack: code c in {0,1,2} (ternary weights, code 3
+// never present), f = round(s_g/SMA); a = c*f (byte lanes {0,f,2f} <= 254, no cross-
+// byte carry); (a + (0x80-f)) ^ 0x80 = two's-complement (c-1)*f. Produces the exact
+// same int8 B_tg bytes as the reference unpack. Epilogue keeps the f32((acc*SX))*SMA
+// order under mathMode fast via volatile split (bit-identical to q35_int8row_mpp_impl).
+// -----------------------------------------------------------------------------
+inline uint q35_unpack4_fast(uint u, uint j2, uint f, uint kw) {
+    return ((((u >> j2) & 0x03030303u) * f) + kw) ^ 0x80808080u;
+}
+
+inline half q35_scale_out_half(int32_t accv, float sx, float sma) {
+    float p = float(accv) * sx;
+    volatile float vp = p;
+    return half(float(vp) * sma);
+}
+
+inline void q35_int8row_mpp_bm64_bn128_impl(
+    device const int8_t* Xq, device const half* SX, device const float* SMA,
+    device const uint4* W, device const half* S, device half* Y,
+    constant Q35LinearParams& p, threadgroup uint4* B_tg4, uint tid, uint2 tgid
+) {
+    constexpr int BM = 64, BN = 128, BK = 64;
+    const int m0 = int(tgid.y * uint(BM));
+    const int n0 = int(tgid.x * uint(BN));
+    if (m0 >= int(p.M) || n0 >= int(p.N)) return;
+    threadgroup int8_t* B0 = reinterpret_cast<threadgroup int8_t*>(B_tg4);
+    threadgroup int8_t* B1 = B0 + 128 * 64;
+    auto tA = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device int8_t*>(Xq), dextents<int32_t, 2>(int(p.K), int(p.M)));
+    auto tB0 = tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline>(
+        B0, dextents<int32_t, 2>(BK, BN));
+    auto tB1 = tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline>(
+        B1, dextents<int32_t, 2>(BK, BN));
+    auto tY = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+        Y, dextents<int32_t, 2>(int(p.N), int(p.M)));
+    constexpr auto desc = matmul2d_descriptor(
+        BM, BN, BK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto mA0 = tA.slice(0, m0);
+    auto mY  = tY.slice(n0, m0);
+    auto acc = op.template get_destination_cooperative_tensor<decltype(mA0), decltype(tB0), int32_t>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i)
+        if (acc.is_valid_element(i)) acc[i] = 0;
+
+    const uint ng = p.num_g;
+    const uint row = tid;                       // one thread per N row
+    const uint g_row = uint(n0) + row;
+    const bool valid_row = (g_row < p.N);
+    const float sma_row = valid_row ? fmax(float(SMA[g_row]), 1e-30f) : 1.0f;
+    const float inv_sma = 1.0f / sma_row;
+    threadgroup uint4* dst0 = B_tg4 + row * 4u;
+    threadgroup uint4* dst1 = B_tg4 + 512u + row * 4u;
+    for (uint g = 0u; g < ng; ++g) {
+        uint fu = 0u, kw = 0u;
+        uint4 r0 = uint4(0u), r1 = uint4(0u);
+        if (valid_row) {
+            const int f = int(clamp(rint(float(S[ulong(g_row) * ng + g]) * inv_sma), 0.0f, 127.0f));
+            fu = uint(f);
+            kw = 0x80808080u - fu * 0x01010101u;
+            const ulong gg = (ulong(g_row) * ng + g) * 2u;
+            r0 = W[gg];
+            r1 = W[gg + 1u];
+        }
+        {
+            const uint src[4] = {r0.x, r0.y, r0.z, r0.w};
+            #pragma clang loop unroll(full)
+            for (uint w = 0u; w < 4u; ++w) {
+                const uint u = src[w];
+                dst0[w] = valid_row ? uint4(q35_unpack4_fast(u, 0u, fu, kw), q35_unpack4_fast(u, 2u, fu, kw),
+                                            q35_unpack4_fast(u, 4u, fu, kw), q35_unpack4_fast(u, 6u, fu, kw))
+                                    : uint4(0u);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto mA0s = tA.slice(int(g * 128u), m0);
+        op.run(mA0s, tB0, acc);
+        {
+            const uint src[4] = {r1.x, r1.y, r1.z, r1.w};
+            #pragma clang loop unroll(full)
+            for (uint w = 0u; w < 4u; ++w) {
+                const uint u = src[w];
+                dst1[w] = valid_row ? uint4(q35_unpack4_fast(u, 0u, fu, kw), q35_unpack4_fast(u, 2u, fu, kw),
+                                            q35_unpack4_fast(u, 4u, fu, kw), q35_unpack4_fast(u, 6u, fu, kw))
+                                    : uint4(0u);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto mA1s = tA.slice(int(g * 128u + 64u), m0);
+        op.run(mA1s, tB1, acc);
+    }
+    auto out_h = op.template get_destination_cooperative_tensor<decltype(mA0), decltype(tB0), half>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) {
+            auto idx = acc.get_multidimensional_index(i);
+            const uint gn = min(uint(n0) + uint(idx[0]), p.N - 1u);
+            const uint gm = min(uint(m0) + uint(idx[1]), p.M - 1u);
+            out_h[i] = q35_scale_out_half(acc[i], float(SX[gm]), float(SMA[gn]));
+        }
+    }
+    out_h.store(mY);
+}
+
+kernel void q35_int8row_mpp_bm64_bn128(device const int8_t* Xq[[buffer(0)]], device const half* SX[[buffer(1)]],
+    device const float* SMA[[buffer(2)]], device const uint4* W[[buffer(3)]], device const half* S[[buffer(4)]],
+    device half* Y[[buffer(5)]], constant Q35LinearParams& p[[buffer(6)]],
+    uint tid[[thread_index_in_threadgroup]], uint2 tg[[threadgroup_position_in_grid]]) {
+    threadgroup uint4 B_tg4[(128 * 128) / 16];  // 16 KB array (two 8 KB buffers; 32 KB MPP total)
+    q35_int8row_mpp_bm64_bn128_impl(Xq, SX, SMA, W, S, Y, p, B_tg4, tid, tg);
+}
