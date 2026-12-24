@@ -1,20 +1,26 @@
 #!/usr/bin/env python3
-"""T15_mlx_longctx_bench — standalone apples-to-apples benchmark:
+"""T15/T24_mlx_longctx_bench — standalone apples-to-apples benchmark:
 Ternary Metal Engine (research/integration `build/bonsai2_llm`) vs Official Apple MLX
 (mlx-vlm + PrismML bundled runtime, mlx 0.32.3) on Ternary-Bonsai-2.5-27B.
+
+Stage 9 script extended for Stage 10 (T24_mlx_stage10_resweep): adds pp8192 prefill and
+pos8192 base/MTP decode cases plus a `--tag` output namespace (default `stage10`).
+`--tag stage9` reproduces the legacy Stage 9 filenames/cases via `--skip-8192`.
 
 No engine/inference code is modified. Python stdlib only (plus PIL for the chart,
 invoked from a python that has Pillow). No pip installs.
 
 Usage (orchestrator runs after Wave 2 workers finish, with the GPU daemon idle):
-    python3 scripts/bench_mlx_stage9.py --dry-run
-    python3 scripts/bench_mlx_stage9.py --repeats 1
+    python3 scripts/bench_mlx_stage9.py --dry-run --tag stage10
+    python3 scripts/bench_mlx_stage9.py --repeats 1 --tag stage10
+    python3 scripts/bench_mlx_stage9.py --repeats 1 --tag stage10 --skip-8192
 
-Outputs (default .research/):
-    mlx_stage9_results.json
-    mlx_stage9_results.csv
-    mlx_stage9_summary.md
-    mlx_stage9_comparison.png
+Outputs (default .research/, tag default stage10):
+    mlx_<tag>_results.json
+    mlx_<tag>_results.csv
+    mlx_<tag>_summary.md
+    mlx_<tag>_comparison.png
+(`--tag stage9` -> mlx_stage9_results.json etc., identical to the Stage 9 artifacts)
 
 Measurement definitions (kept identical for both runtimes where possible):
   * Prompt token ids: deterministic formula used by bench_daemon:
@@ -22,16 +28,22 @@ Measurement definitions (kept identical for both runtimes where possible):
     fed directly as token ids to both engines (MLX receives the exact same id list,
     not a tokenizer round-trip), greedy (temperature = 0).
   * pp512 / pp2048 / pp4096: prompt length P = 512/2048/4096, max_new = 8, max_seq = 6144.
+  * pp8192 (Stage 10): P = 8192, max_new = 8, max_seq = 12288 (matches daemon suite bonsai2_pp8192).
   * pos2048 / pos4096 decode: P = 2048/4096, max_new = 32, max_seq = 6144,
     Base and Adaptive MTP (ours: --mtp models/bonsai-2.5-27b-mtp.bm2 --draft-k 0;
     MLX: bundled MTP v2 head, draft_kind="mtp", draft_block_size 2 and 3 -> K=1/K=2).
+  * pos8192 (Stage 10) decode: P = 8192, max_new = 32, max_seq = 12288, base + MTP
+    (matches daemon suites bonsai2_pos8192_base / bonsai2_pos8192_mtp).
+    pp8192/pos8192 can be omitted with --skip-8192; MLX rows for them are recorded
+    as status=error with the OOM/timeout message if the run fails (summary/chart stay valid).
   * Ours TTFT = GPU command-buffer time of prefill + lm_head/argmax (stderr "TTFT" line);
     ours decode = GPU & wall tok/s from the same line; load time from "Loaded ... in X s".
   * MLX TTFT = wall time from generation start to first yielded token (MLX has no separate
     GPU timer; includes input prep + single-pass prefill + first token).
     MLX decode = wall time from first to last yielded token, (N-1) tokens.
-  * MLX runs single-pass prefill (`prefill_step_size=None`) to match ours' single-pass
-    prefill (mlx_vlm default chunks at 2048 tokens).
+  * MLX runs single-pass prefill (`prefill_step_size=None`), as in Stage 9; ours uses
+    Stage 10 chunked prefill (T19, C=512 for M>512 multiples of 256) + W8A8 MPP (T21).
+    (mlx_vlm default chunks at 2048 tokens.)
   * Peak memory: /usr/bin/time -l maximum resident set size for both processes; MLX also
     reports mx.get_peak_memory() / mx.get_active_memory().
 
@@ -108,14 +120,24 @@ CASES = [
     {"case": "pp4096", "kind": "prefill", "prompt_len": 4096, "max_new": 8, "max_seq": 6144, "modes": ["base"]},
     {"case": "pos2048", "kind": "decode", "prompt_len": 2048, "max_new": 32, "max_seq": 6144, "modes": ["base", "mtp"]},
     {"case": "pos4096", "kind": "decode", "prompt_len": 4096, "max_new": 32, "max_seq": 6144, "modes": ["base", "mtp"]},
+    {"case": "pp8192", "kind": "prefill", "prompt_len": 8192, "max_new": 8, "max_seq": 12288, "modes": ["base"]},
+    {"case": "pos8192", "kind": "decode", "prompt_len": 8192, "max_new": 32, "max_seq": 12288, "modes": ["base", "mtp"]},
 ]
+
+CASE_8192 = {"pp8192", "pos8192"}
+
+
+def select_cases(skip_8192: bool) -> list[dict]:
+    return [dict(c) for c in CASES if not (skip_8192 and c["case"] in CASE_8192)]
 
 NOTES = [
     "Prompt ids are the exact bench_daemon deterministic formula fed as token ids to both engines; greedy temp=0.",
     "Ours TTFT is GPU command-buffer time (prefill + lm_head/argmax). MLX TTFT is synced wall time (input prep + single-pass prefill + first token); MLX exposes no separate GPU timer.",
     "MLX warmup: each MLX worker process runs one untimed stream_generate warmup (min(128, P) synthetic prompt tokens, max_new>=4 to cover the requested MTP block size, same mode/block-size path) before timed reps to absorb Metal/JIT compile (~1.35 s first-call bias observed on the first run). Ours compiles shaders during model load before TTFT; no separate warmup needed.",
     "MLX EOS stopping is disabled for the benchmark via a never-stop stopping-criteria callable: HF generation_config eos_token_id is [248046, 248044] and the deterministic prompt's first generated token is 248046, which made MLX stop after 1 token while ours (BQ35 header eos=248044) continues. Both engines are therefore forced to emit exactly max_new greedy tokens; token-prefix parity vs ours is reported (first token matches) and later tokens may diverge after the MLX-EOS token.",
-    "MLX prefill runs single-pass (prefill_step_size=None) to match ours; mlx_vlm's default is 2048-token chunked prefill.",
+    "Stage 10 engine changes (ours only): T19 chunked prefill (C=512 default for M>512 multiples of 256), T21 OTF ternary->int8 W8A8 MPP prefill (pp512/pp2048/pp4096), T20 MTP prefill tail-only and T25 serve overlap. MLX runtime is unchanged from Stage 9 (mlx_vlm 0.7.4 full-sequence lm_head prefill caveat still applies); prompt ids, untimed warmup and forced-max_new EOS methodology are unchanged for apples-to-apples comparison.",
+    "MLX prefill runs single-pass (prefill_step_size=None) as in Stage 9; ours now uses chunked prefill (C=512 for M>512 multiples of 256) + W8A8 MPP. mlx_vlm's default is 2048-token chunked prefill.",
+    "Stage 10 adds pp8192 (P=8192, max_new=8, max_seq=12288) and pos8192 base/MTP (P=8192, max_new=32, max_seq=12288), matching daemon suites bonsai2_pp8192 / bonsai2_pos8192_base / bonsai2_pos8192_mtp. MLX single-pass lm_head over 8192 positions adds ~4-8GB logits on top of ~9GB weights + KV; this fits 48GB unified memory if allocator peak stays well below ~35GB. Any MLX OOM/timeout is caught per-row (status=error with the message) and rendered as N/A in summary/chart without failing the run. MLX stream_generate has no max_seq parameter (its KV cache simply grows with prompt_len+max_new = 8200/8224 <= 12288); max_seq is passed only to ours.",
     "MLX MTP uses the bundled PrismML v2 head with fixed draft_block_size 2 (K=1) and 3 (K=2); ours uses --draft-k 0 (adaptive k in {1,2}).",
     "Ours computes the MTP drafter prefill inside TTFT; MLX's first token is yielded before the drafter prefill, which is therefore included in MLX decode time (a small one-time penalty to MLX MTP decode tok/s).",
     "Ours load time is the binary's 'Loaded ... in X s' (weights + optional MTP head); MLX load time is load_vl_model(..., load_processor=False) + optional load_mtp_head (processor/tokenizer build timed separately).",
@@ -1177,18 +1199,33 @@ def token_match(a, b):
 
 def build_summary(rows: list[dict], meta: dict) -> dict:
     summary: dict = {"prefill": [], "decode": [], "load_memory": {}, "parity": [], "status": {}}
+    cases = meta.get("cases") or CASES
+    prefill_cases = [c for c in cases if c.get("kind") == "prefill"]
+    decode_cases = [c for c in cases if c.get("kind") == "decode"]
+
+    def _case_status(all_rows: list[dict], ok_rows: list[dict]) -> str:
+        if ok_rows:
+            return "ok"
+        if all_rows:
+            return all_rows[0].get("status") or "error"
+        return "no_rows"
 
     # Prefill comparisons
-    for case in ("pp512", "pp2048", "pp4096"):
-        o = [r for r in filter_rows(rows, "ours", case, "base") if is_ok(r)]
-        m = [r for r in filter_rows(rows, "mlx", case, "base") if is_ok(r)]
+    for cdef in prefill_cases:
+        case = cdef["case"]
+        o_all = filter_rows(rows, "ours", case, "base")
+        m_all = filter_rows(rows, "mlx", case, "base")
+        o = [r for r in o_all if is_ok(r)]
+        m = [r for r in m_all if is_ok(r)]
         o_tok = med_field(o, "prefill_tok_s")
         m_tok = med_field(m, "prefill_tok_s")
         o_ttft = med_field(o, "ttft_ms")
         m_ttft = med_field(m, "ttft_ms")
         summary["prefill"].append({
             "case": case,
-            "prompt_len": 512 if case == "pp512" else (2048 if case == "pp2048" else 4096),
+            "prompt_len": int(cdef.get("prompt_len", 0)),
+            "max_new": cdef.get("max_new"),
+            "max_seq": cdef.get("max_seq"),
             "ours_prefill_tok_s": jnum(o_tok),
             "mlx_prefill_tok_s": jnum(m_tok),
             "ratio": jnum(safe_div(o_tok, m_tok)),
@@ -1196,12 +1233,13 @@ def build_summary(rows: list[dict], meta: dict) -> dict:
             "mlx_ttft_ms": jnum(m_ttft),
             "ours_decode_wall_tok_s": jnum(med_field(o, "decode_wall_tok_s")),
             "mlx_decode_wall_tok_s": jnum(med_field(m, "decode_wall_tok_s")),
-            "ours_status": "ok" if o else (o[0]["status"] if o else "no_rows"),
-            "mlx_status": "ok" if m else (m[0]["status"] if m else "no_rows"),
+            "ours_status": _case_status(o_all, o),
+            "mlx_status": _case_status(m_all, m),
         })
 
     # Decode comparisons
-    for case in ("pos2048", "pos4096"):
+    for cdef in decode_cases:
+        case = cdef["case"]
         # base
         o_b = [r for r in filter_rows(rows, "ours", case, "base") if is_ok(r)]
         m_b = [r for r in filter_rows(rows, "mlx", case, "base") if is_ok(r)]
@@ -1211,6 +1249,7 @@ def build_summary(rows: list[dict], meta: dict) -> dict:
         summary["decode"].append({
             "case": case,
             "group": "base",
+            "prompt_len": int(cdef.get("prompt_len", 0)),
             "ours_gpu_tok_s": jnum(o_bg),
             "ours_wall_tok_s": jnum(o_bw),
             "mlx_tok_s": jnum(m_bw),
@@ -1271,8 +1310,10 @@ def build_summary(rows: list[dict], meta: dict) -> dict:
     }
 
     # Parity
-    for case in ("pp512", "pp2048", "pp4096", "pos2048", "pos4096"):
-        for mode in ("base", "mtp"):
+    for cdef in cases:
+        case = cdef["case"]
+        modes = cdef.get("modes") or ["base"]
+        for mode in modes:
             if case.startswith("pp") and mode == "mtp":
                 continue
             o_rows = [r for r in filter_rows(rows, "ours", case, mode) if is_ok(r)]
@@ -1365,9 +1406,33 @@ def gb(b):
     return None
 
 
+def stage_label(tag: str) -> str:
+    m = re.match(r"^stage(\d+)$", str(tag or ""))
+    if m:
+        return f"Stage {m.group(1)}"
+    return str(tag or "Stage")
+
+
+def _axes_text(cases: list[dict], kind: str) -> tuple[str, str]:
+    subset = [c for c in cases if c.get("kind") == kind]
+    if not subset:
+        return "", ""
+    names = " / ".join(c["case"] for c in subset)
+    max_news = sorted({c.get("max_new") for c in subset if c.get("max_new") is not None})
+    max_seqs = sorted({c.get("max_seq") for c in subset if c.get("max_seq") is not None})
+    mn = "/".join(str(x) for x in max_news)
+    ms = "/".join(str(x) for x in max_seqs)
+    return names, f"max-new {mn}, max-seq {ms}"
+
+
 def write_summary_md(path: pathlib.Path, meta: dict, summary: dict, rows: list[dict]) -> None:
+    tag = meta.get("tag") or "stage9"
+    label = stage_label(tag)
+    cases = meta.get("cases") or CASES
     L = []
-    L.append("# Stage 9 MLX Long-Context Comparison — Ternary-Bonsai-2.5-27B")
+    L.append(f"# {label} MLX Long-Context Comparison — Ternary-Bonsai-2.5-27B")
+    L.append("")
+    L.append(f"- Tag: `{tag}` (task `{meta.get('task')}`)")
     L.append("")
     L.append(f"- Generated: `{meta.get('generated_at')}`")
     L.append(f"- Host: `{meta.get('host', {}).get('machine')}` / macOS `{meta.get('host', {}).get('mac_ver', '')}`")
@@ -1382,8 +1447,17 @@ def write_summary_md(path: pathlib.Path, meta: dict, summary: dict, rows: list[d
     L.append(f"- MLX overlay mlx_lm: `{mlx_env.get('overlay_mlx_lm')}`")
     L.append("- MLX benchmark overrides: untimed warmup per worker (min(128,P)-token prompt, max_new>=4, same stream_generate path); EOS stopping disabled with a never-stop callable so both engines emit exactly max_new greedy tokens (HF eos includes 248046, the prompt's first generated token; ours header eos=248044).")
     L.append(f"- Prompt ids: `{meta.get('prompt_formula')}` (identical ids to both engines); greedy temp=0")
+    L.append(f"- Cases: {', '.join(c['case'] for c in cases)}"
+             + (" (8K cases skipped via --skip-8192)" if meta.get("skip_8192") else ""))
     L.append("")
-    L.append("## Prefill (pp512 / pp2048 / pp4096, max-new 8, max-seq 6144)")
+    if meta.get("stage_changes"):
+        L.append(f"## {label} changes")
+        L.append("")
+        for ch in meta.get("stage_changes", []):
+            L.append(f"- {ch}")
+        L.append("")
+    p_names, p_axes = _axes_text(cases, "prefill")
+    L.append(f"## Prefill ({p_names}, {p_axes})")
     L.append("")
     L.append("| Case | P | Ours prefill tok/s | Ours TTFT (ms) | MLX prefill tok/s | MLX TTFT (ms) | Ours/MLX | Ours decode wall | MLX decode wall |")
     L.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
@@ -1396,7 +1470,8 @@ def write_summary_md(path: pathlib.Path, meta: dict, summary: dict, rows: list[d
             ratio_s,
             fmt(p["ours_decode_wall_tok_s"], 2), fmt(p["mlx_decode_wall_tok_s"], 2)))
     L.append("")
-    L.append("## Long-context decode (max-new 32, max-seq 6144)")
+    d_names, d_axes = _axes_text(cases, "decode")
+    L.append(f"## Long-context decode ({d_axes})")
     L.append("")
     L.append("| Case | Mode | Ours GPU tok/s | Ours wall tok/s | MLX tok/s | MLX block | GPU/MLX | Wall/MLX |")
     L.append("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |")
@@ -1538,11 +1613,17 @@ def render_chart(summary: dict, rows: list[dict], out_path: pathlib.Path, meta: 
     f_tbl_b = _font(13, True)
     f_tiny = _font(9, False)
 
+    tag = meta.get("tag") or "stage9"
+    label = stage_label(tag)
+    cases = meta.get("cases") or CASES
+    p_names, p_axes = _axes_text(cases, "prefill")
+    d_names, d_axes = _axes_text(cases, "decode")
+
     # Header
-    d.text((40, 24), "Ternary-Bonsai-2.5-27B on Apple M5 Pro — Ours vs Official Apple MLX (Stage 9 long-context)",
+    d.text((40, 24), f"Ternary-Bonsai-2.5-27B on Apple M5 Pro — Ours vs Official Apple MLX ({label} long-context)",
            font=f_title, fill=c_text)
-    subtitle = ("Same deterministic synthetic prompt ids (bench_daemon formula) • greedy temp=0 • "
-                "pp512/pp2048/pp4096 (max-new 8, max-seq 6144) • pos=2048/4096 decode (max-new 32, max-seq 6144)")
+    subtitle = (f"Same deterministic synthetic prompt ids (bench_daemon formula) • greedy temp=0 • "
+                f"{p_names} ({p_axes}) • {d_names} decode ({d_axes})")
     d.text((40, 62), subtitle, font=f_sub, fill=c_sub)
     sel = (meta.get("mlx") or {}).get("selected") or {}
     env_line = (f"Ours: bonsai2_llm (research/integration)   |   MLX: mlx-vlm {sel.get('mlx_vlm_version') or '?'} + PrismML bundled runtime "
@@ -1738,6 +1819,8 @@ def render_chart(summary: dict, rows: list[dict], out_path: pathlib.Path, meta: 
     lines.append("• MLX untimed warmup per worker (min(128,P) tokens, max_new>=4, same path) absorbs Metal/JIT compile; ours shader compile is inside model load before TTFT.")
     lines.append("• MLX EOS stopping disabled (never-stop) so both engines emit exactly max_new tokens; HF eos includes 248046 (prompt's first generated token), ours header eos=248044.")
     lines.append("• Ours TTFT = GPU command-buffer time (prefill + lm_head/argmax); MLX TTFT = synced wall incl first token; MLX prefill single-pass (prefill_step_size=None).")
+    for ch in (meta.get("stage_changes") or []):
+        lines.append("• " + ch)
     lines.append("• Ours MTP drafter prefill is inside TTFT; MLX yields first token before drafter prefill, so MLX MTP decode span includes that one-time cost.")
     lines.append("• Load times: ours 'Loaded ... in X s'; MLX weights load (load_processor=False) + optional MTP head; tokenizer/processor build reported separately.")
     lines.append("• MLX env: system python + pure-python mlx_lm overlay from uv tool env; scipy/sklearn import shim only when scipy fails under numpy2 ABI (no pip installs).")
@@ -1765,7 +1848,8 @@ def render_chart(summary: dict, rows: list[dict], out_path: pathlib.Path, meta: 
     d.line([(40, 968), (W - 40, 968)], fill=c_border, width=1)
     foot = f"Generated by scripts/bench_mlx_stage9.py  •  {meta.get('generated_at', '')}  •  repo {meta.get('repo_root', '')} @ {meta.get('git_head')}"
     d.text((40, 980), foot, font=f_small, fill=c_sub)
-    d.text((W - 40, 980), "Outputs: .research/mlx_stage9_results.{json,csv} + mlx_stage9_summary.md", font=f_small, fill=c_sub, anchor="ra")
+    d.text((W - 40, 980), f"Outputs: .research/mlx_{tag}_results.{{json,csv}} + mlx_{tag}_summary.md",
+           font=f_small, fill=c_sub, anchor="ra")
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     img.save(out_path, format="PNG")
@@ -1773,7 +1857,8 @@ def render_chart(summary: dict, rows: list[dict], out_path: pathlib.Path, meta: 
 
 
 def render_chart_with_fallback(script_path: pathlib.Path, summary: dict, rows: list[dict],
-                               meta: dict, out_path: pathlib.Path, results_json_path: pathlib.Path) -> bool:
+                               meta: dict, out_path: pathlib.Path, results_json_path: pathlib.Path,
+                               tag: str = "stage10") -> bool:
     try:
         import PIL  # noqa: F401
         return render_chart(summary, rows, out_path, meta)
@@ -1783,7 +1868,7 @@ def render_chart_with_fallback(script_path: pathlib.Path, summary: dict, rows: l
             if not pathlib.Path(py).exists():
                 continue
             cmd = [py, str(script_path), "--render-chart-from", str(results_json_path),
-                   "--chart-out", str(out_path)]
+                   "--chart-out", str(out_path), "--tag", str(tag)]
             r = run_capture(cmd, env=os.environ.copy(), cwd=str(REPO_ROOT), timeout=120)
             if r["rc"] == 0 and out_path.exists():
                 return True
@@ -1795,9 +1880,9 @@ def render_chart_with_fallback(script_path: pathlib.Path, summary: dict, rows: l
 # Dry run & main
 # ---------------------------------------------------------------------------
 
-def plan_mlx_jobs(mlx_mtp_block_sizes: list[int]):
+def plan_mlx_jobs(mlx_mtp_block_sizes: list[int], cases: list[dict] | None = None):
     jobs = []
-    for case in CASES:
+    for case in (cases if cases is not None else CASES):
         for mode in case["modes"]:
             if mode == "base":
                 jobs.append((case, "base", None))
@@ -1807,10 +1892,25 @@ def plan_mlx_jobs(mlx_mtp_block_sizes: list[int]):
     return jobs
 
 
+def task_name_for_tag(tag: str) -> str:
+    return "T15_mlx_longctx_bench" if tag == "stage9" else "T24_mlx_stage10_resweep"
+
+
 def print_dry_run(args, ours_bin, model, mtp, pack, overlay_dir, overlay_src,
-                  probes, selected, jobs) -> None:
+                  probes, selected, jobs, cases: list[dict] | None = None,
+                  tag: str = "stage10", skip_8192: bool = False) -> None:
+    cases = cases if cases is not None else CASES
     out = {
-        "task": "T15_mlx_longctx_bench",
+        "task": task_name_for_tag(tag),
+        "tag": tag,
+        "skip_8192": skip_8192,
+        "outputs": {
+            "json": f".research/mlx_{tag}_results.json",
+            "csv": f".research/mlx_{tag}_results.csv",
+            "summary_md": f".research/mlx_{tag}_summary.md",
+            "comparison_png": f".research/mlx_{tag}_comparison.png",
+        },
+        "cases": [c["case"] for c in cases],
         "dry_run": True,
         "repo_root": str(REPO_ROOT),
         "ours_bin": str(ours_bin),
@@ -1838,7 +1938,7 @@ def print_dry_run(args, ours_bin, model, mtp, pack, overlay_dir, overlay_src,
         "ours_commands": [],
         "mlx_commands": [],
     }
-    for case in CASES:
+    for case in cases:
         for mode in case["modes"]:
             cmd = ours_command(ours_bin, model, mtp, case, mode)
             out["ours_commands"].append({
@@ -1866,7 +1966,9 @@ def print_dry_run(args, ours_bin, model, mtp, pack, overlay_dir, overlay_src,
                 "will_run": can,
                 "reason": None if can else f"capability missing: capabilities={cap}",
             })
-    print("=== T15_mlx_longctx_bench DRY RUN ===")
+    print(f"=== {out['task']} DRY RUN (tag={tag}, skip_8192={skip_8192}) ===")
+    print(f"cases             : {', '.join(out['cases'])}")
+    print(f"outputs           : {out['outputs']}")
     print(f"repo_root         : {out['repo_root']}")
     print(f"ours binary       : {out['ours_bin']} (exists={out['ours_bin_exists']})")
     print(f"model / mtp       : {out['model']} (exists={out['model_exists']}) / {out['mtp_model']} (exists={out['mtp_model_exists']})")
@@ -1893,10 +1995,24 @@ def print_dry_run(args, ours_bin, model, mtp, pack, overlay_dir, overlay_src,
     print(DRY_RUN_MARK + " " + json.dumps(out, separators=(",", ":"), default=str))
 
 
+STAGE10_CHANGES = [
+    "Ours now uses Stage 10 T19 chunked prefill (C=512 default for M>512 multiples of 256) + T21 OTF ternary->int8 W8A8 MPP prefill (pp512/pp2048/pp4096) and T20 MTP prefill tail-only; MLX runtime is unchanged from Stage 9.",
+    "MLX prefill caveat (mlx_vlm 0.7.4 applies lm_head over the full prefill hidden sequence instead of last-token only) still applies; prompt ids, untimed warmup per worker and forced-max_new EOS-disabled methodology are unchanged for apples-to-apples.",
+    "New Stage 10 8K cases: pp8192 (max_new 8, max_seq 12288) and pos8192 base/MTP (max_new 32, max_seq 12288), matching daemon suites bonsai2_pp8192 / bonsai2_pos8192_base / bonsai2_pos8192_mtp. MLX 8K rows that OOM/timeout are recorded per-row as status=error with the message and shown as N/A in summary/chart.",
+]
+
+
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="T15 standalone MLX vs ours long-context benchmark (no engine edits)")
+    ap = argparse.ArgumentParser(description="T24/T15 standalone MLX vs ours long-context benchmark (no engine edits)")
     ap.add_argument("--dry-run", action="store_true", help="discover env/paths and print planned commands only")
     ap.add_argument("--repeats", type=int, default=1, help="repeats per case (default 1)")
+    ap.add_argument("--tag", default="stage10",
+                    help="artifact tag: writes .research/mlx_<tag>_{results.json,results.csv,summary.md,comparison.png} "
+                         "(default stage10; --tag stage9 reproduces the legacy Stage 9 filenames)")
+    ap.add_argument("--skip-8192", action="store_true",
+                    help="omit Stage 10 8K cases (pp8192 / pos8192 base+MTP)")
+    ap.add_argument("--include-8192", action="store_true",
+                    help="include 8K cases (default for stage10; overrides --skip-8192)")
     ap.add_argument("--ours-bin", default=str(REPO_ROOT / "build/bonsai2_llm"))
     ap.add_argument("--model", default=str(REPO_ROOT / DEFAULT_MODEL_REL))
     ap.add_argument("--mtp", default=str(REPO_ROOT / DEFAULT_MTP_REL))
@@ -1926,8 +2042,11 @@ def main(argv=None) -> int:
     # ---- hidden mode: chart-only renderer ----
     if args.render_chart_from:
         payload = json.loads(pathlib.Path(args.render_chart_from).read_text(encoding="utf-8"))
-        out = pathlib.Path(args.chart_out or (pathlib.Path(args.render_chart_from).parent / "mlx_stage9_comparison.png"))
-        ok = render_chart(payload.get("summary", {}), payload.get("results", []), out, payload.get("meta", {}))
+        payload_meta = payload.get("meta", {}) or {}
+        chart_tag = payload_meta.get("tag") or args.tag or "stage9"
+        out = pathlib.Path(args.chart_out or (pathlib.Path(args.render_chart_from).parent
+                                              / f"mlx_{chart_tag}_comparison.png"))
+        ok = render_chart(payload.get("summary", {}), payload.get("results", []), out, payload_meta)
         return 0 if ok else 1
 
     # ---- hidden worker modes ----
@@ -1964,6 +2083,13 @@ def main(argv=None) -> int:
     model = pathlib.Path(args.model).expanduser()
     mtp = pathlib.Path(args.mtp).expanduser()
     out_dir = pathlib.Path(args.out_dir).expanduser()
+    tag = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(args.tag or "stage10").strip()) or "stage10"
+    skip_8192 = bool(args.skip_8192) and not bool(args.include_8192)
+    cases = select_cases(skip_8192)
+    json_path = out_dir / f"mlx_{tag}_results.json"
+    csv_path = out_dir / f"mlx_{tag}_results.csv"
+    md_path = out_dir / f"mlx_{tag}_summary.md"
+    png_path = out_dir / f"mlx_{tag}_comparison.png"
     try:
         block_sizes = [int(x.strip()) for x in str(args.mlx_mtp_block_sizes).split(",") if x.strip()]
     except ValueError:
@@ -1986,12 +2112,12 @@ def main(argv=None) -> int:
                        "error": f"probe phase failed: {type(e).__name__}: {e}"}]
         selected = choose_mlx_candidate(probes)
 
-    jobs = plan_mlx_jobs(block_sizes)
+    jobs = plan_mlx_jobs(block_sizes, cases)
 
     if args.dry_run:
         try:
             print_dry_run(args, ours_bin, model, mtp, pack, overlay_dir, overlay_src,
-                          probes, selected, jobs)
+                          probes, selected, jobs, cases=cases, tag=tag, skip_8192=skip_8192)
         finally:
             if overlay_dir:
                 shutil.rmtree(overlay_dir, ignore_errors=True)
@@ -2006,8 +2132,17 @@ def main(argv=None) -> int:
             parts.append(str(mac_ver_tuple[2]))
         mac_ver_str = " ".join(parts)
     meta = {
-        "task": "T15_mlx_longctx_bench",
+        "task": task_name_for_tag(tag),
+        "tag": tag,
         "script": "scripts/bench_mlx_stage9.py",
+        "skip_8192": skip_8192,
+        "outputs": {
+            "json": str(json_path),
+            "csv": str(csv_path),
+            "summary_md": str(md_path),
+            "comparison_png": str(png_path),
+        },
+        "stage_changes": STAGE10_CHANGES if tag != "stage9" else [],
         "generated_at": now_iso(),
         "repo_root": str(REPO_ROOT),
         "git_head": git_head(REPO_ROOT),
@@ -2024,7 +2159,7 @@ def main(argv=None) -> int:
         "model": str(model),
         "mtp_model": str(mtp),
         "prompt_formula": "((i*1103515245+12345)%50000)+100",
-        "cases": CASES,
+        "cases": cases,
         "repeats": max(1, args.repeats),
         "mlx_mtp_block_sizes": block_sizes,
         "mlx_pack": str(pack) if pack else None,
@@ -2052,7 +2187,7 @@ def main(argv=None) -> int:
     # ---- ours ----
     if not args.skip_ours:
         for rep in range(1, repeats + 1):
-            for case in CASES:
+            for case in cases:
                 for mode in case["modes"]:
                     row = run_ours_case(ours_bin, model, mtp, case, mode, rep, args.timeout)
                     rows.append(row)
@@ -2107,10 +2242,6 @@ def main(argv=None) -> int:
     summary = build_summary(rows, meta)
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    json_path = out_dir / "mlx_stage9_results.json"
-    csv_path = out_dir / "mlx_stage9_results.csv"
-    md_path = out_dir / "mlx_stage9_summary.md"
-    png_path = out_dir / "mlx_stage9_comparison.png"
 
     payload = {"meta": meta, "summary": summary, "results": rows}
     json_path.write_text(json.dumps(payload, indent=2, default=str) + "\n", encoding="utf-8")
@@ -2121,7 +2252,7 @@ def main(argv=None) -> int:
     print(f"WROTE {md_path}")
 
     if not args.json_only:
-        ok = render_chart_with_fallback(SCRIPT_PATH, summary, rows, meta, png_path, json_path)
+        ok = render_chart_with_fallback(SCRIPT_PATH, summary, rows, meta, png_path, json_path, tag=tag)
         if ok:
             print(f"WROTE {png_path}")
         else:
