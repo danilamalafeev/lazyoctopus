@@ -124,3 +124,16 @@ add_executable(metal41_probe
 )
 set_source_files_properties(src/metal41_probe.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
 target_link_libraries(metal41_probe PRIVATE "-framework Metal" "-framework Foundation")
+
+# Worktree-local H6 Base-243 decode microbench probe (run via bench daemon probe suite only)
+add_executable(probe_base243
+    src/probe_base243.mm
+)
+set_source_files_properties(src/probe_base243.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+target_link_libraries(probe_base243 PRIVATE "-framework Metal" "-framework Foundation")
+
+# Worktree-local H6 converter: BQ350001 (2-bit g128) -> BQ350002 (Base-243 g128), CPU only
+add_executable(bq35_to_v2
+    src/convert_bq35_v2.cpp
+)
+target_link_libraries(bq35_to_v2 PRIVATE pthread)

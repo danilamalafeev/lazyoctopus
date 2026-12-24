@@ -2271,3 +2271,223 @@ kernel void qwen35_split_kv_reduce(
     oh[lane]       = half4((o0 * il) / (1.0f + exp(-float4(g4[lane]))));
     oh[32u + lane] = half4((o1 * il) / (1.0f + exp(-float4(g4[32u + lane]))));
 }
+
+// =============================================================================
+// Base-243 (5 trits/byte, BQ35 v2) decode GEMV (M=1). Single-layout opt-in:
+// g128 groups = 26 bytes: A = 24 bytes (6 uint32 = 120 trits) + B = 2 bytes
+// (trits 120..127 as uint16); scales identical g128 FP16. Codes = trit+1 in {0,1,2};
+// dot(codes, x) - GS[g] == dot(trits, x). Same ascending-k half4 FMA chain as the
+// 2bit_g128 m1 kernel -> bit-identical outputs. LUT (device, L1-cached) maps a byte
+// -> 5 half codes (uint4: 4 halfs + 5th half in .z low16).
+// =============================================================================
+inline void b243_word4(uint4 L0, uint4 L1, uint4 L2, uint4 L3,
+    thread half4& w0, thread half4& w1, thread half4& w2, thread half4& w3, thread half4& w4) {
+    const half4 lo0 = as_type<half4>(uint2(L0.x, L0.y)); const half hi0 = as_type<half>(ushort(L0.z & 0xffffu));
+    const half4 lo1 = as_type<half4>(uint2(L1.x, L1.y)); const half hi1 = as_type<half>(ushort(L1.z & 0xffffu));
+    const half4 lo2 = as_type<half4>(uint2(L2.x, L2.y)); const half hi2 = as_type<half>(ushort(L2.z & 0xffffu));
+    const half4 lo3 = as_type<half4>(uint2(L3.x, L3.y)); const half hi3 = as_type<half>(ushort(L3.z & 0xffffu));
+    w0 = lo0;
+    w1 = half4(hi0, lo1.x, lo1.y, lo1.z);
+    w2 = half4(lo1.w, hi1, lo2.x, lo2.y);
+    w3 = half4(lo2.z, lo2.w, hi2, lo3.x);
+    w4 = half4(lo3.y, lo3.z, lo3.w, hi3);
+}
+
+inline void gemv_b243_row_m1(
+    device const half4* x4, device const uint4* lut, device const float* GS,
+    device const uint2* rowA, device const ushort* rowB, device const half* rowS,
+    device half* Y, uint N_out, uint row, uint sl, uint ng
+) {
+    float acc = 0.0f;
+    for (uint g = sl; g < ng; g += 8u) {
+        const uint2 q0 = rowA[g * 3u + 0u];
+        const uint2 q1 = rowA[g * 3u + 1u];
+        const uint2 q2 = rowA[g * 3u + 2u];
+        const uint words[6] = { q0.x, q0.y, q1.x, q1.y, q2.x, q2.y };
+        const uint tail = uint(rowB[g]);
+        const uint xbase = g * 32u;
+        half4 h = 0.0h;
+        #pragma clang loop unroll(full)
+        for (uint wi = 0u; wi < 6u; ++wi) {
+            const uint u = words[wi];
+            const uchar4 b = as_type<uchar4>(u);
+            const uint4 L0 = lut[b.x], L1 = lut[b.y], L2 = lut[b.z], L3 = lut[b.w];
+            half4 w0, w1, w2, w3, w4;
+            b243_word4(L0, L1, L2, L3, w0, w1, w2, w3, w4);
+            const uint xi = xbase + wi * 5u;
+            h = fma(w0, x4[xi + 0u], h); h = fma(w1, x4[xi + 1u], h);
+            h = fma(w2, x4[xi + 2u], h); h = fma(w3, x4[xi + 3u], h);
+            h = fma(w4, x4[xi + 4u], h);
+        }
+        {
+            const uint b0 = tail & 0xffu, b1 = (tail >> 8) & 0xffu;
+            const uint4 L0 = lut[b0], L1 = lut[b1];
+            const half4 lo0 = as_type<half4>(uint2(L0.x, L0.y));
+            const half hi0 = as_type<half>(ushort(L0.z & 0xffffu));
+            const half4 lo1 = as_type<half4>(uint2(L1.x, L1.y));
+            h = fma(lo0, x4[xbase + 30u], h);
+            h = fma(half4(hi0, lo1.x, lo1.y, lo1.z), x4[xbase + 31u], h);
+        }
+        const float sg = float(rowS[g]);
+        acc += ((float(h.x + h.y) + float(h.z + h.w)) - GS[g]) * sg;
+    }
+    acc += simd_shuffle_xor(acc, 4u); acc += simd_shuffle_xor(acc, 2u); acc += simd_shuffle_xor(acc, 1u);
+    if (sl == 0u) Y[row] = half(acc);
+}
+
+kernel void gemv_b243_q35_m1(
+    device const half* X [[buffer(0)]], device const uint2* WA [[buffer(1)]],
+    device const ushort* WB [[buffer(2)]], device const half* scales [[buffer(3)]],
+    device half* Y [[buffer(4)]], device const float* GS [[buffer(5)]],
+    constant Q35LinearParams& p [[buffer(6)]], device const uint4* lut [[buffer(7)]],
+    uint sg_id [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+    uint2 tg_pos [[threadgroup_position_in_grid]]
+) {
+    const uint row = tg_pos.x * 8u + sg_id * 4u + (lane >> 3);
+    const uint sl = lane & 7u;
+    const uint ng = p.num_g;
+    if (row >= p.N) return;
+    device const half4* x4 = reinterpret_cast<device const half4*>(X);
+    gemv_b243_row_m1(x4, lut, GS, WA + ulong(row) * (ng * 3u), WB + ulong(row) * ng,
+                     scales + ulong(row) * ng, Y, p.N, row, sl, ng);
+}
+
+kernel void gemv_b243_pair_q35_m1(
+    device const half* X [[buffer(0)]],
+    device const uint2* WA1 [[buffer(1)]], device const ushort* WB1 [[buffer(2)]],
+    device const half* S1 [[buffer(3)]], device half* Y1 [[buffer(4)]],
+    device const uint2* WA2 [[buffer(5)]], device const ushort* WB2 [[buffer(6)]],
+    device const half* S2 [[buffer(7)]], device half* Y2 [[buffer(8)]],
+    device const float* GS [[buffer(9)]], constant Q35LinearParams& p [[buffer(10)]],
+    constant uint& N2 [[buffer(11)]], device const uint4* lut [[buffer(12)]],
+    uint sg_id [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+    uint2 tg_pos [[threadgroup_position_in_grid]]
+) {
+    const uint row = tg_pos.x * 8u + sg_id * 4u + (lane >> 3);
+    const uint sl = lane & 7u;
+    const uint ng = p.num_g;
+    const uint N1 = p.N;
+    if (row >= N1 + N2) return;
+    device const half4* x4 = reinterpret_cast<device const half4*>(X);
+    if (row < N1) {
+        gemv_b243_row_m1(x4, lut, GS, WA1 + ulong(row) * (ng * 3u), WB1 + ulong(row) * ng,
+                         S1 + ulong(row) * ng, Y1, N1, row, sl, ng);
+    } else {
+        const uint r2 = row - N1;
+        gemv_b243_row_m1(x4, lut, GS, WA2 + ulong(r2) * (ng * 3u), WB2 + ulong(r2) * ng,
+                         S2 + ulong(r2) * ng, Y2, N2, r2, sl, ng);
+    }
+}
+
+kernel void lm_head_b243_argmax_q35(
+    device const half* x [[buffer(0)]], device const uint2* WA [[buffer(1)]],
+    device const ushort* WB [[buffer(2)]], device const half* scales [[buffer(3)]],
+    device float* tg_vals [[buffer(4)]], device uint* tg_idxs [[buffer(5)]],
+    device const float* GS [[buffer(6)]], constant uint2& vp [[buffer(7)]],
+    device const uint4* lut [[buffer(8)]],
+    uint tid [[thread_index_in_threadgroup]], uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint tg_id [[threadgroup_position_in_grid]]
+) {
+    const uint r = lane >> 3, sl = lane & 7u, v = tg_id * 8u + sg_id * 4u + r;
+    float sum = -INFINITY;
+    if (v < vp.x) {
+        const uint ng = vp.y >> 7;
+        device const half4* x4 = reinterpret_cast<device const half4*>(x);
+        device const uint2* rowA = WA + ulong(v) * (ng * 3u);
+        device const ushort* rowB = WB + ulong(v) * ng;
+        device const half* sr = scales + ulong(v) * ng;
+        float acc = 0.0f;
+        for (uint g = sl; g < ng; g += 8u) {
+            const uint2 q0 = rowA[g * 3u + 0u];
+            const uint2 q1 = rowA[g * 3u + 1u];
+            const uint2 q2 = rowA[g * 3u + 2u];
+            const uint words[6] = { q0.x, q0.y, q1.x, q1.y, q2.x, q2.y };
+            const uint tail = uint(rowB[g]);
+            const uint xbase = g * 32u;
+            half4 h = 0.0h;
+            #pragma clang loop unroll(full)
+            for (uint wi = 0u; wi < 6u; ++wi) {
+                const uint u = words[wi];
+                const uchar4 b = as_type<uchar4>(u);
+                const uint4 L0 = lut[b.x], L1 = lut[b.y], L2 = lut[b.z], L3 = lut[b.w];
+                half4 w0, w1, w2, w3, w4;
+                b243_word4(L0, L1, L2, L3, w0, w1, w2, w3, w4);
+                const uint xi = xbase + wi * 5u;
+                h = fma(w0, x4[xi + 0u], h); h = fma(w1, x4[xi + 1u], h);
+                h = fma(w2, x4[xi + 2u], h); h = fma(w3, x4[xi + 3u], h);
+                h = fma(w4, x4[xi + 4u], h);
+            }
+            {
+                const uint b0 = tail & 0xffu, b1 = (tail >> 8) & 0xffu;
+                const uint4 L0 = lut[b0], L1 = lut[b1];
+                const half4 lo0 = as_type<half4>(uint2(L0.x, L0.y));
+                const half hi0 = as_type<half>(ushort(L0.z & 0xffffu));
+                const half4 lo1 = as_type<half4>(uint2(L1.x, L1.y));
+                h = fma(lo0, x4[xbase + 30u], h);
+                h = fma(half4(hi0, lo1.x, lo1.y, lo1.z), x4[xbase + 31u], h);
+            }
+            acc += ((float(h.x + h.y) + float(h.z + h.w)) - GS[g]) * float(sr[g]);
+        }
+        acc += simd_shuffle_xor(acc, 4u); acc += simd_shuffle_xor(acc, 2u); acc += simd_shuffle_xor(acc, 1u);
+        sum = acc;
+    }
+    threadgroup float sv[8]; threadgroup uint si[8];
+    if (sl == 0u) { sv[sg_id * 4u + r] = sum; si[sg_id * 4u + r] = v; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float bv = sv[0]; uint bi = si[0];
+        for (uint i = 1u; i < 8u; ++i) if (sv[i] > bv || (sv[i] == bv && si[i] < bi)) { bv = sv[i]; bi = si[i]; }
+        tg_vals[tg_id] = bv; tg_idxs[tg_id] = bi;
+    }
+}
+
+inline uint b243_digit_code(uint b, uint d) {
+    const uint q0 = (b * 171u) >> 9;
+    const uint q1 = (b * 57u) >> 9;
+    const uint q2 = (b * 19u) >> 9;
+    const uint q3 = (b * 203u) >> 14;
+    return (d == 0u) ? (b - 3u * q0) : (d == 1u) ? (q0 - 3u * q1) : (d == 2u) ? (q1 - 3u * q2)
+         : (d == 3u) ? (q2 - 3u * q3) : q3;
+}
+
+kernel void embed_lookup_b243_q35(
+    device const uint*   ids    [[buffer(0)]],
+    device const uint2*  WA     [[buffer(1)]],
+    device const ushort* WB     [[buffer(2)]],
+    device const half*   scales [[buffer(3)]],
+    device half*         Out    [[buffer(4)]],
+    constant uint4&      ep     [[buffer(5)]], // .x=M, .y=D, .z=V
+    uint2                gid    [[thread_position_in_grid]]
+) {
+    const uint g = gid.x, m = gid.y;
+    const uint M = ep.x, D = ep.y, V = ep.z, d16 = D >> 4;
+    if (m >= M || g >= d16) return;
+    const uint tid_tok = min(ids[m], V - 1u);
+    const uint ng = D >> 7;
+    const uint gg = g >> 3;
+    const uint p0 = (g & 7u) * 16u;
+    device const uint2* rowA = WA + ulong(tid_tok) * (ng * 3u) + ulong(gg) * 3u;
+    const uint2 q0 = rowA[0], q1 = rowA[1], q2 = rowA[2];
+    const uint words[6] = { q0.x, q0.y, q1.x, q1.y, q2.x, q2.y };
+    const uint tail = uint(WB[ulong(tid_tok) * ng + gg]);
+    const half s = scales[ulong(tid_tok) * ng + gg];
+    uint codes[16];
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < 16u; ++i) {
+        const uint p = p0 + i;
+        uint j, d;
+        if (p < 125u) { j = p / 5u; d = p - 5u * j; }
+        else { j = 25u; d = p - 125u; }
+        uint bv;
+        if (j < 24u) bv = (words[j >> 2] >> (8u * (j & 3u))) & 0xffu;
+        else bv = (j == 24u) ? (tail & 0xffu) : ((tail >> 8) & 0xffu);
+        codes[i] = b243_digit_code(bv, d);
+    }
+    device half4* o4 = reinterpret_cast<device half4*>(Out + ulong(m) * D + g * 16u);
+    #pragma clang loop unroll(full)
+    for (uint jj = 0u; jj < 4u; ++jj) {
+        const half4 c = half4(half(codes[jj * 4u + 0u]), half(codes[jj * 4u + 1u]),
+                              half(codes[jj * 4u + 2u]), half(codes[jj * 4u + 3u]));
+        o4[jj] = (c - 1.0h) * s;
+    }
+}
