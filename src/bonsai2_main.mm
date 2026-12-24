@@ -20,6 +20,10 @@
 #include <thread>
 #include <fcntl.h>
 #include <map>
+#include <memory>
+#include <mutex>
+#include <condition_variable>
+#include <deque>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -29,6 +33,7 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -1427,7 +1432,7 @@ static int read_http_request(int fd, HttpRequest& req) {
     return HR_OK;
 }
 
-static void send_json(int fd, int status, const std::string& body, const std::string& extra_headers = "") {
+static std::string json_http_response(int status, const std::string& body, const std::string& extra_headers = "") {
     const char* reason = "OK";
     switch (status) {
         case 200: reason = "OK"; break;
@@ -1445,8 +1450,108 @@ static void send_json(int fd, int status, const std::string& body, const std::st
       << "Content-Length: " << body.size() << "\r\n"
       << "Connection: close\r\n"
       << extra_headers << "\r\n";
-    send_str(fd, h.str());
-    send_str(fd, body);
+    h << body;
+    return h.str();
+}
+
+static void send_json(int fd, int status, const std::string& body, const std::string& extra_headers = "") {
+    send_str(fd, json_http_response(status, body, extra_headers));
+}
+
+// W6: connection object shared between the socket I/O thread and the single-threaded
+// Metal worker. The worker only appends response/SSE bytes to `out` (lock-protected) and
+// never blocks on socket writes; the I/O thread owns accept/read/flush/close/disconnect
+// detection and sets `cancel` immediately on peer disconnect.
+struct ServeConn {
+    int fd = -1;
+    int wake_w = -1;   // I/O thread wake pipe write end (notified after out/finish updates)
+    std::mutex omtx;
+    std::string out;
+    bool worker_done = false;
+    bool close_after_flush = false;
+    std::atomic<bool> cancel{false};
+    std::atomic<bool> peer_gone{false};
+    // incremental HTTP request parser state (I/O thread only)
+    bool headers_parsed = false;
+    bool sent_100 = false;
+    bool parse_done = false;
+    std::size_t head_end = 0;
+    std::size_t content_len = 0;
+    HttpRequest req;
+    std::string inbuf;
+};
+
+static bool conn_append_raw(ServeConn* c, const char* data, std::size_t n) {
+    if (!c || c->cancel.load(std::memory_order_relaxed) || c->peer_gone.load(std::memory_order_relaxed)) return false;
+    {
+        std::lock_guard<std::mutex> lk(c->omtx);
+        c->out.append(data, n);
+    }
+    if (c->wake_w >= 0) { const char b = 1; const ssize_t r = ::write(c->wake_w, &b, 1); (void)r; }
+    return true;
+}
+static bool conn_append(ServeConn* c, const std::string& s) { return conn_append_raw(c, s.data(), s.size()); }
+static bool conn_send_json(ServeConn* c, int status, const std::string& body, const std::string& extra_headers = "") {
+    return conn_append(c, json_http_response(status, body, extra_headers));
+}
+static void conn_finish(ServeConn* c) {
+    if (!c) return;
+    {
+        std::lock_guard<std::mutex> lk(c->omtx);
+        c->worker_done = true;
+        c->close_after_flush = true;
+    }
+    if (c->wake_w >= 0) { const char b = 1; const ssize_t r = ::write(c->wake_w, &b, 1); (void)r; }
+}
+
+// Incremental HTTP/1.1 head parser: identical validation order/statuses to read_http_request.
+static int parse_http_head(const std::string& head, HttpRequest& req, std::size_t& content_len, bool& want_100) {
+    want_100 = false;
+    content_len = 0;
+    const std::size_t line_end = head.find("\r\n");
+    {
+        std::istringstream iss(head.substr(0, line_end));
+        iss >> req.method >> req.path;
+    }
+    if (req.method.empty() || req.path.empty()) return HR_BAD_REQUEST;
+    std::size_t pos = (line_end == std::string::npos) ? head.size() : line_end + 2;
+    std::size_t header_count = 0;
+    while (pos < head.size()) {
+        const std::size_t e = head.find("\r\n", pos);
+        const std::size_t line_len = (e == std::string::npos) ? (head.size() - pos) : (e - pos);
+        if (line_len > kMaxHeaderLine) return HR_HEADERS_TOO_LARGE;
+        if (++header_count > kMaxHeaderCount) return HR_HEADERS_TOO_LARGE;
+        const std::string line = head.substr(pos, line_len);
+        const std::size_t c = line.find(':');
+        if (c != std::string::npos) {
+            std::string k = line.substr(0, c);
+            std::string v = line.substr(c + 1);
+            while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.erase(v.begin());
+            req.headers.emplace_back(std::move(k), std::move(v));
+        }
+        if (e == std::string::npos) break;
+        pos = e + 2;
+    }
+    if (!req.header("transfer-encoding").empty()) return HR_UNSUPPORTED;
+    int cl_count = 0;
+    bool cl_bad = false;
+    for (const auto& kv : req.headers) {
+        if (lower_str(kv.first) != "content-length") continue;
+        ++cl_count;
+        const std::string& v = kv.second;
+        if (v.empty()) { cl_bad = true; continue; }
+        unsigned long long acc = 0;
+        for (char ch : v) {
+            if (ch < '0' || ch > '9') { cl_bad = true; break; }
+            if (acc > (1ULL << 40)) { cl_bad = true; break; }
+            acc = acc * 10u + static_cast<unsigned long long>(ch - '0');
+        }
+        content_len = std::size_t(acc);
+    }
+    if (cl_bad || cl_count > 1) return HR_BAD_REQUEST;
+    if (content_len > kMaxBodyBytes) return HR_TOO_LARGE;
+    if (lower_str(req.header("expect")).find("100-continue") != std::string::npos) want_100 = true;
+    return HR_OK;
 }
 
 static std::vector<uint32_t> json_ids_array(const JVal& v) {
@@ -2373,6 +2478,18 @@ int main(int argc, char** argv) { @autoreleasepool {
         std::string profile_kernels; uint32_t profile_pos = 0u;
         int async_depth = 4;
         int serve_port = 0;
+        int slots_arg = 1;            // W6: resident sequence slots (default legacy 1; `--slots` alone => 4)
+        bool slots_given = false;
+        int prefix_pool_arg = 4;      // W6: LRU prefix snapshot pool capacity (entries)
+        bool prefix_pool_given = false;
+        int prefix_pool_mb = 2048;    // W6: soft byte cap for RAM prefix pool (0 = unlimited)
+        auto argv_is_int = [](const char* s) -> bool {
+            if (!s || !*s) return false;
+            int k = 0; if (s[0] == '-' || s[0] == '+') k = 1;
+            if (!s[k]) return false;
+            for (; s[k]; ++k) if (s[k] < '0' || s[k] > '9') return false;
+            return true;
+        };
         int prefill_chunk = 1024;  // T19/W2: auto-chunk prefill M > C (0 disables; --prefill-chunk overrides)
         std::string bind_addr = "127.0.0.1";
         std::string tokenizer_path, tokenize_text, detokenize_csv;
@@ -2400,6 +2517,17 @@ int main(int argc, char** argv) { @autoreleasepool {
             else if (a == "--save-prefix" && i + 1 < argc) save_prefix_path = argv[++i];
             else if (a == "--load-prefix" && i + 1 < argc) load_prefix_path = argv[++i];
             else if (a == "--serve" && i + 1 < argc) serve_port = std::atoi(argv[++i]);
+            else if (a == "--slots") {
+                slots_given = true;
+                if (i + 1 < argc && argv_is_int(argv[i + 1])) slots_arg = std::atoi(argv[++i]);
+                else slots_arg = 4;
+            }
+            else if (a == "--prefix-pool") {
+                prefix_pool_given = true;
+                if (i + 1 < argc && argv_is_int(argv[i + 1])) prefix_pool_arg = std::atoi(argv[++i]);
+                else prefix_pool_arg = 4;
+            }
+            else if (a == "--prefix-pool-mb" && i + 1 < argc) prefix_pool_mb = std::max(0, std::atoi(argv[++i]));
             else if (a == "--prefill-chunk" && i + 1 < argc) prefill_chunk = std::max(0, std::atoi(argv[++i]));
             else if (a == "--prefill-fp16") prefill_fp16 = true;  // audit: force FP16 OTF MPP prefill (skip T21 INT8)
             else if (a == "--dump-logits") {
@@ -2421,6 +2549,12 @@ int main(int argc, char** argv) { @autoreleasepool {
         if ((!save_prefix_path.empty() || !load_prefix_path.empty()) && !mtp_path.empty())
             throw std::runtime_error("--save-prefix/--load-prefix are not supported together with --mtp");
         if (serve_port < 0 || serve_port > 65535) throw std::runtime_error("Invalid --serve port");
+        if (slots_given && (slots_arg < 1 || slots_arg > 8))
+            throw std::runtime_error("Invalid --slots N (must be 1..8, max 8): " + std::to_string(slots_arg));
+        if (prefix_pool_given && prefix_pool_arg < 0)
+            throw std::runtime_error("Invalid --prefix-pool N (must be >= 0)");
+        if ((slots_given || prefix_pool_given) && serve_port <= 0)
+            throw std::runtime_error("--slots/--prefix-pool are only supported together with --serve");
         if (serve_port > 0) {
             if (!save_prefix_path.empty() || !load_prefix_path.empty())
                 throw std::runtime_error("--serve cannot be combined with --save-prefix/--load-prefix");
@@ -2637,6 +2771,10 @@ int main(int argc, char** argv) { @autoreleasepool {
             return (margin >= thr) ? 2u : 1u;
         };
         const uint32_t n_gdn_slots = mtp_path.empty() ? 1u : (max_k + 2u);
+        // W6: multi-slot mode (--slots N > 1) allocates N independent resident GDN/SSM
+        // state slot groups per linear layer (base = slot_idx * n_gdn_slots).
+        const uint32_t serve_n_slots = (serve_port > 0) ? uint32_t(std::max(1, slots_arg)) : 1u;
+        const uint32_t gdn_pool_slots = n_gdn_slots * serve_n_slots;
         std::vector<Q35Layer> layers(hdr.num_layers);
         std::size_t weight_bytes = 0;
         for (uint32_t i = 0; i < hdr.num_layers; ++i) {
@@ -2651,8 +2789,8 @@ int main(int argc, char** argv) { @autoreleasepool {
                 ly.A_log = read_buf(dev, ifs, hdr.nv * 4); ly.dt_bias = read_buf(dev, ifs, hdr.nv * 4);
                 ly.gdn_norm = read_buf(dev, ifs, hdr.dv * 2);
                 ly.out_signs = read_buf(dev, ifs, vd * 2); ly.out_proj = read_q2(dev, ifs, b243_model);
-                ly.conv_pool = [dev newBufferWithLength:n_gdn_slots * 3ULL * conv_dim * 2 options:MTLResourceStorageModeShared];
-                ly.ssm_pool  = [dev newBufferWithLength:std::size_t(n_gdn_slots) * hdr.nv * hdr.dv * hdr.dk * 4 options:MTLResourceStorageModeShared];
+                ly.conv_pool = [dev newBufferWithLength:std::size_t(gdn_pool_slots) * 3ULL * conv_dim * 2 options:MTLResourceStorageModeShared];
+                ly.ssm_pool  = [dev newBufferWithLength:std::size_t(gdn_pool_slots) * hdr.nv * hdr.dv * hdr.dk * 4 options:MTLResourceStorageModeShared];
                 std::memset(ly.conv_pool.contents, 0, ly.conv_pool.length);
                 std::memset(ly.ssm_pool.contents, 0, ly.ssm_pool.length);
                 ly.cur_slot = 0u;
@@ -2771,6 +2909,7 @@ int main(int argc, char** argv) { @autoreleasepool {
         }
 
         uint32_t gdn_snap_slots[4] = {0, 0, 0, 0};
+        uint32_t gdn_slot_base = 0u;  // W6: first GDN pool slot of the currently bound sequence slot
         const uint32_t gdn_split_cap = (prefill_chunk > 0) ? uint32_t(prefill_chunk) : 0u;
         // T19: chunked prefill gate. Chunk lengths and M must both be multiples of 256 so the
         // MPP kernel dispatch (bm256_bk256 vs bm128) and K-tile accumulation order stay identical
@@ -2812,7 +2951,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                 uint32_t so[4] = {ly.cur_slot, ly.cur_slot, ly.cur_slot, ly.cur_slot};
                 if (snap_mode != 0u) {
                     uint32_t k = 0;
-                    for (uint32_t sl = 0; sl < n_gdn_slots && k < 4u; ++sl) if (sl != ly.cur_slot) so[k++] = sl;
+                    for (uint32_t sl = gdn_slot_base; sl < gdn_slot_base + n_gdn_slots && k < 4u; ++sl) if (sl != ly.cur_slot) so[k++] = sl;
                     if (!saved_snaps) { std::memcpy(gdn_snap_slots, so, sizeof(so)); saved_snaps = true; }
                 }
                 uint32_t cp[4] = {Mm, conv_dim, snap_mode, ly.cur_slot};
@@ -3625,7 +3764,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                             uint32_t so[4] = {ly.cur_slot, ly.cur_slot, ly.cur_slot, ly.cur_slot};
                             if (snap_mode != 0u) {
                                 uint32_t k = 0;
-                                for (uint32_t sl = 0; sl < n_gdn_slots && k < 4u; ++sl) if (sl != ly.cur_slot) so[k++] = sl;
+                                for (uint32_t sl = gdn_slot_base; sl < gdn_slot_base + n_gdn_slots && k < 4u; ++sl) if (sl != ly.cur_slot) so[k++] = sl;
                                 if (!saved_snaps) { std::memcpy(gdn_snap_slots, so, sizeof(so)); saved_snaps = true; }
                             }
                             uint32_t cp[4] = {M_p, conv_dim, snap_mode, ly.cur_slot};
@@ -3735,7 +3874,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                         uint32_t so[4] = {ly.cur_slot, ly.cur_slot, ly.cur_slot, ly.cur_slot};
                         if (snap_mode != 0u) {
                             uint32_t k = 0;
-                            for (uint32_t sl = 0; sl < n_gdn_slots && k < 4u; ++sl) if (sl != ly.cur_slot) so[k++] = sl;
+                            for (uint32_t sl = gdn_slot_base; sl < gdn_slot_base + n_gdn_slots && k < 4u; ++sl) if (sl != ly.cur_slot) so[k++] = sl;
                             if (!saved_snaps) { std::memcpy(gdn_snap_slots, so, sizeof(so)); saved_snaps = true; }
                         }
                         uint32_t cp[4] = {M_p, conv_dim, snap_mode, ly.cur_slot};
@@ -3965,15 +4104,33 @@ int main(int argc, char** argv) { @autoreleasepool {
         // and prefills only the suffix; otherwise the full prompt is prefilled.
         // ===================================================================
         if (serve_port > 0) {
-            struct LayerSnap { id<MTLBuffer> k = nil, v = nil, conv = nil, ssm = nil; };
-            std::vector<LayerSnap> snaps(hdr.num_layers);
+            // W6: server modes.
+            //  - legacy   (no new flags): slots=1, single-snapshot prefix reuse (byte-compatible
+            //              with all pre-W6 tests / single-slot performance).
+            //  - scheduler (--slots N>1 or explicit --prefix-pool N): N independent resident
+            //              slots + LRU forkable in-RAM prefix snapshot pool + round-robin stepping.
+            const bool scheduler_mode = (slots_given && slots_arg > 1) || prefix_pool_given;
+            const int serve_slots = scheduler_mode ? slots_arg : 1;
+            const bool pool_mode = scheduler_mode;
+            const int pool_capacity = prefix_pool_given ? prefix_pool_arg : 4;
+            const uint32_t cur_model_format = model_format_tag(hdr);
+            const char* cur_model_format_name = model_format_name(cur_model_format);
             const std::size_t conv_slot_bytes = std::size_t(3u) * conv_dim * 2u;
             const std::size_t ssm_slot_bytes  = std::size_t(hdr.nv) * hdr.dv * hdr.dk * 4u;
             const std::size_t kv_slot_bytes   = std::size_t(max_seq) * hdr.nkv * hdr.hd * 2u;
-            for (uint32_t i = 0; i < hdr.num_layers; ++i) {
-                auto& sn = snaps[i];
-                if (layers[i].is_linear) { sn.conv = mk(conv_slot_bytes); sn.ssm = mk(ssm_slot_bytes); }
-                else { sn.k = mk(kv_slot_bytes); sn.v = mk(kv_slot_bytes); }
+            std::atomic<uint64_t> stat_prefix_hits{0}, stat_prefix_misses{0};
+            std::atomic<int> stat_active_slots{0};
+            std::atomic<uint64_t> stat_pool_bytes{0};
+            std::atomic<int> stat_pool_entries{0};
+            struct LayerSnap { id<MTLBuffer> k = nil, v = nil, conv = nil, ssm = nil; };
+            std::vector<LayerSnap> snaps;
+            if (!scheduler_mode) {
+                snaps.resize(hdr.num_layers);
+                for (uint32_t i = 0; i < hdr.num_layers; ++i) {
+                    auto& sn = snaps[i];
+                    if (layers[i].is_linear) { sn.conv = mk(conv_slot_bytes); sn.ssm = mk(ssm_slot_bytes); }
+                    else { sn.k = mk(kv_slot_bytes); sn.v = mk(kv_slot_bytes); }
+                }
             }
             std::vector<uint32_t> snap_prompt;
             bool snap_valid = false;
@@ -3983,9 +4140,11 @@ int main(int argc, char** argv) { @autoreleasepool {
             id<MTLBuffer> mtp_sn_k = nil, mtp_sn_v = nil;
             std::vector<uint8_t> snap_last_hidden, restored_last_hidden;
             if (mtp.loaded) {
-                const std::size_t mtp_kv_bytes = std::size_t(max_seq) * mtp.nkv * mtp.hd * 2u;
-                mtp_sn_k = mk(mtp_kv_bytes);
-                mtp_sn_v = mk(mtp_kv_bytes);
+                if (!scheduler_mode) {
+                    const std::size_t mtp_kv_bytes = std::size_t(max_seq) * mtp.nkv * mtp.hd * 2u;
+                    mtp_sn_k = mk(mtp_kv_bytes);
+                    mtp_sn_v = mk(mtp_kv_bytes);
+                }
                 snap_last_hidden.assign(std::size_t(D) * 2u, 0u);
                 restored_last_hidden.assign(std::size_t(D) * 2u, 0u);
             }
@@ -4089,13 +4248,44 @@ int main(int argc, char** argv) { @autoreleasepool {
                 if (v >= 1 && v <= 16) serve_async_depth = v;
             }
 
-            auto handle_http = [&](int cfd, const HttpRequest& req) {
+            auto build_health_json = [&]() -> std::string {
+                const int active = stat_active_slots.load();
+                const int total = serve_slots;
+                const int free_s = std::max(0, total - active);
+                const uint64_t hits = stat_prefix_hits.load();
+                const uint64_t misses = stat_prefix_misses.load();
+                const double rate = (hits + misses) > 0 ? double(hits) / double(hits + misses) : 0.0;
+                const int cache_size = pool_mode ? stat_pool_entries.load() : (snap_valid ? 1 : 0);
+                const int cache_cap = pool_mode ? pool_capacity : (prefix_pool_given ? prefix_pool_arg : 1);
+                const char* pmode = pool_mode ? (pool_capacity > 0 ? "lru" : "off")
+                                              : (prefix_pool_given && prefix_pool_arg == 0 ? "off" : "legacy");
+                std::ostringstream hb;
+                hb.setf(std::ios::fixed); hb.precision(6);
+                hb << "{\"status\":\"ok\",\"model\":\"" << model_id
+                   << "\",\"model_id\":\"" << model_id
+                   << "\",\"model_format\":\"" << cur_model_format_name << "\""
+                   << ",\"total_slots\":" << total
+                   << ",\"active_slots\":" << active
+                   << ",\"free_slots\":" << free_s
+                   << ",\"prefix_pool_mode\":\"" << pmode << "\""
+                   << ",\"prefix_cache_size\":" << cache_size
+                   << ",\"prefix_cache_capacity\":" << cache_cap
+                   << ",\"prefix_cache_hits\":" << hits
+                   << ",\"prefix_cache_misses\":" << misses
+                   << ",\"prefix_cache_hit_rate\":" << rate
+                   << ",\"prefix_cache_bytes\":" << stat_pool_bytes.load()
+                   << "}";
+                return hb.str();
+            };
+
+            auto handle_http = [&](ServeConn* conn, const HttpRequest& req) {
                 std::string path = req.path;
                 const std::size_t qpos = path.find('?');
                 if (qpos != std::string::npos) path = path.substr(0, qpos);
 
                 if (path == "/health" && req.method == "GET") {
-                    send_json(cfd, 200, "{\"status\":\"ok\",\"model\":\"" + model_id + "\"}");
+                    const std::string hb = build_health_json();
+                    conn_send_json(conn, 200, hb);
                     return;
                 }
                 if (path == "/v1/models" && req.method == "GET") {
@@ -4103,28 +4293,31 @@ int main(int argc, char** argv) { @autoreleasepool {
                     std::ostringstream body;
                     body << "{\"object\":\"list\",\"data\":[{\"id\":\"" << model_id
                          << "\",\"object\":\"model\",\"created\":" << created
-                         << ",\"owned_by\":\"ternary-metal-engine\"}]}";
-                    send_json(cfd, 200, body.str());
+                         << ",\"owned_by\":\"ternary-metal-engine\""
+                         << ",\"model_format\":\"" << cur_model_format_name << "\""
+                         << ",\"slots\":" << serve_slots << "}]}";
+                    conn_send_json(conn, 200, body.str());
                     return;
                 }
                 if (path.rfind("/v1/models/", 0) == 0) {
                     if (req.method != "GET") {
-                        send_json(cfd, 405, json_error("method not allowed; use GET"));
+                        conn_send_json(conn, 405, json_error("method not allowed; use GET"));
                         return;
                     }
                     const std::string id = path.substr(std::string("/v1/models/").size());
                     if (id != model_id) {
-                        send_json(cfd, 404, json_error("model not found: " + id));
+                        conn_send_json(conn, 404, json_error("model not found: " + id));
                         return;
                     }
                     const long long created = static_cast<long long>(std::time(nullptr));
-                    send_json(cfd, 200, "{\"id\":\"" + model_id + "\",\"object\":\"model\",\"created\":" +
-                                        std::to_string(created) + ",\"owned_by\":\"ternary-metal-engine\"}");
+                    conn_send_json(conn, 200, "{\"id\":\"" + model_id + "\",\"object\":\"model\",\"created\":" +
+                                        std::to_string(created) + ",\"owned_by\":\"ternary-metal-engine\""
+                                        ",\"model_format\":\"" + cur_model_format_name + "\"}");
                     return;
                 }
                 if (path == "/v1/chat/completions") {
                     if (req.method != "POST") {
-                        send_json(cfd, 405, json_error("method not allowed; use POST"));
+                        conn_send_json(conn, 405, json_error("method not allowed; use POST"));
                         return;
                     }
                     const JVal root = JsonParser(req.body).parse();
@@ -4225,7 +4418,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                         tool_parse_enabled = tools_prompt_enabled;
                         if (!tok.loaded && (tools_prompt_enabled || !request_tools.empty() || tc_mode == TC_NAMED ||
                                             tc_mode == TC_REQUIRED || has_tool_messages)) {
-                            send_json(cfd, 400, json_error("--tokenizer is required for tools/tool_choice/tool messages"));
+                            conn_send_json(conn, 400, json_error("--tokenizer is required for tools/tool_choice/tool messages"));
                             return;
                         }
                         if (tok.loaded) {
@@ -4332,17 +4525,17 @@ int main(int argc, char** argv) { @autoreleasepool {
                         }
                     }
                     if (prompt_ids.empty()) {
-                        send_json(cfd, 400, json_error("empty prompt: provide prompt_ids or messages"));
+                        conn_send_json(conn, 400, json_error("empty prompt: provide prompt_ids or messages"));
                         return;
                     }
                     const uint32_t P = uint32_t(prompt_ids.size());
                     if (P > max_seq) {
-                        send_json(cfd, 400, json_error("prompt length exceeds max_seq"));
+                        conn_send_json(conn, 400, json_error("prompt length exceeds max_seq"));
                         return;
                     }
                     for (uint32_t id : prompt_ids) {
                         if (id >= V) {
-                            send_json(cfd, 400, json_error("prompt token id out of range (must be < vocab " +
+                            conn_send_json(conn, 400, json_error("prompt token id out of range (must be < vocab " +
                                                            std::to_string(V) + "): " + std::to_string(id)));
                             return;
                         }
@@ -4353,7 +4546,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                     const JVal* topp_v = root.get("top_p");
                     if ((temp_v && temp_v->type == JVal::NUM && !std::isfinite(temp_v->num)) ||
                         (topp_v && topp_v->type == JVal::NUM && !std::isfinite(topp_v->num))) {
-                        send_json(cfd, 400, json_error("non-finite sampling parameter"));
+                        conn_send_json(conn, 400, json_error("non-finite sampling parameter"));
                         return;
                     }
                     int max_tokens = max_new;
@@ -4363,13 +4556,13 @@ int main(int argc, char** argv) { @autoreleasepool {
                         const char* mt_name = mct ? "max_completion_tokens" : "max_tokens";
                         if (mt->type == JVal::NUM) {
                             if (!std::isfinite(mt->num)) {
-                                send_json(cfd, 400, json_error(std::string("non-finite ") + mt_name));
+                                conn_send_json(conn, 400, json_error(std::string("non-finite ") + mt_name));
                                 return;
                             }
                             const double clamped = std::clamp(std::floor(mt->num), 1.0, 1000000.0);
                             max_tokens = int(clamped);
                         } else if (mt->type != JVal::NUL) {
-                            send_json(cfd, 400, json_error(std::string(mt_name) + " must be a number"));
+                            conn_send_json(conn, 400, json_error(std::string(mt_name) + " must be a number"));
                             return;
                         }
                     }
@@ -4397,7 +4590,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                             for (const auto& e : sp->arr) if (!add_stop(e)) { stop_ok = false; break; }
                         } else stop_ok = false;
                         if (!stop_ok) {
-                            send_json(cfd, 400, json_error("invalid stop: expected string or array of strings (max 32, 64 chars)"));
+                            conn_send_json(conn, 400, json_error("invalid stop: expected string or array of strings (max 32, 64 chars)"));
                             return;
                         }
                     }
@@ -4432,14 +4625,16 @@ int main(int argc, char** argv) { @autoreleasepool {
 
                     // Prefix decision: reuse only if the new prompt strictly extends the snapshot.
                     uint32_t reuse_len = 0;
+                    bool reuse_ok = false;
                     if (snap_valid && P > uint32_t(snap_prompt.size())) {
                         bool match = true;
                         for (std::size_t i = 0; i < snap_prompt.size(); ++i)
                             if (prompt_ids[i] != snap_prompt[i]) { match = false; break; }
-                        if (match) reuse_len = uint32_t(snap_prompt.size());
+                        if (match) { reuse_ok = true; reuse_len = uint32_t(snap_prompt.size()); }
                     }
                     const uint32_t suffix_len = P - reuse_len;
                     const bool prefix_reused = (reuse_len > 0);
+                    if (reuse_ok) stat_prefix_hits.fetch_add(1); else stat_prefix_misses.fetch_add(1);
 
                     double ttft_ms = 0.0;
                     if (prefix_reused) restore_snapshot(reuse_len);
@@ -4489,7 +4684,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                     bool send_failed = false;
                     auto send_or_fail = [&](const std::string& s) -> bool {
                         if (send_failed) return false;
-                        if (!send_all(cfd, s.data(), s.size())) { send_failed = true; return false; }
+                        if (!conn_append(conn, s)) { send_failed = true; return false; }
                         return true;
                     };
                     std::vector<uint32_t> gen;
@@ -4831,7 +5026,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                              << ",\"token_ids\":[";
                         for (std::size_t i = 0; i < gen.size(); ++i) body << (i ? "," : "") << gen[i];
                         body << "]}";
-                        send_json(cfd, 200, body.str(), std::string("X-Prefix-Reused: ") + reused_str + "\r\n");
+                        conn_send_json(conn, 200, body.str(), std::string("X-Prefix-Reused: ") + reused_str + "\r\n");
                     }
                     std::fprintf(stderr, "[serve] req#%llu prompt=%u reuse=%u suffix=%u max_tokens=%d stream=%d gen=%zu ttft=%.1fms finish=%s client_disconnected=%d stop_seqs=%zu sampling=greedy\n",
                                  (unsigned long long)cid, P, reuse_len, suffix_len, max_tokens, stream ? 1 : 0, gen.size(), ttft_ms,
@@ -4839,7 +5034,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                     std::fflush(stderr);
                     return;
                 }
-                send_json(cfd, 404, json_error("unknown endpoint: " + path));
+                conn_send_json(conn, 404, json_error("unknown endpoint: " + path));
             };
 
             std::signal(SIGPIPE, SIG_IGN);
@@ -4863,6 +5058,10 @@ int main(int argc, char** argv) { @autoreleasepool {
                 ::close(srv);
                 throw std::runtime_error("listen() failed");
             }
+            {
+                const int fl = ::fcntl(srv, F_GETFL, 0);
+                if (fl >= 0) ::fcntl(srv, F_SETFL, fl | O_NONBLOCK);
+            }
             if (mtp.loaded && adaptive_k)
                 std::fprintf(stderr, "[serve] MTP speculative decode ENABLED: %s | draft_k=adaptive(1..2, thr=%.2f) | gdn_slots=%u | prefix snapshot includes MTP head state\n",
                              mtp_path.c_str(), adapt_thresh, n_gdn_slots);
@@ -4874,42 +5073,1347 @@ int main(int argc, char** argv) { @autoreleasepool {
                          kMaxBodyBytes >> 20, mtp.loaded ? "mtp" : "base");
             std::fflush(stderr);
 
-            for (;;) {
-                sockaddr_in ca{};
-                socklen_t cl = sizeof(ca);
-                const int cfd = ::accept(srv, reinterpret_cast<sockaddr*>(&ca), &cl);
-                if (cfd < 0) { if (errno == EINTR) continue; break; }
-                const timeval rtv{120, 0};
-                const timeval stv{30, 0};
-                ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
-                ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
-#ifdef SO_NOSIGPIPE
-                const int nsp = 1;
-                ::setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &nsp, sizeof(nsp));
-#endif
-                try {
-                    HttpRequest req;
-                    const int rs = read_http_request(cfd, req);
-                    if (rs == HR_OK) {
-                        handle_http(cfd, req);
-                    } else if (rs == HR_TOO_LARGE) {
-                        send_json(cfd, 413, json_error("request body too large: Content-Length exceeds " +
-                                                       std::to_string(kMaxBodyBytes >> 20) + " MiB cap"));
-                    } else if (rs == HR_UNSUPPORTED) {
-                        send_json(cfd, 501, json_error("Transfer-Encoding (including chunked) is not supported; send a Content-Length body"));
-                    } else if (rs == HR_HEADERS_TOO_LARGE) {
-                        send_json(cfd, 431, json_error("request headers too large or too many"));
-                    } else if (rs == HR_BAD_REQUEST) {
-                        send_json(cfd, 400, json_error("malformed HTTP request (bad request line or Content-Length)"));
-                    }
-                } catch (const std::exception& ex) {
-                    send_json(cfd, 400, json_error(ex.what()));
-                }
-                ::close(cfd);
+            // ---------------------------------------------------------------
+            // W6: decoupled socket I/O thread (poll + non-blocking fds). It owns
+            // accept/read/incremental-HTTP parse/flush/close/disconnect detection and
+            // pushes parsed requests to the worker; the Metal worker only appends
+            // response/SSE bytes to `conn->out` and never blocks on socket writes.
+            // ---------------------------------------------------------------
+            struct IoShared {
+                std::mutex mtx;
+                std::condition_variable cv;
+                std::deque<std::pair<std::shared_ptr<ServeConn>, HttpRequest>> pending;
+            };
+            IoShared io;
+            int io_wake[2] = {-1, -1};
+            if (::pipe(io_wake) != 0) throw std::runtime_error("pipe() for server I/O wake failed");
+            for (int k = 0; k < 2; ++k) {
+                const int fl = ::fcntl(io_wake[k], F_GETFL, 0);
+                if (fl >= 0) ::fcntl(io_wake[k], F_SETFL, fl | O_NONBLOCK);
             }
-            wait_snap();
-            ::close(srv);
-            return 0;
+            std::thread io_thread([&]() {
+                std::vector<std::shared_ptr<ServeConn>> conns;
+                conns.reserve(64);
+                auto err_reply = [&](std::shared_ptr<ServeConn>& c, int st, const std::string& msg) {
+                    const std::string resp = json_http_response(st, json_error(msg));
+                    {
+                        std::lock_guard<std::mutex> lk(c->omtx);
+                        c->out += resp;
+                        c->worker_done = true;
+                        c->close_after_flush = true;
+                    }
+                    if (c->wake_w >= 0) { const char b = 1; const ssize_t r = ::write(c->wake_w, &b, 1); (void)r; }
+                };
+                auto close_fd = [&](std::shared_ptr<ServeConn>& c) {
+                    if (c->fd >= 0) { ::close(c->fd); c->fd = -1; }
+                };
+                auto mark_gone = [&](std::shared_ptr<ServeConn>& c) {
+                    c->peer_gone.store(true);
+                    c->cancel.store(true);
+                    close_fd(c);
+                    io.cv.notify_all();
+                };
+                auto try_parse = [&](std::shared_ptr<ServeConn>& c) -> int {
+                    // returns: 1 = complete request, 0 = need more bytes, -1 = error/invalid (response queued)
+                    if (!c->headers_parsed) {
+                        const std::size_t he = c->inbuf.find("\r\n\r\n");
+                        if (he == std::string::npos) {
+                            if (c->inbuf.size() > kMaxHeaderBytes) {
+                                err_reply(c, 431, "request headers too large or too many");
+                                c->parse_done = true;
+                                return -1;
+                            }
+                            return 0;
+                        }
+                        if (he > kMaxHeaderBytes) {
+                            err_reply(c, 431, "request headers too large or too many");
+                            c->parse_done = true;
+                            return -1;
+                        }
+                        std::size_t clen = 0;
+                        bool want100 = false;
+                        const int st = parse_http_head(c->inbuf.substr(0, he), c->req, clen, want100);
+                        if (st != HR_OK) {
+                            if (st == HR_TOO_LARGE)
+                                err_reply(c, 413, "request body too large: Content-Length exceeds " +
+                                                  std::to_string(kMaxBodyBytes >> 20) + " MiB cap");
+                            else if (st == HR_UNSUPPORTED)
+                                err_reply(c, 501, "Transfer-Encoding (including chunked) is not supported; send a Content-Length body");
+                            else if (st == HR_HEADERS_TOO_LARGE)
+                                err_reply(c, 431, "request headers too large or too many");
+                            else
+                                err_reply(c, 400, "malformed HTTP request (bad request line or Content-Length)");
+                            c->parse_done = true;
+                            return -1;
+                        }
+                        c->content_len = clen;
+                        c->head_end = he + 4;
+                        c->headers_parsed = true;
+                        if (want100 && clen > 0 && !c->sent_100) {
+                            {
+                                std::lock_guard<std::mutex> lk(c->omtx);
+                                c->out += "HTTP/1.1 100 Continue\r\n\r\n";
+                            }
+                            c->sent_100 = true;
+                        }
+                    }
+                    const std::size_t have = (c->inbuf.size() > c->head_end) ? (c->inbuf.size() - c->head_end) : 0;
+                    if (have >= c->content_len) {
+                        c->req.body.assign(c->inbuf, c->head_end, c->content_len);
+                        c->inbuf.clear();
+                        c->parse_done = true;
+                        return 1;
+                    }
+                    return 0;
+                };
+                for (;;) {
+                    std::vector<struct pollfd> pfds;
+                    std::vector<std::shared_ptr<ServeConn>> act;
+                    pfds.reserve(conns.size() + 2);
+                    act.reserve(conns.size());
+                    pfds.push_back({srv, POLLIN, 0});
+                    pfds.push_back({io_wake[0], POLLIN, 0});
+                    for (const auto& c : conns) {
+                        if (c->fd < 0) continue;
+                        short ev = POLLIN;
+                        { std::lock_guard<std::mutex> lk(c->omtx); if (!c->out.empty()) ev |= POLLOUT; }
+                        pfds.push_back({c->fd, ev, 0});
+                        act.push_back(c);
+                    }
+                    const int pr = ::poll(pfds.data(), pfds.size(), 100);
+                    if (pr < 0) { if (errno == EINTR) continue; break; }
+                    if (pfds[0].revents & POLLIN) {
+                        for (;;) {
+                            sockaddr_in ca{};
+                            socklen_t cl = sizeof(ca);
+                            const int cfd = ::accept(srv, reinterpret_cast<sockaddr*>(&ca), &cl);
+                            if (cfd < 0) { if (errno == EINTR) continue; break; }
+                            const int fl = ::fcntl(cfd, F_GETFL, 0);
+                            if (fl >= 0) ::fcntl(cfd, F_SETFL, fl | O_NONBLOCK);
+#ifdef SO_NOSIGPIPE
+                            const int nsp = 1;
+                            ::setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &nsp, sizeof(nsp));
+#endif
+                            auto c = std::make_shared<ServeConn>();
+                            c->fd = cfd;
+                            c->wake_w = io_wake[1];
+                            conns.push_back(std::move(c));
+                        }
+                    }
+                    if (pfds[1].revents & POLLIN) {
+                        char tmp[256];
+                        while (::read(io_wake[0], tmp, sizeof(tmp)) > 0) {}
+                    }
+                    for (std::size_t i = 0; i < act.size(); ++i) {
+                        const int rev = pfds[2 + i].revents;
+                        if (!rev) continue;
+                        auto& c = act[i];
+                        if (c->fd < 0) continue;
+                        if (rev & (POLLERR | POLLNVAL)) { mark_gone(c); continue; }
+                        if (rev & POLLIN) {
+                            if (!c->parse_done) {
+                                for (;;) {
+                                    char tmp[16384];
+                                    const ssize_t n = ::recv(c->fd, tmp, sizeof(tmp), 0);
+                                    if (n > 0) {
+                                        c->inbuf.append(tmp, std::size_t(n));
+                                        if (c->inbuf.size() > kMaxHeaderBytes + kMaxBodyBytes + 65536u) {
+                                            mark_gone(c);
+                                            break;
+                                        }
+                                        const int r = try_parse(c);
+                                        if (r < 0) break;
+                                        if (r == 1) {
+                                            {
+                                                std::lock_guard<std::mutex> lk(io.mtx);
+                                                io.pending.emplace_back(c, c->req);
+                                            }
+                                            io.cv.notify_all();
+                                            break;
+                                        }
+                                    } else if (n == 0) {
+                                        mark_gone(c);
+                                        break;
+                                    } else {
+                                        if (errno == EINTR) continue;
+                                        if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                                        mark_gone(c);
+                                        break;
+                                    }
+                                }
+                            } else {
+                                // Request already complete: detect peer close while worker streams.
+                                char pb = 0;
+                                const ssize_t n = ::recv(c->fd, &pb, 1, MSG_PEEK);
+                                if (n == 0) mark_gone(c);
+                                else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) mark_gone(c);
+                            }
+                        }
+                        if (c->fd >= 0 && (rev & POLLHUP)) {
+                            bool has_out = false;
+                            { std::lock_guard<std::mutex> lk(c->omtx); has_out = !c->out.empty(); }
+                            if (!has_out) mark_gone(c);
+                        }
+                    }
+                    // Flush responses/SSE buffered by the worker; close when done.
+                    for (auto& c : conns) {
+                        if (c->fd < 0) continue;
+                        bool fail = false, close_now = false;
+                        {
+                            std::lock_guard<std::mutex> lk(c->omtx);
+                            std::size_t off = 0;
+                            while (off < c->out.size()) {
+                                const ssize_t n = ::send(c->fd, c->out.data() + off, c->out.size() - off, 0);
+                                if (n > 0) off += std::size_t(n);
+                                else if (n < 0 && errno == EINTR) continue;
+                                else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+                                else { fail = true; break; }
+                            }
+                            if (off > 0) c->out.erase(0, off);
+                            if (!fail && c->worker_done && c->out.empty()) close_now = true;
+                        }
+                        if (fail) {
+                            c->peer_gone.store(true);
+                            c->cancel.store(true);
+                            close_fd(c);
+                            io.cv.notify_all();
+                        } else if (close_now) {
+                            close_fd(c);
+                        }
+                    }
+                    conns.erase(std::remove_if(conns.begin(), conns.end(),
+                                               [](const std::shared_ptr<ServeConn>& c) { return c->fd < 0; }),
+                                conns.end());
+                }
+            });
+            io_thread.detach();
+
+            // Legacy single-slot worker: one queued request at a time; compute path and
+            // responses/log format are byte-identical to the pre-W6 server. The I/O thread
+            // decouples socket writes/reads and sets conn->cancel on disconnect.
+            if (!scheduler_mode) {
+                for (;;) {
+                    std::pair<std::shared_ptr<ServeConn>, HttpRequest> item;
+                    {
+                        std::unique_lock<std::mutex> lk(io.mtx);
+                        io.cv.wait(lk, [&] { return !io.pending.empty(); });
+                        item = std::move(io.pending.front());
+                        io.pending.pop_front();
+                    }
+                    auto conn = item.first;
+                    if (conn->cancel.load()) { conn_finish(conn.get()); continue; }
+                    const bool is_gen = item.second.path.rfind("/v1/chat/completions", 0) == 0;
+                    if (is_gen) stat_active_slots.store(1);
+                    try {
+                        handle_http(conn.get(), item.second);
+                    } catch (const std::exception& ex) {
+                        conn_send_json(conn.get(), 400, json_error(ex.what()));
+                    }
+                    if (is_gen) stat_active_slots.store(0);
+                    conn_finish(conn.get());
+                }
+            } else {
+                // ============================================================
+                // W6 scheduler: N independent resident sequence slots sharing
+                // read-only weights, LRU forkable in-RAM prefix snapshot pool,
+                // non-blocking I/O thread, round-robin one-quantum stepping.
+                // ============================================================
+                struct GenSpec {
+                    std::vector<uint32_t> prompt_ids;
+                    uint32_t P = 0;
+                    int max_tokens = 64;
+                    bool stream = false;
+                    bool include_usage = false;
+                    std::vector<std::string> stop_strings;
+                };
+                struct SchedJob {
+                    std::shared_ptr<ServeConn> conn;
+                    GenSpec spec;
+                    uint32_t P = 0;
+                    uint32_t reuse_len = 0, suffix_len = 0;
+                    bool prefix_reused = false;
+                    uint64_t cid = 0;
+                    std::string cmpl_id;
+                    long long created = 0;
+                    const char* reused_str = "0";
+                    uint32_t cur = 0;
+                    uint32_t pos = 0;
+                    double ttft_ms = 0.0, mtp_pf_ms = 0.0;
+                    std::vector<uint32_t> gen;
+                    std::string stream_pending;
+                    bool send_failed = false;
+                    bool stopped = false;
+                    const char* finish_reason = "stop";
+                    bool logged = false;
+                    std::vector<uint8_t> restored_last_hidden;
+                    std::vector<uint8_t> snap_last_hidden;
+                    bool pf_started = false, pf_done = false, use_slicing = false, slice_ab_mpp = false;
+                    uint32_t pf_consumed = 0;
+                    bool post_done = false;
+                    id<MTLBuffer> dec_ring = nil;
+                    uint32_t* dec_rp = nullptr;
+                    struct SchedInflight { id<MTLCommandBuffer> cb; int step; };
+                    std::vector<SchedInflight> inflight;
+                    std::size_t head = 0;
+                    int issued = 0;
+                    int dec_cap = 0;
+                    double mtp_rgpu_ms = 0.0;
+                    uint32_t mtp_rounds = 0, mtp_accepted = 0, mtp_drafted = 0;
+                    uint32_t drafts[3] = {0, 0, 0};
+                    bool in_mtp_fallback = false;
+                };
+                struct PoolEntry {
+                    uint32_t format = 0;
+                    uint64_t fp = 0;
+                    uint64_t tick = 0;
+                    uint32_t hits = 0;  // fork/exact-match reuse count (protects shared prefixes from LRU eviction)
+                    std::vector<uint32_t> prompt_ids;
+                    uint32_t len = 0;
+                    uint32_t next_token = 0;
+                    std::size_t bytes = 0;
+                    std::vector<uint8_t> last_hidden;
+                    id<MTLBuffer> kv_k = nil, kv_v = nil;
+                    id<MTLBuffer> gdn_conv = nil, gdn_ssm = nil;
+                    id<MTLBuffer> mtp_k = nil, mtp_v = nil;
+                };
+                struct SchedSlot {
+                    bool busy = false;
+                    std::shared_ptr<ServeConn> conn;
+                    std::unique_ptr<SchedJob> job;
+                    uint32_t gdn_local = 0;
+                    std::vector<id<MTLBuffer>> k_cache, v_cache;
+                    id<MTLBuffer> mtp_k = nil, mtp_v = nil, mtp_seed_hidden = nil;
+                    uint32_t mtp_pos = 0, mtp_seed_token = 0;
+                    float mtp_seed_margin = 0.0f;
+                    bool mtp_has_seed = false;
+                };
+
+                const uint32_t n_slots = uint32_t(serve_slots);
+                const bool pool_on = pool_mode && pool_capacity > 0;
+                const uint64_t model_fp = pool_on ? model_fingerprint(model_path, hdr) : 0ull;
+                std::vector<uint32_t> linear_layers, full_layers;
+                for (uint32_t i = 0; i < hdr.num_layers; ++i) {
+                    if (layers[i].is_linear) linear_layers.push_back(i);
+                    else full_layers.push_back(i);
+                }
+                std::vector<SchedSlot> slots(n_slots);
+                for (uint32_t s = 0; s < n_slots; ++s) {
+                    auto& sl = slots[s];
+                    sl.k_cache.assign(hdr.num_layers, nil);
+                    sl.v_cache.assign(hdr.num_layers, nil);
+                    for (uint32_t i = 0; i < hdr.num_layers; ++i) {
+                        if (layers[i].is_linear) continue;
+                        if (s == 0u) {
+                            sl.k_cache[i] = layers[i].k_cache;
+                            sl.v_cache[i] = layers[i].v_cache;
+                        } else {
+                            const std::size_t kv_bytes = std::size_t(max_seq + 128u) * hdr.nkv * hdr.hd * 2u;
+                            sl.k_cache[i] = mk(kv_bytes);
+                            sl.v_cache[i] = mk(kv_bytes);
+                            std::memset(sl.v_cache[i].contents, 0, kv_bytes);
+                        }
+                    }
+                    if (mtp.loaded) {
+                        if (s == 0u) {
+                            sl.mtp_k = mtp.k_cache;
+                            sl.mtp_v = mtp.v_cache;
+                            sl.mtp_seed_hidden = mtp.seed_hidden;
+                        } else {
+                            const std::size_t mkv = std::size_t(max_seq) * mtp.nkv * mtp.hd * 2u;
+                            const std::size_t seedb = std::size_t(D) * 2u;
+                            sl.mtp_k = mk(mkv);
+                            sl.mtp_v = mk(mkv);
+                            sl.mtp_seed_hidden = mk(seedb);
+                            std::memset(sl.mtp_k.contents, 0, mkv);
+                            std::memset(sl.mtp_v.contents, 0, mkv);
+                        }
+                    }
+                }
+                std::vector<std::unique_ptr<PoolEntry>> pool_entries;
+                uint64_t pool_tick = 0, pool_bytes_total = 0;
+                int active_count = 0;
+
+                int bound_slot = -1;
+                uint32_t bound_base = 0;
+                auto save_bound_scalars = [&]() {
+                    if (bound_slot < 0) return;
+                    auto& sl = slots[bound_slot];
+                    if (!linear_layers.empty())
+                        sl.gdn_local = layers[linear_layers[0]].cur_slot - bound_base;
+                    if (mtp.loaded) {
+                        sl.mtp_pos = mtp.mtp_pos;
+                        sl.mtp_seed_token = mtp.seed_token;
+                        sl.mtp_seed_margin = mtp.seed_margin;
+                        sl.mtp_has_seed = mtp.has_seed;
+                    }
+                };
+                auto bind_slot = [&](int s) {
+                    if (bound_slot == s) return;
+                    save_bound_scalars();
+                    bound_slot = s;
+                    bound_base = uint32_t(s) * n_gdn_slots;
+                    gdn_slot_base = bound_base;
+                    auto& sl = slots[s];
+                    for (uint32_t i = 0; i < hdr.num_layers; ++i) {
+                        if (layers[i].is_linear) {
+                            layers[i].cur_slot = bound_base + sl.gdn_local;
+                        } else {
+                            layers[i].k_cache = sl.k_cache[i];
+                            layers[i].v_cache = sl.v_cache[i];
+                        }
+                    }
+                    if (mtp.loaded) {
+                        mtp.k_cache = sl.mtp_k;
+                        mtp.v_cache = sl.mtp_v;
+                        mtp.seed_hidden = sl.mtp_seed_hidden;
+                        mtp.mtp_pos = sl.mtp_pos;
+                        mtp.seed_token = sl.mtp_seed_token;
+                        mtp.seed_margin = sl.mtp_seed_margin;
+                        mtp.has_seed = sl.mtp_has_seed;
+                    }
+                };
+                auto force_bind = [&](uint32_t s) {
+                    if (bound_slot == int(s)) bound_slot = -1;
+                    bind_slot(int(s));
+                };
+
+                auto parse_chat_spec = [&](ServeConn* conn, const HttpRequest& req, GenSpec& spec) -> bool {
+                    const JVal root = JsonParser(req.body).parse();
+                    auto extract_content = [](const JVal* c) -> std::string {
+                        if (!c) return std::string();
+                        std::string text;
+                        if (c->type == JVal::STR) {
+                            text = c->str;
+                        } else if (c->type == JVal::ARR) {
+                            for (const auto& part : c->arr) {
+                                if (part.type == JVal::STR) text += part.str;
+                                else if (part.type == JVal::OBJ) {
+                                    if (const JVal* t = part.get("text"); t && t->type == JVal::STR) text += t->str;
+                                }
+                            }
+                        }
+                        return text;
+                    };
+                    std::vector<uint32_t> prompt_ids;
+                    const JVal* pids = root.get("prompt_ids");
+                    if (pids && pids->type == JVal::ARR) {
+                        prompt_ids = json_ids_array(*pids);
+                    } else if (const JVal* msgs = root.get("messages"); msgs && msgs->type == JVal::ARR) {
+                        if (tok.loaded) {
+                            bool thinking = true;
+                            if (const JVal* et = root.get("enable_thinking"); et && et->type == JVal::BOOL) thinking = et->b;
+                            else if (const JVal* ck = root.get("chat_template_kwargs"); ck && ck->type == JVal::OBJ) {
+                                if (const JVal* et = ck->get("enable_thinking"); et && et->type == JVal::BOOL) thinking = et->b;
+                            }
+                            auto role_of = [](const JVal& m) -> std::string {
+                                if (m.type != JVal::OBJ) return std::string();
+                                const JVal* r = m.get("role");
+                                return (r && r->type == JVal::STR) ? r->str : std::string();
+                            };
+                            std::string chat;
+                            const auto& arr = msgs->arr;
+                            for (std::size_t mi = 0; mi < arr.size(); ++mi) {
+                                const JVal& m = arr[mi];
+                                if (m.type != JVal::OBJ) continue;
+                                const std::string role = role_of(m);
+                                const std::string text = trim_ws_ascii(extract_content(m.get("content")));
+                                if (role == "system" || role == "user") {
+                                    chat += "<|im_start|>" + role + "\n" + text + "<|im_end|>\n";
+                                } else if (role == "assistant") {
+                                    std::string reasoning;
+                                    if (const JVal* rc = m.get("reasoning_content"); rc && rc->type == JVal::STR)
+                                        reasoning = trim_ws_ascii(rc->str);
+                                    chat += "<|im_start|>assistant\n<think>\n" + reasoning +
+                                            "\n</think>\n\n" + text + "<|im_end|>\n";
+                                } else if (role == "tool") {
+                                    const bool prev_tool = (mi > 0 && role_of(arr[mi - 1]) == "tool");
+                                    const bool next_tool = (mi + 1 < arr.size() && role_of(arr[mi + 1]) == "tool");
+                                    if (!prev_tool) chat += "<|im_start|>user";
+                                    chat += "\n<tool_response>\n" + text + "\n</tool_response>";
+                                    if (!next_tool) chat += "<|im_end|>\n";
+                                } else {
+                                    throw std::runtime_error("Unexpected message role: " + role);
+                                }
+                            }
+                            chat += "<|im_start|>assistant\n";
+                            chat += thinking ? "<think>\n" : "<think>\n\n</think>\n\n";
+                            prompt_ids = tok.encode(chat);
+                        } else {
+                            for (const auto& m : msgs->arr) {
+                                if (m.type != JVal::OBJ) continue;
+                                const JVal* c = m.get("content");
+                                if (!c) continue;
+                                const std::string text = extract_content(c);
+                                if (!prompt_ids.empty()) prompt_ids.push_back(999u);
+                                for (unsigned char ch : text) prompt_ids.push_back(1000u + uint32_t(ch));
+                            }
+                        }
+                    } else if (const JVal* pr = root.get("prompt"); pr && pr->type == JVal::STR) {
+                        if (tok.loaded) {
+                            prompt_ids = tok.encode(pr->str);
+                        } else {
+                            for (unsigned char ch : pr->str) prompt_ids.push_back(1000u + uint32_t(ch));
+                        }
+                    }
+                    if (prompt_ids.empty()) {
+                        conn_send_json(conn, 400, json_error("empty prompt: provide prompt_ids or messages"));
+                        return false;
+                    }
+                    const uint32_t P = uint32_t(prompt_ids.size());
+                    if (P > max_seq) {
+                        conn_send_json(conn, 400, json_error("prompt length exceeds max_seq"));
+                        return false;
+                    }
+                    for (uint32_t id : prompt_ids) {
+                        if (id >= V) {
+                            conn_send_json(conn, 400, json_error("prompt token id out of range (must be < vocab " +
+                                                                 std::to_string(V) + "): " + std::to_string(id)));
+                            return false;
+                        }
+                    }
+                    const JVal* temp_v = root.get("temperature");
+                    const JVal* topp_v = root.get("top_p");
+                    if ((temp_v && temp_v->type == JVal::NUM && !std::isfinite(temp_v->num)) ||
+                        (topp_v && topp_v->type == JVal::NUM && !std::isfinite(topp_v->num))) {
+                        conn_send_json(conn, 400, json_error("non-finite sampling parameter"));
+                        return false;
+                    }
+                    int max_tokens = max_new;
+                    if (const JVal* mt = root.get("max_tokens"); mt) {
+                        if (mt->type == JVal::NUM) {
+                            if (!std::isfinite(mt->num)) {
+                                conn_send_json(conn, 400, json_error("non-finite max_tokens"));
+                                return false;
+                            }
+                            const double clamped = std::clamp(std::floor(mt->num), 1.0, 1000000.0);
+                            max_tokens = int(clamped);
+                        } else if (mt->type != JVal::NUL) {
+                            conn_send_json(conn, 400, json_error("max_tokens must be a number"));
+                            return false;
+                        }
+                    }
+                    const int max_possible = int(max_seq - P) + 1;
+                    max_tokens = std::clamp(max_tokens, 1, std::max(1, max_possible));
+                    bool stream = false;
+                    if (const JVal* st = root.get("stream"); st && st->type == JVal::BOOL) stream = st->b;
+                    bool include_usage = false;
+                    if (const JVal* so = root.get("stream_options"); so && so->type == JVal::OBJ) {
+                        if (const JVal* iu = so->get("include_usage"); iu && iu->type == JVal::BOOL)
+                            include_usage = iu->b;
+                    }
+                    std::vector<std::string> stop_strings;
+                    if (const JVal* sp = root.get("stop"); sp && sp->type != JVal::NUL) {
+                        auto add_stop = [&](const JVal& e) -> bool {
+                            if (e.type != JVal::STR) return false;
+                            if (e.str.size() > 64u || stop_strings.size() >= 32u) return false;
+                            stop_strings.push_back(e.str);
+                            return true;
+                        };
+                        bool stop_ok = true;
+                        if (sp->type == JVal::STR) stop_ok = add_stop(*sp);
+                        else if (sp->type == JVal::ARR) {
+                            for (const auto& e : sp->arr) if (!add_stop(e)) { stop_ok = false; break; }
+                        } else stop_ok = false;
+                        if (!stop_ok) {
+                            conn_send_json(conn, 400, json_error("invalid stop: expected string or array of strings (max 32, 64 chars)"));
+                            return false;
+                        }
+                    }
+                    spec.prompt_ids = std::move(prompt_ids);
+                    spec.P = P;
+                    spec.max_tokens = max_tokens;
+                    spec.stream = stream;
+                    spec.include_usage = include_usage;
+                    spec.stop_strings = std::move(stop_strings);
+                    return true;
+                };
+                auto stop_match_spec = [&](const GenSpec& spec, uint32_t tk) -> bool {
+                    if (spec.stop_strings.empty()) return false;
+                    const std::string ts = std::to_string(tk);
+                    for (const auto& s : spec.stop_strings) {
+                        if (s == ts) return true;
+                        if (!s.empty() && s.size() <= 10u) {
+                            bool digits = true, fits = true;
+                            unsigned long long v = 0;
+                            for (char ch : s) {
+                                if (ch < '0' || ch > '9') { digits = false; break; }
+                                v = v * 10u + static_cast<unsigned long long>(ch - '0');
+                                if (v > 4294967295ULL) { fits = false; break; }
+                            }
+                            if (digits && fits && static_cast<uint32_t>(v) == tk) return true;
+                        }
+                    }
+                    return false;
+                };
+                auto is_stop_eos_l = [&](uint32_t tk) -> bool {
+                    return tk == hdr.eos_token_id || (tok.loaded && tok.im_end_id != 0u && tk == tok.im_end_id);
+                };
+
+                auto emit_token = [&](SchedJob& job, uint32_t tk) -> bool {
+                    job.gen.push_back(tk);
+                    if (!job.spec.stream) return true;
+                    std::string content_str;
+                    if (tok.loaded) {
+                        std::string tb;
+                        tok.append_token_bytes(tk, tb);
+                        job.stream_pending += tb;
+                        content_str = utf8_take_ready(job.stream_pending, false);
+                    } else {
+                        content_str = std::to_string(tk);
+                    }
+                    const std::string ev = "data: {\"id\":\"" + job.cmpl_id +
+                        "\",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(job.created) +
+                        ",\"model\":\"" + model_id +
+                        "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" +
+                        json_escape(content_str) + "\"},\"finish_reason\":null}],\"token_id\":" +
+                        std::to_string(tk) + "}\n\n";
+                    if (!conn_append(job.conn.get(), ev)) { job.send_failed = true; return false; }
+                    return true;
+                };
+                auto emit_checked = [&](SchedJob& job, uint32_t tk) -> bool {
+                    if (int(job.gen.size()) >= job.spec.max_tokens) return false;
+                    if (stop_match_spec(job.spec, tk) || is_stop_eos_l(tk)) { job.stopped = true; return false; }
+                    if (!emit_token(job, tk)) { job.stopped = true; return false; }
+                    return true;
+                };
+                auto send_stream_head_job = [&](SchedJob& job) {
+                    if (!job.spec.stream) return;
+                    std::ostringstream h;
+                    h << "HTTP/1.1 200 OK\r\n"
+                      << "Content-Type: text/event-stream\r\n"
+                      << "Cache-Control: no-cache\r\n"
+                      << "Connection: close\r\n"
+                      << "X-Prefix-Reused: " << job.reused_str << "\r\n\r\n";
+                    if (conn_append(job.conn.get(), h.str())) {
+                        const std::string role_ev = "data: {\"id\":\"" + job.cmpl_id +
+                            "\",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(job.created) +
+                            ",\"model\":\"" + model_id +
+                            "\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n";
+                        if (!conn_append(job.conn.get(), role_ev)) job.send_failed = true;
+                    } else {
+                        job.send_failed = true;
+                    }
+                };
+
+                auto finish_job = [&](SchedJob& job) {
+                    if (job.logged) return;
+                    job.logged = true;
+                    if (job.send_failed) job.finish_reason = "stop";
+                    else if (!job.stopped && int(job.gen.size()) >= job.spec.max_tokens) job.finish_reason = "length";
+                    const char* reason_str = job.finish_reason;
+                    if (mtp.loaded && job.mtp_rounds > 0u) {
+                        std::fprintf(stderr,
+                                     "[serve] req#%llu mtp_rounds=%u accept=%u/%u (%.1f%%) mtp_gpu=%.1fms\n",
+                                     (unsigned long long)job.cid, job.mtp_rounds, job.mtp_accepted, job.mtp_drafted,
+                                     job.mtp_drafted ? 100.0 * job.mtp_accepted / job.mtp_drafted : 0.0, job.mtp_rgpu_ms);
+                        std::fflush(stderr);
+                    }
+                    if (job.spec.stream) {
+                        if (!job.send_failed) {
+                            auto send_or_fail = [&](const std::string& s) -> bool {
+                                if (job.send_failed) return false;
+                                if (!conn_append(job.conn.get(), s)) { job.send_failed = true; return false; }
+                                return true;
+                            };
+                            if (tok.loaded && !job.stream_pending.empty()) {
+                                const std::string tail = utf8_take_ready(job.stream_pending, true);
+                                if (!tail.empty()) {
+                                    const std::string tev = "data: {\"id\":\"" + job.cmpl_id +
+                                        "\",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(job.created) +
+                                        ",\"model\":\"" + model_id +
+                                        "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" +
+                                        json_escape(tail) + "\"},\"finish_reason\":null}]}\n\n";
+                                    send_or_fail(tev);
+                                }
+                            }
+                            const std::string fin = "data: {\"id\":\"" + job.cmpl_id +
+                                "\",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(job.created) +
+                                ",\"model\":\"" + model_id +
+                                "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" + reason_str + "\"}],\"prefix_reused\":" +
+                                (job.prefix_reused ? "true" : "false") + "}\n\n";
+                            if (send_or_fail(fin) && job.spec.include_usage) {
+                                const std::string usage = "data: {\"id\":\"" + job.cmpl_id +
+                                    "\",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(job.created) +
+                                    ",\"model\":\"" + model_id +
+                                    "\",\"choices\":[],\"usage\":{\"prompt_tokens\":" + std::to_string(job.P) +
+                                    ",\"completion_tokens\":" + std::to_string(job.gen.size()) +
+                                    ",\"total_tokens\":" + std::to_string(std::size_t(job.P) + job.gen.size()) + "}}\n\n";
+                                send_or_fail(usage);
+                            }
+                            send_or_fail("data: [DONE]\n\n");
+                        }
+                    } else {
+                        std::ostringstream body;
+                        body << "{\"id\":\"" << job.cmpl_id << "\",\"object\":\"chat.completion\",\"created\":"
+                             << job.created << ",\"model\":\"" << model_id
+                             << "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"";
+                        if (tok.loaded) {
+                            body << json_escape(utf8_sanitize(tok.decode_ids(job.gen)));
+                        } else {
+                            for (std::size_t i = 0; i < job.gen.size(); ++i) body << (i ? "," : "") << job.gen[i];
+                        }
+                        body << "\"},\"finish_reason\":\"" << reason_str << "\"}],\"usage\":{\"prompt_tokens\":" << job.P
+                             << ",\"completion_tokens\":" << job.gen.size()
+                             << ",\"total_tokens\":" << (job.P + job.gen.size())
+                             << "},\"prefix_reused\":" << (job.prefix_reused ? "true" : "false")
+                             << ",\"token_ids\":[";
+                        for (std::size_t i = 0; i < job.gen.size(); ++i) body << (i ? "," : "") << job.gen[i];
+                        body << "]}";
+                        conn_send_json(job.conn.get(), 200, body.str(),
+                                       std::string("X-Prefix-Reused: ") + job.reused_str + "\r\n");
+                    }
+                    std::fprintf(stderr, "[serve] req#%llu prompt=%u reuse=%u suffix=%u max_tokens=%d stream=%d gen=%zu ttft=%.1fms finish=%s client_disconnected=%d stop_seqs=%zu sampling=greedy\n",
+                                 (unsigned long long)job.cid, job.P, job.reuse_len, job.suffix_len, job.spec.max_tokens,
+                                 job.spec.stream ? 1 : 0, job.gen.size(), job.ttft_ms,
+                                 reason_str, job.send_failed ? 1 : 0, job.spec.stop_strings.size());
+                    std::fflush(stderr);
+                };
+
+                auto serve_prefill_slice = 256u;
+                if (const char* e = std::getenv("BONSAI2_SERVE_SLICE")) {
+                    const int v = std::atoi(e);
+                    if (v >= 0 && v < 100000) serve_prefill_slice = (v == 0) ? 0u : uint32_t(std::max(32, v));
+                }
+                auto run_prefill_slice = [&](SchedJob& job, uint32_t row_off, uint32_t M_slice, bool is_last, uint32_t pos_base) {
+                    std::memcpy(tok_buf.contents, job.spec.prompt_ids.data() + job.reuse_len + row_off,
+                                std::size_t(M_slice) * 4u);
+                    @autoreleasepool {
+                        id<MTLCommandBuffer> cb = [q commandBuffer];
+                        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+                        enc_embed(e, tok_buf, 0, M_slice);
+                        enc_fwht(e, ps, x_buf, emb_signs, x_buf, gs_buf, M_slice, D, hdr.had_block, 1u);
+                        enc_layers(e, M_slice, pos_base, 0, 0u);
+                        enc_norm_off(e, ps, x_buf, 0, proj_out, 0, final_norm, norm_buf,
+                                     NSUInteger(row_off) * D * 2u, M_slice, D, hdr.eps);
+                        if (is_last) {
+                            const NSUInteger loff = NSUInteger(row_off + M_slice - 1u) * D * 2u;
+                            Q35FwhtParams fp{1u, D, hdr.had_block, 0u, 1.0f / std::sqrt(float(hdr.had_block)), 0, 0, 0};
+                            [e setComputePipelineState:ps.fwht];
+                            [e setBuffer:norm_buf offset:loff atIndex:0]; [e setBuffer:lm_signs offset:0 atIndex:1];
+                            [e setBuffer:rot_buf offset:0 atIndex:2]; [e setBuffer:gs_buf offset:0 atIndex:3];
+                            [e setBytes:&fp length:sizeof(fp) atIndex:4];
+                            [e dispatchThreadgroups:MTLSizeMake(D / hdr.had_block, 1, 1) threadsPerThreadgroup:MTLSizeMake(hdr.had_block >> 2, 1, 1)];
+                            enc_lm_arg_m1(e, rot_buf, gs_buf, out_tok, 0);
+                        }
+                        [e endEncoding];
+                        [cb commit];
+                        [cb waitUntilCompleted];
+                        job.ttft_ms += ([cb GPUEndTime] - [cb GPUStartTime]) * 1e3;
+                    }
+                };
+
+                auto evict_one = [&]() {
+                    if (pool_entries.empty()) return;
+                    // Evict never-reused entries first (oldest tick), then true LRU among reused ones,
+                    // so hot shared-prefix entries survive while agents fork and save their prompts.
+                    std::size_t victim = 0;
+                    for (std::size_t i = 1; i < pool_entries.size(); ++i) {
+                        const auto& a = *pool_entries[i];
+                        const auto& b = *pool_entries[victim];
+                        const bool ah = a.hits > 0u, bh = b.hits > 0u;
+                        if ((!ah && bh) || (ah == bh && a.tick < b.tick)) victim = i;
+                    }
+                    pool_bytes_total -= pool_entries[victim]->bytes;
+                    pool_entries.erase(pool_entries.begin() + std::ptrdiff_t(victim));
+                    stat_pool_entries.store(int(pool_entries.size()));
+                    stat_pool_bytes.store(pool_bytes_total);
+                };
+                auto pool_find_match = [&](const std::vector<uint32_t>& pids) -> int {
+                    int best = -1;
+                    uint32_t best_len = 0;
+                    for (int ei = 0; ei < int(pool_entries.size()); ++ei) {
+                        auto& e = *pool_entries[ei];
+                        if (e.format != cur_model_format || e.fp != model_fp) continue;
+                        if (e.len == 0u || e.len > pids.size()) continue;
+                        if (e.len < best_len) continue;
+                        bool ok = true;
+                        for (uint32_t i = 0; i < e.len; ++i)
+                            if (e.prompt_ids[i] != pids[i]) { ok = false; break; }
+                        if (!ok) continue;
+                        if (e.len > best_len) { best = ei; best_len = e.len; }
+                    }
+                    return best;
+                };
+                auto fork_entry_to_slot = [&](const PoolEntry& e, uint32_t s) -> double {
+                    if (bound_slot == int(s)) { save_bound_scalars(); bound_slot = -1; }
+                    auto& sl = slots[s];
+                    const std::size_t kv_row = std::size_t(hdr.nkv) * hdr.hd * 2u;
+                    const std::size_t kv_layer = std::size_t(e.len) * kv_row;
+                    const std::size_t mtp_kv_row_l = std::size_t(mtp.nkv) * mtp.hd * 2u;
+                    const std::size_t mtp_bytes = (mtp.loaded && e.len >= 2u) ? std::size_t(e.len - 1u) * mtp_kv_row_l : 0u;
+                    const uint32_t dest_gdn = s * n_gdn_slots;
+                    const auto t0 = std::chrono::steady_clock::now();
+                    @autoreleasepool {
+                        id<MTLCommandBuffer> cb = [q commandBuffer];
+                        id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+                        for (std::size_t fi = 0; fi < full_layers.size(); ++fi) {
+                            const uint32_t i = full_layers[fi];
+                            [be copyFromBuffer:e.kv_k sourceOffset:fi * kv_layer toBuffer:sl.k_cache[i]
+                                destinationOffset:0 size:kv_layer];
+                            [be copyFromBuffer:e.kv_v sourceOffset:fi * kv_layer toBuffer:sl.v_cache[i]
+                                destinationOffset:0 size:kv_layer];
+                        }
+                        for (std::size_t li = 0; li < linear_layers.size(); ++li) {
+                            const uint32_t i = linear_layers[li];
+                            [be copyFromBuffer:e.gdn_conv sourceOffset:li * conv_slot_bytes toBuffer:layers[i].conv_pool
+                                destinationOffset:std::size_t(dest_gdn) * conv_slot_bytes size:conv_slot_bytes];
+                            [be copyFromBuffer:e.gdn_ssm sourceOffset:li * ssm_slot_bytes toBuffer:layers[i].ssm_pool
+                                destinationOffset:std::size_t(dest_gdn) * ssm_slot_bytes size:ssm_slot_bytes];
+                        }
+                        if (mtp_bytes > 0u) {
+                            [be copyFromBuffer:e.mtp_k sourceOffset:0 toBuffer:sl.mtp_k destinationOffset:0 size:mtp_bytes];
+                            [be copyFromBuffer:e.mtp_v sourceOffset:0 toBuffer:sl.mtp_v destinationOffset:0 size:mtp_bytes];
+                        }
+                        [be endEncoding];
+                        [cb commit];
+                        [cb waitUntilCompleted];
+                    }
+                    sl.gdn_local = 0;
+                    if (mtp.loaded) {
+                        sl.mtp_pos = (e.len >= 1u) ? (e.len - 1u) : 0u;
+                        sl.mtp_seed_token = 0;
+                        sl.mtp_seed_margin = 0.0f;
+                        sl.mtp_has_seed = false;
+                    }
+                    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                };
+                auto reset_slot_state = [&](uint32_t s) {
+                    if (bound_slot == int(s)) { save_bound_scalars(); bound_slot = -1; }
+                    auto& sl = slots[s];
+                    sl.gdn_local = 0;
+                    const uint32_t abs = s * n_gdn_slots;
+                    for (uint32_t i = 0; i < hdr.num_layers; ++i) {
+                        auto& ly = layers[i];
+                        if (!ly.is_linear) continue;
+                        std::memset(static_cast<char*>(ly.conv_pool.contents) + std::size_t(abs) * conv_slot_bytes,
+                                    0, conv_slot_bytes);
+                        std::memset(static_cast<char*>(ly.ssm_pool.contents) + std::size_t(abs) * ssm_slot_bytes,
+                                    0, ssm_slot_bytes);
+                    }
+                    if (mtp.loaded) {
+                        sl.mtp_pos = 0;
+                        sl.mtp_seed_token = 0;
+                        sl.mtp_seed_margin = 0.0f;
+                        sl.mtp_has_seed = false;
+                    }
+                };
+                auto save_pool_entry = [&](uint32_t s, const std::vector<uint32_t>& pids,
+                                           uint32_t next_token, const uint8_t* last_hidden) {
+                    if (!pool_on) return;
+                    for (auto& up : pool_entries) {
+                        auto& e = *up;
+                        if (e.format == cur_model_format && e.fp == model_fp &&
+                            e.len == pids.size() && e.prompt_ids == pids) {
+                            e.tick = ++pool_tick;
+                            e.next_token = next_token;
+                            if (mtp.loaded && last_hidden) std::memcpy(e.last_hidden.data(), last_hidden, std::size_t(D) * 2u);
+                            return;
+                        }
+                    }
+                    uint32_t gdn_cur = slots[s].gdn_local;
+                    if (bound_slot == int(s) && !linear_layers.empty())
+                        gdn_cur = layers[linear_layers[0]].cur_slot - s * n_gdn_slots;
+                    const uint32_t abs = s * n_gdn_slots + gdn_cur;
+                    const uint32_t len = uint32_t(pids.size());
+                    const std::size_t kv_row = std::size_t(hdr.nkv) * hdr.hd * 2u;
+                    const std::size_t kv_layer = std::size_t(len) * kv_row;
+                    const std::size_t kv_all = kv_layer * full_layers.size();
+                    const std::size_t conv_all = conv_slot_bytes * linear_layers.size();
+                    const std::size_t ssm_all = ssm_slot_bytes * linear_layers.size();
+                    const std::size_t mtp_kv_row_l = std::size_t(mtp.nkv) * mtp.hd * 2u;
+                    const std::size_t mtp_bytes = (mtp.loaded && len >= 2u) ? std::size_t(len - 1u) * mtp_kv_row_l : 0u;
+                    const std::size_t entry_bytes = 2u * kv_all + conv_all + ssm_all + 2u * mtp_bytes +
+                                                    (mtp.loaded ? std::size_t(D) * 2u : 0u);
+                    const uint64_t max_bytes = uint64_t(prefix_pool_mb) * 1024ull * 1024ull;
+                    while (!pool_entries.empty() &&
+                           (int(pool_entries.size()) >= pool_capacity ||
+                            (prefix_pool_mb > 0 && pool_bytes_total + entry_bytes > max_bytes))) {
+                        evict_one();
+                    }
+                    auto e = std::make_unique<PoolEntry>();
+                    e->format = cur_model_format;
+                    e->fp = model_fp;
+                    e->tick = ++pool_tick;
+                    e->prompt_ids = pids;
+                    e->len = len;
+                    e->next_token = next_token;
+                    e->bytes = entry_bytes;
+                    if (mtp.loaded) {
+                        e->last_hidden.assign(std::size_t(D) * 2u, 0u);
+                        if (last_hidden) std::memcpy(e->last_hidden.data(), last_hidden, std::size_t(D) * 2u);
+                    }
+                    if (kv_all) { e->kv_k = mk(kv_all); e->kv_v = mk(kv_all); }
+                    if (conv_all) { e->gdn_conv = mk(conv_all); e->gdn_ssm = mk(ssm_all); }
+                    if (mtp_bytes) { e->mtp_k = mk(mtp_bytes); e->mtp_v = mk(mtp_bytes); }
+                    @autoreleasepool {
+                        id<MTLCommandBuffer> cb = [q commandBuffer];
+                        id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+                        for (std::size_t fi = 0; fi < full_layers.size(); ++fi) {
+                            const uint32_t i = full_layers[fi];
+                            [be copyFromBuffer:slots[s].k_cache[i] sourceOffset:0 toBuffer:e->kv_k
+                                destinationOffset:fi * kv_layer size:kv_layer];
+                            [be copyFromBuffer:slots[s].v_cache[i] sourceOffset:0 toBuffer:e->kv_v
+                                destinationOffset:fi * kv_layer size:kv_layer];
+                        }
+                        for (std::size_t li = 0; li < linear_layers.size(); ++li) {
+                            const uint32_t i = linear_layers[li];
+                            [be copyFromBuffer:layers[i].conv_pool sourceOffset:std::size_t(abs) * conv_slot_bytes
+                                toBuffer:e->gdn_conv destinationOffset:li * conv_slot_bytes size:conv_slot_bytes];
+                            [be copyFromBuffer:layers[i].ssm_pool sourceOffset:std::size_t(abs) * ssm_slot_bytes
+                                toBuffer:e->gdn_ssm destinationOffset:li * ssm_slot_bytes size:ssm_slot_bytes];
+                        }
+                        if (mtp_bytes) {
+                            [be copyFromBuffer:slots[s].mtp_k sourceOffset:0 toBuffer:e->mtp_k destinationOffset:0 size:mtp_bytes];
+                            [be copyFromBuffer:slots[s].mtp_v sourceOffset:0 toBuffer:e->mtp_v destinationOffset:0 size:mtp_bytes];
+                        }
+                        [be endEncoding];
+                        [cb commit];
+                        [cb waitUntilCompleted];
+                    }
+                    pool_bytes_total += entry_bytes;
+                    pool_entries.push_back(std::move(e));
+                    stat_pool_entries.store(int(pool_entries.size()));
+                    stat_pool_bytes.store(pool_bytes_total);
+                };
+
+                auto begin_decode = [&](SchedJob& job) {
+                    const GenSpec& sp = job.spec;
+                    if (mtp.loaded) {
+                        send_stream_head_job(job);
+                        const bool prefill_stop = (stop_match_spec(sp, job.cur) || is_stop_eos_l(job.cur));
+                        if (prefill_stop) job.stopped = true;
+                        else if (!emit_token(job, job.cur)) job.stopped = true;
+                        job.in_mtp_fallback = false;
+                        return;
+                    }
+                    const bool prefill_stop = (stop_match_spec(sp, job.cur) || is_stop_eos_l(job.cur));
+                    int dec_cap = 0;
+                    if (!prefill_stop && sp.max_tokens > 1 && job.pos < max_seq)
+                        dec_cap = std::min(sp.max_tokens - 1, int(max_seq - job.pos));
+                    job.dec_cap = dec_cap;
+                    if (dec_cap > 0) {
+                        job.dec_ring = mk(std::max<std::size_t>(16, std::size_t(dec_cap) + 8) * 4);
+                        job.dec_rp = static_cast<uint32_t*>(job.dec_ring.contents);
+                        job.dec_rp[0] = job.cur;
+                        job.inflight.reserve(std::size_t(serve_async_depth) + 2);
+                        while (job.issued < dec_cap && job.issued < serve_async_depth) {
+                            id<MTLCommandBuffer> cb = enqueue_decode_m1(job.pos, job.dec_ring, NSUInteger(job.issued) * 4,
+                                                                        job.dec_ring, NSUInteger(job.issued + 1) * 4);
+                            job.inflight.push_back({cb, job.issued + 1});
+                            ++job.issued;
+                            ++job.pos;
+                        }
+                    }
+                    send_stream_head_job(job);
+                    if (prefill_stop) job.stopped = true;
+                    else if (!emit_token(job, job.cur)) job.stopped = true;
+                };
+                auto step_base = [&](SchedJob& job) -> bool {
+                    auto join_rest = [&]() {
+                        for (; job.head < job.inflight.size(); ++job.head)
+                            [job.inflight[job.head].cb waitUntilCompleted];
+                        job.inflight.clear();
+                    };
+                    if (job.stopped || job.send_failed || int(job.head) >= job.dec_cap) {
+                        join_rest();
+                        finish_job(job);
+                        return true;
+                    }
+                    if (job.conn->cancel.load()) {
+                        job.send_failed = true;
+                        join_rest();
+                        finish_job(job);
+                        return true;
+                    }
+                    while (job.issued < job.dec_cap && job.issued - int(job.head) < serve_async_depth) {
+                        id<MTLCommandBuffer> cb = enqueue_decode_m1(job.pos, job.dec_ring, NSUInteger(job.issued) * 4,
+                                                                    job.dec_ring, NSUInteger(job.issued + 1) * 4);
+                        job.inflight.push_back({cb, job.issued + 1});
+                        ++job.issued;
+                        ++job.pos;
+                    }
+                    const SchedJob::SchedInflight d = job.inflight[job.head++];
+                    [d.cb waitUntilCompleted];
+                    const uint32_t tk = job.dec_rp[d.step];
+                    if (stop_match_spec(job.spec, tk) || is_stop_eos_l(tk)) {
+                        job.stopped = true;
+                        join_rest();
+                        finish_job(job);
+                        return true;
+                    }
+                    if (!emit_token(job, tk)) {
+                        job.stopped = true;
+                        join_rest();
+                        finish_job(job);
+                        return true;
+                    }
+                    if (int(job.head) >= job.dec_cap) {
+                        join_rest();
+                        finish_job(job);
+                        return true;
+                    }
+                    return false;
+                };
+                auto step_mtp = [&](SchedJob& job) -> bool {
+                    if (job.stopped || job.send_failed) { finish_job(job); return true; }
+                    if (job.conn->cancel.load()) { job.send_failed = true; finish_job(job); return true; }
+                    const GenSpec& sp = job.spec;
+                    if (job.in_mtp_fallback) {
+                        if (!(int(job.gen.size()) < sp.max_tokens && job.pos < max_seq)) {
+                            finish_job(job);
+                            return true;
+                        }
+                        static_cast<uint32_t*>(tok_buf.contents)[0] = job.gen.back();
+                        double fgpu = 0.0;
+                        run_target_all(1u, job.pos, 0u, false, fgpu);
+                        const uint32_t tk = static_cast<const uint32_t*>(out_tok.contents)[0];
+                        ++job.pos;
+                        const bool cont = emit_checked(job, tk);
+                        if (!cont || job.stopped || job.send_failed || int(job.gen.size()) >= sp.max_tokens) {
+                            finish_job(job);
+                            return true;
+                        }
+                        return false;
+                    }
+                    if (!(int(job.gen.size()) < sp.max_tokens && job.pos + max_k + 1u <= max_seq)) {
+                        job.in_mtp_fallback = true;
+                        return false;
+                    }
+                    const uint32_t cur_k = adaptive_k ? adapt_cur_k(mtp.seed_margin, job.pos) : draft_k;
+                    job.drafts[0] = mtp.seed_token;
+                    mtp.round_appended = 0;
+                    for (uint32_t j = 1u; j < cur_k; ++j) {
+                        static_cast<uint32_t*>(mtp.tok_buf.contents)[0] = job.drafts[j - 1u];
+                        const void* hsrc = (j == 1u) ? mtp.seed_hidden.contents : mtp.out_buf.contents;
+                        std::memcpy(mtp.h_in_buf.contents, hsrc, std::size_t(D) * 2u);
+                        job.drafts[j] = run_mtp(1u, job.mtp_rgpu_ms);
+                        ++mtp.round_appended;
+                    }
+                    const uint32_t Mv = cur_k + 1u;
+                    uint32_t* tb = static_cast<uint32_t*>(tok_buf.contents);
+                    tb[0] = job.gen.back();
+                    for (uint32_t j = 0u; j < cur_k; ++j) tb[j + 1u] = job.drafts[j];
+                    run_target_all(Mv, job.pos, 1u, true, job.mtp_rgpu_ms);
+                    const uint32_t* y = static_cast<const uint32_t*>(out_tok.contents);
+                    uint32_t accepted = 0;
+                    while (accepted < cur_k && y[accepted] == job.drafts[accepted]) ++accepted;
+                    for (auto& ly : layers) if (ly.is_linear) ly.cur_slot = gdn_snap_slots[accepted];
+                    job.pos += accepted + 1u;
+                    ++job.mtp_rounds;
+                    job.mtp_drafted += cur_k;
+                    job.mtp_accepted += accepted;
+                    bool cont = true;
+                    for (uint32_t j = 0u; j < accepted; ++j) {
+                        if (!emit_checked(job, job.drafts[j])) { cont = false; break; }
+                        if (int(job.gen.size()) >= sp.max_tokens) { cont = false; break; }
+                    }
+                    if (cont) {
+                        if (!emit_checked(job, y[accepted])) cont = false;
+                    }
+                    if (!cont || job.stopped || job.send_failed || int(job.gen.size()) >= sp.max_tokens) {
+                        finish_job(job);
+                        return true;
+                    }
+                    if (job.pos + max_k + 1u > max_seq) {
+                        job.in_mtp_fallback = true;
+                        return false;
+                    }
+                    const uint32_t keep = std::min(accepted, mtp.round_appended);
+                    mtp.mtp_pos -= (mtp.round_appended - keep);
+                    uint32_t n_up = 0;
+                    uint32_t* mt = static_cast<uint32_t*>(mtp.tok_buf.contents);
+                    char* mh = static_cast<char*>(mtp.h_in_buf.contents);
+                    const char* vh = static_cast<const char*>(norm_buf.contents);
+                    for (uint32_t j = keep; j < accepted; ++j) {
+                        mt[n_up] = job.drafts[j];
+                        std::memcpy(mh + std::size_t(n_up) * D * 2u,
+                                    vh + std::size_t(j) * D * 2u, std::size_t(D) * 2u);
+                        ++n_up;
+                    }
+                    mt[n_up] = y[accepted];
+                    std::memcpy(mh + std::size_t(n_up) * D * 2u,
+                                vh + std::size_t(accepted) * D * 2u, std::size_t(D) * 2u);
+                    ++n_up;
+                    run_mtp(n_up, job.mtp_rgpu_ms);
+                    return false;
+                };
+
+                auto assign_job = [&](uint32_t s, std::unique_ptr<SchedJob> job_ptr) {
+                    SchedJob& job = *job_ptr;
+                    slots[s].busy = true;
+                    slots[s].conn = job.conn;
+                    slots[s].job = std::move(job_ptr);
+                    ++active_count;
+                    stat_active_slots.store(active_count);
+                    const auto& pids = job.spec.prompt_ids;
+                    const uint32_t P = job.spec.P;
+                    job.P = P;
+                    if (bound_slot == int(s)) { save_bound_scalars(); bound_slot = -1; }
+                    uint32_t reuse_len = 0;
+                    double fork_ms = 0.0;
+                    if (pool_on) {
+                        const int mi = pool_find_match(pids);
+                        if (mi >= 0) {
+                            auto& e = *pool_entries[mi];
+                            e.tick = ++pool_tick;
+                            e.hits++;
+                            fork_ms = fork_entry_to_slot(e, s);
+                            reuse_len = e.len;
+                            job.cur = e.next_token;
+                            if (mtp.loaded) job.restored_last_hidden = e.last_hidden;
+                        }
+                    }
+                    job.reuse_len = reuse_len;
+                    job.suffix_len = P - reuse_len;
+                    job.prefix_reused = (reuse_len > 0);
+                    if (job.prefix_reused) stat_prefix_hits.fetch_add(1);
+                    else { stat_prefix_misses.fetch_add(1); reset_slot_state(s); }
+                    job.reused_str = job.prefix_reused ? "1" : "0";
+                    job.pos = P;
+                    job.ttft_ms = fork_ms;
+                    job.pf_done = (job.suffix_len == 0u);
+                    force_bind(s);
+                };
+                auto step_slot = [&](uint32_t s) -> bool {
+                    SchedJob& job = *slots[s].job;
+                    if (job.conn->cancel.load()) {
+                        job.send_failed = true;
+                        job.stopped = true;
+                        finish_job(job);
+                        return true;
+                    }
+                    // Bind this slot only when switching slots: same-slot consecutive steps must
+                    // preserve MTP rollback GDN cur_slot (local snapshot index) and mtp scalars.
+                    if (bound_slot != int(s)) bind_slot(int(s));
+                    if (!job.pf_done) {
+                        if (!job.pf_started) {
+                            job.pf_started = true;
+                            job.use_slicing = (serve_prefill_slice > 0u && job.suffix_len > serve_prefill_slice);
+                            // Preserve M-dependent kernel branches vs the unsliced prefill: do_ab
+                            // selects its MPP FP16 matmul only when M>=32 && M%32==0; every slice
+                            // must take the same branch as the full suffix.
+                            job.slice_ab_mpp = (job.suffix_len >= 32u && (job.suffix_len % 32u) == 0u);
+                        }
+                        if (!job.use_slicing) {
+                            std::memcpy(tok_buf.contents, job.spec.prompt_ids.data() + job.reuse_len,
+                                        std::size_t(job.suffix_len) * 4u);
+                            run_target_all(job.suffix_len, job.reuse_len, 0u, false, job.ttft_ms);
+                            job.cur = static_cast<const uint32_t*>(out_tok.contents)[0];
+                            job.pf_consumed = job.suffix_len;
+                            job.pf_done = true;
+                            if (mtp.loaded) {
+                                const std::size_t hrow = std::size_t(job.suffix_len - 1u) * D * 2u;
+                                job.snap_last_hidden.assign(
+                                    static_cast<const uint8_t*>(norm_buf.contents) + hrow,
+                                    static_cast<const uint8_t*>(norm_buf.contents) + hrow + std::size_t(D) * 2u);
+                            }
+                        } else {
+                            const uint32_t remaining = job.suffix_len - job.pf_consumed;
+                            const uint32_t qlim = job.slice_ab_mpp
+                                ? std::max<uint32_t>(32u, serve_prefill_slice & ~31u)
+                                : serve_prefill_slice;
+                            uint32_t sz = remaining;
+                            if (remaining > qlim) {
+                                sz = 0u;
+                                for (uint32_t cand = qlim; cand >= 32u; --cand) {
+                                    const uint32_t tail = remaining - cand;
+                                    if (tail < 32u) continue;
+                                    if (job.slice_ab_mpp) {
+                                        if ((cand % 32u) != 0u || (tail % 32u) != 0u) continue;
+                                    } else {
+                                        if ((cand % 32u) == 0u || (tail % 32u) == 0u) continue;
+                                    }
+                                    sz = cand;
+                                    break;
+                                }
+                                if (sz == 0u) sz = qlim;  // defensive fallback
+                            }
+                            const bool last = (job.pf_consumed + sz >= job.suffix_len);
+                            run_prefill_slice(job, job.pf_consumed, sz, last, job.reuse_len + job.pf_consumed);
+                            if (last) job.cur = static_cast<const uint32_t*>(out_tok.contents)[0];
+                            job.pf_consumed += sz;
+                            if (last) {
+                                job.pf_done = true;
+                                if (mtp.loaded) {
+                                    const std::size_t hrow = std::size_t(job.suffix_len - 1u) * D * 2u;
+                                    job.snap_last_hidden.assign(
+                                        static_cast<const uint8_t*>(norm_buf.contents) + hrow,
+                                        static_cast<const uint8_t*>(norm_buf.contents) + hrow + std::size_t(D) * 2u);
+                                }
+                            }
+                        }
+                        if (!job.pf_done) return false;
+                    }
+                    if (!job.post_done) {
+                        if (mtp.loaded) {
+                            const uint32_t* pids = job.spec.prompt_ids.data();
+                            uint32_t* mt = static_cast<uint32_t*>(mtp.tok_buf.contents);
+                            char* mh = static_cast<char*>(mtp.h_in_buf.contents);
+                            if (job.prefix_reused) {
+                                const uint32_t L = job.reuse_len;
+                                for (uint32_t i = 0u; i < job.suffix_len; ++i) mt[i] = pids[L + i];
+                                mt[job.suffix_len] = job.cur;
+                                if (job.restored_last_hidden.size() >= std::size_t(D) * 2u)
+                                    std::memcpy(mh, job.restored_last_hidden.data(), std::size_t(D) * 2u);
+                                if (job.suffix_len > 0u)
+                                    std::memcpy(mh + std::size_t(D) * 2u, norm_buf.contents,
+                                                std::size_t(job.suffix_len) * D * 2u);
+                                mtp.mtp_pos = (L >= 1u) ? (L - 1u) : 0u;
+                                run_mtp(job.suffix_len + 1u, job.mtp_pf_ms);
+                            } else {
+                                const uint32_t Pp = job.P;
+                                for (uint32_t i = 0u; i + 1u < Pp; ++i) mt[i] = pids[i + 1u];
+                                mt[Pp - 1u] = job.cur;
+                                std::memcpy(mh, norm_buf.contents, std::size_t(Pp) * D * 2u);
+                                mtp.mtp_pos = 0u;
+                                run_mtp(Pp, job.mtp_pf_ms);
+                            }
+                            if (job.suffix_len == 0u && job.snap_last_hidden.empty())
+                                job.snap_last_hidden = job.restored_last_hidden;
+                            job.ttft_ms += job.mtp_pf_ms;
+                        }
+                        if (pool_on) {
+                            const uint8_t* lh = job.snap_last_hidden.empty() ? nullptr : job.snap_last_hidden.data();
+                            save_pool_entry(s, job.spec.prompt_ids, job.cur, lh);
+                        }
+                        job.post_done = true;
+                        begin_decode(job);
+                        if (job.stopped || job.send_failed || int(job.gen.size()) >= job.spec.max_tokens ||
+                            (!mtp.loaded && job.dec_cap <= 0)) {
+                            finish_job(job);
+                            return true;
+                        }
+                        return false;
+                    }
+                    if (mtp.loaded) return step_mtp(job);
+                    return step_base(job);
+                };
+
+                std::deque<std::unique_ptr<SchedJob>> queued_jobs;
+                uint32_t rr = 0;
+                for (;;) {
+                    std::vector<std::pair<std::shared_ptr<ServeConn>, HttpRequest>> batch;
+                    {
+                        std::unique_lock<std::mutex> lk(io.mtx);
+                        if (active_count == 0 && queued_jobs.empty() && io.pending.empty())
+                            io.cv.wait(lk, [&] { return !io.pending.empty(); });
+                        while (!io.pending.empty()) {
+                            batch.push_back(std::move(io.pending.front()));
+                            io.pending.pop_front();
+                        }
+                    }
+                    for (auto& it : batch) {
+                        auto conn = it.first;
+                        if (conn->cancel.load()) { conn_finish(conn.get()); continue; }
+                        std::string path = it.second.path;
+                        const std::size_t qpos = path.find('?');
+                        if (qpos != std::string::npos) path = path.substr(0, qpos);
+                        const std::string& method = it.second.method;
+                        if (path == "/health" && method == "GET") {
+                            conn_send_json(conn.get(), 200, build_health_json());
+                            conn_finish(conn.get());
+                            continue;
+                        }
+                        if (path == "/v1/models" && method == "GET") {
+                            const long long created = static_cast<long long>(std::time(nullptr));
+                            std::ostringstream body;
+                            body << "{\"object\":\"list\",\"data\":[{\"id\":\"" << model_id
+                                 << "\",\"object\":\"model\",\"created\":" << created
+                                 << ",\"owned_by\":\"ternary-metal-engine\""
+                                 << ",\"model_format\":\"" << cur_model_format_name << "\""
+                                 << ",\"slots\":" << serve_slots << "}]}";
+                            conn_send_json(conn.get(), 200, body.str());
+                            conn_finish(conn.get());
+                            continue;
+                        }
+                        if (path.rfind("/v1/models/", 0) == 0) {
+                            if (method != "GET") {
+                                conn_send_json(conn.get(), 405, json_error("method not allowed; use GET"));
+                                conn_finish(conn.get());
+                                continue;
+                            }
+                            const std::string id = path.substr(std::string("/v1/models/").size());
+                            if (id != model_id) {
+                                conn_send_json(conn.get(), 404, json_error("model not found: " + id));
+                                conn_finish(conn.get());
+                                continue;
+                            }
+                            const long long created = static_cast<long long>(std::time(nullptr));
+                            conn_send_json(conn.get(), 200, "{\"id\":\"" + model_id + "\",\"object\":\"model\",\"created\":" +
+                                            std::to_string(created) + ",\"owned_by\":\"ternary-metal-engine\""
+                                            ",\"model_format\":\"" + cur_model_format_name + "\"}");
+                            conn_finish(conn.get());
+                            continue;
+                        }
+                        if (path == "/v1/chat/completions") {
+                            if (method != "POST") {
+                                conn_send_json(conn.get(), 405, json_error("method not allowed; use POST"));
+                                conn_finish(conn.get());
+                                continue;
+                            }
+                            GenSpec spec;
+                            try {
+                                if (!parse_chat_spec(conn.get(), it.second, spec)) {
+                                    conn_finish(conn.get());
+                                    continue;
+                                }
+                            } catch (const std::exception& ex) {
+                                conn_send_json(conn.get(), 400, json_error(ex.what()));
+                                conn_finish(conn.get());
+                                continue;
+                            }
+                            auto job = std::make_unique<SchedJob>();
+                            job->conn = conn;
+                            job->spec = std::move(spec);
+                            job->cid = ++req_counter;
+                            job->cmpl_id = "chatcmpl-" + std::to_string(job->cid);
+                            job->created = static_cast<long long>(std::time(nullptr));
+                            queued_jobs.push_back(std::move(job));
+                            continue;
+                        }
+                        conn_send_json(conn.get(), 404, json_error("unknown endpoint: " + path));
+                        conn_finish(conn.get());
+                    }
+                    while (!queued_jobs.empty()) {
+                        int free_s = -1;
+                        for (uint32_t s = 0; s < n_slots; ++s)
+                            if (!slots[s].busy) { free_s = int(s); break; }
+                        if (free_s < 0) break;
+                        auto job = std::move(queued_jobs.front());
+                        queued_jobs.pop_front();
+                        if (job->conn->cancel.load()) { conn_finish(job->conn.get()); continue; }
+                        assign_job(uint32_t(free_s), std::move(job));
+                    }
+                    // Run exactly ONE slot quantum per outer iteration, then loop back to drain
+                    // pending I/O (control endpoints stay responsive between quanta).
+                    //
+                    // W6 -> Track-2 batched-decode hook: step_slot() currently executes a single
+                    // slot's quantum (base decode = one M=1 enqueue_decode_m1 token with async
+                    // depth, MTP = one verify/draft/catch-up round, prefill = one <=256-token
+                    // slice). Per-slot state is addressable via bind_slot()/save_bound_scalars()
+                    // (per-slot FullAttn KV buffers, GDN slot-group base = s*n_gdn_slots, MTP
+                    // KV/seed/pos scalars). A batched scheduler can collect the busy slots in
+                    // BASE_DECODE here and issue one B=2..4 target forward instead of one
+                    // step_slot per slot, keeping this same I/O/control loop and slot binding.
+                    if (active_count > 0) {
+                        for (uint32_t k = 0; k < n_slots; ++k) {
+                            const uint32_t s = (rr + k) % n_slots;
+                            if (!slots[s].busy) continue;
+                            const bool done = step_slot(s);
+                            if (done) {
+                                conn_finish(slots[s].conn.get());
+                                slots[s].busy = false;
+                                slots[s].conn.reset();
+                                slots[s].job.reset();
+                                --active_count;
+                                stat_active_slots.store(active_count);
+                            }
+                            rr = (s + 1u) % n_slots;
+                            break;
+                        }
+                    }
+                }
+            }
         }
 
         std::mt19937 rng(seed);
