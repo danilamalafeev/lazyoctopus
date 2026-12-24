@@ -51,6 +51,7 @@ struct Q2Proj {
     uint32_t N = 0, K = 0;
     id<MTLBuffer> w = nil;
     id<MTLBuffer> s = nil;
+    id<MTLBuffer> sma = nil; // per-row max_g(scale)/127 (T21 per-row W int8 scale)
 };
 
 struct Q35Layer {
@@ -84,6 +85,18 @@ static Q2Proj read_q2(id<MTLDevice> dev, std::ifstream& ifs) {
     if (!ifs || (p.K & 127u) != 0u) throw std::runtime_error("Invalid Q2Proj header in .bq35");
     p.w = read_buf(dev, ifs, std::size_t(p.N) * (p.K / 16) * 4);
     p.s = read_buf(dev, ifs, std::size_t(p.N) * (p.K / 128) * 2);
+    const uint32_t ng = p.K / 128u;
+    p.sma = [dev newBufferWithLength:std::size_t(p.N) * sizeof(float) options:MTLResourceStorageModeShared];
+    {
+        const _Float16* sh = static_cast<const _Float16*>(p.s.contents);
+        float* out = static_cast<float*>(p.sma.contents);
+        for (uint32_t n = 0; n < p.N; ++n) {
+            float mx = 0.0f;
+            const _Float16* row = sh + std::size_t(n) * ng;
+            for (uint32_t g = 0; g < ng; ++g) mx = std::max(mx, static_cast<float>(row[g]));
+            out[n] = mx * (1.0f / 127.0f);
+        }
+    }
     return p;
 }
 
@@ -146,6 +159,7 @@ struct Q35Psos {
     id<MTLComputePipelineState> gdn_conv, gdn_rec, full_attn, attn_kv, attn_prefill, attn_prefill16;
     id<MTLComputePipelineState> attn_prep, split_stage1, split_stage1_b2, split_stage1_b3, split_stage1_b4, split_reduce;
     id<MTLComputePipelineState> q2_mpp32, q2_mpp64, q2_mpp128, q2_mpp128_256, q2_mpp256_256, q2_mpp256;
+    id<MTLComputePipelineState> q2_quant, q2_int8_mpp;
 };
 
 static id<MTLComputePipelineState> make_pso(id<MTLDevice> dev, id<MTLLibrary> lib, const char* nm) {
@@ -168,9 +182,26 @@ static void enc_fwht(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MTLBu
 }
 
 static void enc_q2(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MTLBuffer> x, id<MTLBuffer> gs,
-                   const Q2Proj& pr, id<MTLBuffer> y, uint32_t M) {
+                   id<MTLBuffer> xq, id<MTLBuffer> sx, const Q2Proj& pr, id<MTLBuffer> y, uint32_t M) {
     const uint32_t ng = pr.K >> 7;
     if (M >= 8u && ps.q2_mpp32 != nil) {
+        if (ps.q2_int8_mpp != nil && ps.q2_quant != nil && (ng & 1u) == 0u && pr.sma != nil) {
+            uint32_t qp[4] = {M, pr.K, ng, 0u};
+            [e setComputePipelineState:ps.q2_quant];
+            [e setBuffer:x offset:0 atIndex:0];
+            [e setBuffer:xq offset:0 atIndex:1];
+            [e setBuffer:sx offset:0 atIndex:2];
+            [e setBytes:qp length:sizeof(qp) atIndex:3];
+            [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            Q35LinearParams lpi{M, pr.N, pr.K, ng};
+            [e setComputePipelineState:ps.q2_int8_mpp];
+            [e setBuffer:xq offset:0 atIndex:0]; [e setBuffer:sx offset:0 atIndex:1];
+            [e setBuffer:pr.sma offset:0 atIndex:2];
+            [e setBuffer:pr.w offset:0 atIndex:3]; [e setBuffer:pr.s offset:0 atIndex:4];
+            [e setBuffer:y offset:0 atIndex:5]; [e setBytes:&lpi length:sizeof(lpi) atIndex:6];
+            [e dispatchThreadgroups:MTLSizeMake((pr.N + 63u) / 64u, (M + 127u) / 128u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            return;
+        }
         const bool use64 = (M > 48u && ps.q2_mpp64 != nil);
         const bool use128 = use64 && (M > 96u) && ps.q2_mpp128 != nil;
         const uint32_t bm = use128 ? 128u : (use64 ? 64u : 32u);
@@ -931,7 +962,7 @@ int main(int argc, char** argv) { @autoreleasepool {
             make_pso(dev, lib, "qwen35_split_kv_stage1_b3"),
             make_pso(dev, lib, "qwen35_split_kv_stage1_b4"),
             make_pso(dev, lib, "qwen35_split_kv_reduce"),
-            nil, nil, nil, nil, nil, nil,
+            nil, nil, nil, nil, nil, nil, nil, nil,
         };
         {
             std::ifstream mfs("shaders/qwen35_mpp.metal");
@@ -948,6 +979,8 @@ int main(int argc, char** argv) { @autoreleasepool {
                     ps.q2_mpp128_256 = make_pso(dev, mlib, "q35_g128_mpp_bm128_bk256");
                     ps.q2_mpp256_256 = make_pso(dev, mlib, "q35_g128_mpp_bm256_bk256");
                     ps.q2_mpp256 = make_pso(dev, mlib, "q35_g128_mpp_bm256");
+                    ps.q2_quant = make_pso(dev, mlib, "q35_quantize_x_row_int8");
+                    ps.q2_int8_mpp = make_pso(dev, mlib, "q35_int8row_mpp_bm128_bn64");
                 }
             }
         }
@@ -1023,6 +1056,8 @@ int main(int argc, char** argv) { @autoreleasepool {
         const uint32_t max_rot_d = std::max({D, Dff, vd, hdr.nh * hdr.hd});
         id<MTLBuffer> rot_buf = mk(std::size_t(work_m) * max_rot_d * 2);
         id<MTLBuffer> gs_buf  = mk(std::size_t(work_m) * (max_rot_d >> 7) * 4);
+        id<MTLBuffer> xq_buf  = mk(std::size_t(work_m) * max_rot_d);
+        id<MTLBuffer> sx_buf  = mk(std::size_t(work_m) * (max_rot_d >> 7) * 2u);
         id<MTLBuffer> qkv_buf = mk(std::size_t(work_m) * std::max(conv_dim, hdr.nh * 512u + 2u * hdr.nkv * 256u) * 2);
         id<MTLBuffer> conv_out = mk(std::size_t(work_m) * conv_dim * 2), z_buf = mk(std::size_t(work_m) * vd * 2);
         id<MTLBuffer> a_buf = mk(std::size_t(work_m) * hdr.nv * 2), b_buf = mk(std::size_t(work_m) * hdr.nv * 2);
@@ -1065,8 +1100,8 @@ int main(int argc, char** argv) { @autoreleasepool {
                 enc_norm(e, ps, x_buf, (i == 0 || mode != 0) ? nil : proj_out, ly.in_norm, norm_buf, M, D, hdr.eps);
                 if (ly.is_linear) {
                     enc_fwht(e, ps, norm_buf, ly.gdn_signs, rot_buf, gs_buf, M, D, hdr.had_block, 0u);
-                    enc_q2(e, ps, rot_buf, gs_buf, ly.in_qkv, qkv_buf, M);
-                    enc_q2(e, ps, rot_buf, gs_buf, ly.in_z, z_buf, M);
+                    enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.in_qkv, qkv_buf, M);
+                    enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.in_z, z_buf, M);
                     Q35LinearParams lp_ab{M, hdr.nv, D, 0};
                     [e setComputePipelineState:ps.dense_mv];
                     [e setBuffer:norm_buf offset:0 atIndex:0]; [e setBuffer:ly.in_a offset:0 atIndex:1];
@@ -1096,24 +1131,24 @@ int main(int argc, char** argv) { @autoreleasepool {
                     [e setBytes:so length:sizeof(so) atIndex:10];
                     [e dispatchThreadgroups:MTLSizeMake(hdr.nv, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     enc_fwht(e, ps, attn_out, ly.out_signs, rot_buf, gs_buf, M, vd, hdr.had_block, 0u);
-                    enc_q2(e, ps, rot_buf, gs_buf, ly.out_proj, proj_out, M);
+                    enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.out_proj, proj_out, M);
                 } else {
                     enc_fwht(e, ps, norm_buf, ly.qkv_signs, rot_buf, gs_buf, M, D, hdr.had_block, 0u);
-                    enc_q2(e, ps, rot_buf, gs_buf, ly.qkv_proj, qkv_buf, M);
+                    enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.qkv_proj, qkv_buf, M);
                     enc_q35_attn(e, ps, hdr, ly, qkv_buf, attn_out, M, pos, max_seq, attn_qrot, attn_part);
                     enc_fwht(e, ps, attn_out, ly.o_signs, rot_buf, gs_buf, M, hdr.nh * hdr.hd, hdr.had_block, 0u);
-                    enc_q2(e, ps, rot_buf, gs_buf, ly.o_proj, proj_out, M);
+                    enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.o_proj, proj_out, M);
                 }
                 enc_norm(e, ps, x_buf, proj_out, ly.post_norm, norm_buf, M, D, hdr.eps);
                 enc_fwht(e, ps, norm_buf, ly.gu_signs, rot_buf, gs_buf, M, D, hdr.had_block, 0u);
-                enc_q2(e, ps, rot_buf, gs_buf, ly.gu_proj, gu_buf, M);
+                enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.gu_proj, gu_buf, M);
                 uint32_t sp[2] = {M, Dff};
                 [e setComputePipelineState:ps.swiglu];
                 [e setBuffer:gu_buf offset:0 atIndex:0]; [e setBuffer:act_buf offset:0 atIndex:1];
                 [e setBytes:sp length:sizeof(sp) atIndex:2];
                 [e dispatchThreadgroups:MTLSizeMake((Dff + 15u) / 16u, M, 1) threadsPerThreadgroup:MTLSizeMake(16, 1, 1)];
                 enc_fwht(e, ps, act_buf, ly.down_signs, rot_buf, gs_buf, M, Dff, hdr.had_block, 0u);
-                enc_q2(e, ps, rot_buf, gs_buf, ly.down_proj, proj_out, M);
+                enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.down_proj, proj_out, M);
             }
         };
 
