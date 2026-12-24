@@ -123,6 +123,16 @@ python3 scripts/convert_bonsai2_mtp.py --mtp-file <hf-snapshot>/mtp/mtp-v2-head.
 ./build/bonsai2_llm --model models/bonsai-2.5-27b.bq35 --mtp models/bonsai-2.5-27b-mtp.bm2 \
   --tokenizer <snapshot>/tokenizer.json --serve 8080 --max-seq 8192 --max-new 64
 
+# OpenAI tools / tool_calls (requires --tokenizer): Qwen3.5 ChatML tools template
+# (exact tokenizer_config.json template), `tools` + `tool_choice` (auto|none|named),
+# `tool` role + assistant `tool_calls` history, streaming + non-stream tool_calls,
+# stop strings, max_completion_tokens, usage.prompt_tokens_details.cached_tokens.
+curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model":"bonsai-2.5-27b","stream":true,"max_tokens":128,"enable_thinking":false,
+  "messages":[{"role":"user","content":"What is the weather in Paris?"}],
+  "tools":[{"type":"function","function":{"name":"get_weather","description":"Get weather",
+    "parameters":{"type":"object","properties":{"location":{"type":"string"}},"required":["location"]}}}]}'
+
 # 1.7B -> 8B cross-model speculative decoding (LOCT v2 Qwen3 models, shared tokenizer)
 ./build/ternary_llm --model models/ternary-bonsai-8b.loct --draft-model models/ternary-bonsai-1.7b.loct --spec-k 2 --max-new 64 --max-seq 1024
 ```
@@ -160,6 +170,7 @@ flowchart LR
 - **Tail-only MTP prefill:** one `qwen35_attn_kv_prolog` for all K/V rows + tail-pair attention / `o_proj` / FFN, removing the first-verify launch stall: `pos4096` MTP Wall **`49.7 → 53.3 tok/s`** (`+7.2%`, `1.072×`), TTFT **`−1.33 s`** (`14.38 → 13.05 s`), GPU flat, exact parity.
 - **Hardened loopback OpenAI-compatible SSE server (`--serve <port>`):** loopback-only `127.0.0.1` enforced, `/health`, `/v1/models`, `/v1/chat/completions` SSE + non-stream, caps (`413`/`431`/`501`), JSON checks, disconnect abort, `stop` / `finish_reason` / `usage` / `X-Prefix-Reused`. A shared 4K prefix gives **`~34×` TTFT reuse** (`213.9` vs `7248 ms`; `214.2` vs `7316.8 ms`), exact parity; pipelined decode (default depth `4`) + async GPU-blit snapshots replace the ~187 MB blocking host memcpy.
 - **Serve MTP + zero-dep BPE tokenizer (`--serve --mtp`, `--tokenizer`):** greedy requests use speculative MTP decode (adaptive `K∈{1,2}`, GDN slot rollback, exact greedy parity vs CLI `--mtp --draft-k 0` and base); prefix reuse snapshots the MTP head (KV rows `[0..P-2]` + last hidden) and incrementally prefills the suffix (`32.9×` TTFT reuse at 4K); optional stdlib-only `tokenizer.json` loader (NFC, Qwen regex pretokenizer, ByteLevel BPE, merges, added tokens, ChatML template) decodes SSE/JSON `content` as text while keeping `token_id`/`token_ids`; existing byte-fallback remains default without `--tokenizer`.
+- **OpenAI tools / tool_calls (`--serve`, `--tokenizer`):** the Qwen3.5 `tokenizer_config.json` tools ChatML template is rendered exactly (Jinja-compatible sorted/HTML-safe `tojson` tool schemas; system/tools/reasoning instructions, assistant `tool_calls` XML `<function=...>/<parameter=...>` history with JSON-string or object arguments, grouped `<tool_response>` tool results). Requests accept `tools`, `tool_choice` (`auto`/`none`/`required`/named function object with schema validation + filtered prompt), `stop` text strings, `max_tokens`/`max_completion_tokens`, `temperature`/`top_p` (accepted; greedy decode), and `stream`. Model output is parsed for Qwen3.5 XML `<tool_call><function=...><parameter=...>` blocks (multi-call, multi-line C++/Python/shell/unicode arguments, schema-guided parameter typing) plus a `<tool_call>{...}</tool_call>` JSON fallback; raw tags are suppressed from `content`, arguments are validated/emitted as valid JSON, and streaming SSE emits incremental `tool_calls` deltas (`index`/`id`/`type`/`function.name`/`function.arguments` fragments) with `finish_reason: tool_calls`. Non-stream responses return `message.tool_calls` (`content: null` when no preamble) and usage includes `prompt_tokens_details.cached_tokens`; multi-turn assistant tool_calls + tool results extend the cached prefix (`X-Prefix-Reused: 1`). Tools/tool messages require `--tokenizer` (`400` otherwise); `prompt_ids` and byte-fallback paths are unchanged.
 
 <details>
 <summary><b>vs llama.cpp (Falcon-E-1B) & Short-Prompt MLX Coverage</b></summary>
@@ -281,6 +292,7 @@ scripts/
   plot.py / plot_ladder.py / plot_vs_baselines.py / plot_mlx_stage10.py  # Charts
   test_prefix_cache.sh / test_sse_server.sh / test_serve_hardening.sh   # Prefix + SSE tests
   test_serve_mtp.sh / test_serve_tokenizer.sh                            # Serve MTP + BPE tokenizer tests
+  test_serve_tools.sh                                                    # OpenAI tools/tool_calls (v1+MTP, v1 base, v2+MTP)
   test_sse_overlap.sh / test_longctx_8k_stage10.sh / test_agentic_sse_stage10.sh  # Live tests
 plots/
   scaling_ladder_m5pro.png

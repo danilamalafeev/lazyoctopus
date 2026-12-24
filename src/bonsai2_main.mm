@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <csignal>
@@ -15,6 +16,7 @@
 #include <cstring>
 #include <ctime>
 #include <fstream>
+#include <functional>
 #include <thread>
 #include <fcntl.h>
 #include <map>
@@ -1128,6 +1130,7 @@ struct JVal {
     enum Type { NUL, BOOL, NUM, STR, ARR, OBJ } type = NUL;
     bool b = false;
     double num = 0.0;
+    std::string num_raw;  // original number lexeme (for Python-compatible json.dumps)
     std::string str;
     std::vector<JVal> arr;
     std::vector<std::pair<std::string, JVal>> obj;
@@ -1262,7 +1265,9 @@ struct JsonParser {
             const double d = std::strtod(start, &endp);
             if (endp == start) fail("bad number");
             if (!std::isfinite(d)) fail("non-finite number");
-            p += std::size_t(endp - start);
+            const std::size_t nlen = std::size_t(endp - start);
+            v.num_raw.assign(start, nlen);
+            p += nlen;
             v.type = JVal::NUM;
             v.num = d;
         }
@@ -1854,6 +1859,505 @@ static std::string trim_ws_ascii(const std::string& s) {
     while (b > a && ws(s[b - 1])) --b;
     return s.substr(a, b - a);
 }
+
+// ===========================================================================
+// OpenAI tools / Qwen3.5 ChatML template helpers (stdlib-only)
+// ===========================================================================
+static bool is_ascii_digits(const std::string& s) {
+    if (s.empty()) return false;
+    for (char c : s) if (c < '0' || c > '9') return false;
+    return true;
+}
+static bool is_json_number_lexeme(const std::string& t) {
+    if (t.empty()) return false;
+    std::size_t i = 0;
+    if (t[i] == '-') { if (++i >= t.size()) return false; }
+    if (t[i] == '0') { ++i; }
+    else if (t[i] >= '1' && t[i] <= '9') { while (i < t.size() && t[i] >= '0' && t[i] <= '9') ++i; }
+    else return false;
+    if (i < t.size() && t[i] == '.') {
+        ++i;
+        if (i >= t.size() || t[i] < '0' || t[i] > '9') return false;
+        while (i < t.size() && t[i] >= '0' && t[i] <= '9') ++i;
+    }
+    if (i < t.size() && (t[i] == 'e' || t[i] == 'E')) {
+        ++i;
+        if (i < t.size() && (t[i] == '+' || t[i] == '-')) ++i;
+        if (i >= t.size() || t[i] < '0' || t[i] > '9') return false;
+        while (i < t.size() && t[i] >= '0' && t[i] <= '9') ++i;
+    }
+    return i == t.size();
+}
+// JSON string escape with ensure_ascii=True and Jinja htmlsafe escaping
+// (matches Jinja2 `tojson` used by the Qwen3.5 chat template).
+static std::string json_escape_py_ascii(const std::string& in, bool html_safe) {
+    std::string out;
+    out.reserve(in.size() + 16);
+    auto hex4 = [&](uint32_t cp) {
+        char buf[8];
+        std::snprintf(buf, sizeof(buf), "\\u%04x", unsigned(cp & 0xFFFFu));
+        out += buf;
+    };
+    const auto cps = utf8_decode_cps(in);
+    for (uint32_t cp : cps) {
+        switch (cp) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (cp < 0x20u) { hex4(cp); }
+                else if (html_safe && cp == '<') out += "\\u003c";
+                else if (html_safe && cp == '>') out += "\\u003e";
+                else if (html_safe && cp == '&') out += "\\u0026";
+                else if (html_safe && cp == '\'') out += "\\u0027";
+                else if (cp < 0x80u) out.push_back(char(cp));
+                else if (cp <= 0xFFFFu) hex4(cp);
+                else {
+                    const uint32_t v = cp - 0x10000u;
+                    hex4(0xD800u + (v >> 10));
+                    hex4(0xDC00u + (v & 0x3FFu));
+                }
+        }
+    }
+    return out;
+}
+// Python json.dumps-compatible number: ints keep lexeme, floats shortest round-trip.
+static std::string json_number_py(const JVal& v) {
+    const std::string& r = v.num_raw;
+    bool is_float = false;
+    if (!r.empty()) {
+        if (r.find('.') != std::string::npos || r.find('e') != std::string::npos || r.find('E') != std::string::npos)
+            is_float = true;
+        if (!is_float) return r;  // JSON integer (no leading zeros) matches Python int dumps
+    } else {
+        return std::to_string(static_cast<long long>(v.num));
+    }
+    char buf[64];
+    const auto res = std::to_chars(buf, buf + sizeof(buf), v.num, std::chars_format::general);
+    std::string s;
+    if (res.ec == std::errc()) s.assign(buf, res.ptr);
+    else { std::snprintf(buf, sizeof(buf), "%.17g", v.num); s = buf; }
+    if (s.find('.') == std::string::npos && s.find('e') == std::string::npos && s.find('E') == std::string::npos)
+        s += ".0";
+    return s;
+}
+static std::string py_tojson(const JVal& v, bool html_safe, bool sort_keys);
+static std::string json_compact(const JVal& v);
+static std::string py_tojson(const JVal& v, bool html_safe, bool sort_keys) {
+    switch (v.type) {
+        case JVal::NUL: return "null";
+        case JVal::BOOL: return v.b ? "true" : "false";
+        case JVal::NUM: return json_number_py(v);
+        case JVal::STR: return "\"" + json_escape_py_ascii(v.str, html_safe) + "\"";
+        case JVal::ARR: {
+            std::string out = "[";
+            for (std::size_t i = 0; i < v.arr.size(); ++i) {
+                if (i) out += ", ";
+                out += py_tojson(v.arr[i], html_safe, sort_keys);
+            }
+            out += "]";
+            return out;
+        }
+        case JVal::OBJ: {
+            std::vector<std::size_t> ord(v.obj.size());
+            for (std::size_t i = 0; i < ord.size(); ++i) ord[i] = i;
+            if (sort_keys)
+                std::stable_sort(ord.begin(), ord.end(), [&](std::size_t a, std::size_t b) {
+                    return v.obj[a].first < v.obj[b].first;
+                });
+            std::string out = "{";
+            for (std::size_t k = 0; k < ord.size(); ++k) {
+                if (k) out += ", ";
+                const auto& kv = v.obj[ord[k]];
+                out += "\"" + json_escape_py_ascii(kv.first, html_safe) + "\": ";
+                out += py_tojson(kv.second, html_safe, sort_keys);
+            }
+            out += "}";
+            return out;
+        }
+    }
+    return "null";
+}
+// Compact JSON (order preserving, UTF-8 preserved) for tool call arguments.
+static std::string json_compact(const JVal& v) {
+    switch (v.type) {
+        case JVal::NUL: return "null";
+        case JVal::BOOL: return v.b ? "true" : "false";
+        case JVal::NUM: {
+            if (!v.num_raw.empty()) return v.num_raw;
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "%.17g", v.num);
+            return buf;
+        }
+        case JVal::STR: return "\"" + json_escape(v.str) + "\"";
+        case JVal::ARR: {
+            std::string out = "[";
+            for (std::size_t i = 0; i < v.arr.size(); ++i) {
+                if (i) out += ",";
+                out += json_compact(v.arr[i]);
+            }
+            out += "]";
+            return out;
+        }
+        case JVal::OBJ: {
+            std::string out = "{";
+            for (std::size_t i = 0; i < v.obj.size(); ++i) {
+                if (i) out += ",";
+                out += "\"" + json_escape(v.obj[i].first) + "\":" + json_compact(v.obj[i].second);
+            }
+            out += "}";
+            return out;
+        }
+    }
+    return "null";
+}
+static std::string json_quote(const std::string& s) { return "\"" + json_escape(s) + "\""; }
+
+struct ToolCallOut { std::string name; std::string arguments; };
+
+static std::string tool_param_type(const std::vector<const JVal*>* tools, const std::string& fname,
+                                   const std::string& pname) {
+    if (!tools) return std::string();
+    for (const JVal* t : *tools) {
+        if (!t || t->type != JVal::OBJ) continue;
+        const JVal* fn = t->get("function");
+        if (!fn || fn->type != JVal::OBJ) fn = t;
+        const JVal* nm = fn->get("name");
+        if (!nm || nm->type != JVal::STR || nm->str != fname) continue;
+        const JVal* par = fn->get("parameters");
+        if (!par || par->type != JVal::OBJ) return std::string();
+        const JVal* props = par->get("properties");
+        if (!props || props->type != JVal::OBJ) return std::string();
+        const JVal* p = props->get(pname.c_str());
+        if (!p || p->type != JVal::OBJ) return std::string();
+        const JVal* ty = p->get("type");
+        if (ty && ty->type == JVal::STR) return lower_str(ty->str);
+        return std::string();
+    }
+    return std::string();
+}
+static std::string xml_param_value_to_json(const std::string& raw, const std::string& type) {
+    const std::string t = trim_ws_ascii(raw);
+    if (lower_str(t) == "null") return "null";
+    if (!type.empty()) {
+        if (type == "string" || type == "str" || type == "text" || type == "varchar" || type == "char" || type == "enum")
+            return json_quote(raw);
+        if (type.rfind("int", 0) == 0 || type.rfind("uint", 0) == 0 || type.rfind("long", 0) == 0 ||
+            type.rfind("short", 0) == 0 || type.rfind("unsigned", 0) == 0) {
+            if (is_json_number_lexeme(t) && t.find('.') == std::string::npos && t.find('e') == std::string::npos &&
+                t.find('E') == std::string::npos)
+                return t;
+            return json_quote(raw);
+        }
+        if (type.rfind("num", 0) == 0 || type.rfind("float", 0) == 0) {
+            if (is_json_number_lexeme(t)) {
+                if (t.find('.') == std::string::npos && t.find('e') == std::string::npos && t.find('E') == std::string::npos)
+                    return t;
+                return t;
+            }
+            return json_quote(raw);
+        }
+        if (type == "boolean" || type == "bool" || type == "binary")
+            return lower_str(t) == "true" ? "true" : "false";
+        if (type == "object" || type == "array" || type == "arr" || type.rfind("dict", 0) == 0 ||
+            type.rfind("list", 0) == 0) {
+            if (!t.empty() && (t[0] == '{' || t[0] == '[')) {
+                try { return json_compact(JsonParser(t).parse()); } catch (...) {}
+            }
+            return json_quote(raw);
+        }
+        return json_quote(raw);
+    }
+    // Untyped (mirrors mlx-lm qwen3_coder): decode objects/arrays, keep scalars as text.
+    if (!t.empty() && (t[0] == '{' || t[0] == '[')) {
+        try { return json_compact(JsonParser(t).parse()); } catch (...) {}
+    }
+    return json_quote(raw);
+}
+static void parse_xml_tool_calls(const std::string& block, const std::vector<const JVal*>* tools,
+                                 std::vector<ToolCallOut>& out) {
+    std::size_t p = 0;
+    while (true) {
+        const std::size_t fpos = block.find("<function=", p);
+        if (fpos == std::string::npos) break;
+        const std::size_t ns = fpos + 10;
+        const std::size_t gt = block.find('>', ns);
+        if (gt == std::string::npos) break;
+        const std::string name = trim_ws_ascii(block.substr(ns, gt - ns));
+        p = gt + 1;
+        const std::size_t fend = block.find("</function>", p);
+        const std::size_t body_end = (fend == std::string::npos) ? block.size() : fend;
+        std::vector<std::pair<std::string, std::string>> params;
+        std::size_t q = p;
+        while (true) {
+            const std::size_t ppos = block.find("<parameter=", q);
+            if (ppos == std::string::npos || ppos >= body_end) break;
+            const std::size_t ks = ppos + 11;
+            const std::size_t kgt = block.find('>', ks);
+            if (kgt == std::string::npos || kgt >= body_end) break;
+            const std::string key = trim_ws_ascii(block.substr(ks, kgt - ks));
+            const std::size_t vs = kgt + 1;
+            const std::size_t vclose = block.find("</parameter>", vs);
+            std::string raw;
+            const bool closed = (vclose != std::string::npos && vclose <= body_end);
+            if (closed) {
+                raw = block.substr(vs, vclose - vs);
+                q = vclose + 12;
+            } else {
+                raw = block.substr(vs, body_end - vs);
+                q = body_end;
+            }
+            if (!raw.empty() && raw.front() == '\n') raw.erase(0, 1);
+            if (!raw.empty() && raw.back() == '\n') raw.pop_back();
+            params.emplace_back(key, raw);
+            if (!closed) break;
+        }
+        std::string args = "{";
+        bool first = true;
+        for (const auto& kv : params) {
+            if (!first) args += ",";
+            first = false;
+            args += json_quote(kv.first) + ":";
+            args += xml_param_value_to_json(kv.second, tool_param_type(tools, name, kv.first));
+        }
+        args += "}";
+        if (!name.empty()) out.push_back({name, args});
+        p = (fend == std::string::npos) ? block.size() : fend + 11;
+    }
+}
+static void parse_tool_call_block(const std::string& block, const std::vector<const JVal*>* tools,
+                                  std::vector<ToolCallOut>& out) {
+    if (block.find("<function=") != std::string::npos) {
+        parse_xml_tool_calls(block, tools, out);
+        if (!out.empty()) return;
+    }
+    const std::string t = trim_ws_ascii(block);
+    if (t.empty() || (t[0] != '{' && t[0] != '[')) return;
+    try {
+        const JVal v = JsonParser(t).parse();
+        std::vector<const JVal*> objs;
+        if (v.type == JVal::OBJ) objs.push_back(&v);
+        else if (v.type == JVal::ARR) {
+            for (const auto& e : v.arr) if (e.type == JVal::OBJ) objs.push_back(&e);
+        }
+        for (const JVal* o : objs) {
+            const JVal* fn = o->get("function");
+            const JVal* src = (fn && fn->type == JVal::OBJ) ? fn : o;
+            const JVal* nm = src->get("name");
+            if (!nm || nm->type != JVal::STR || nm->str.empty()) continue;
+            const JVal* args = src->get("arguments");
+            if (!args) args = src->get("parameters");
+            if (!args && src != o) args = o->get("arguments");
+            std::string args_json = "{}";
+            if (args && args->type != JVal::NUL) {
+                if (args->type == JVal::STR) args_json = args->str.empty() ? "{}" : args->str;
+                else args_json = json_compact(*args);
+            }
+            out.push_back({nm->str, args_json});
+        }
+    } catch (...) {}
+}
+static std::string render_assistant_tool_calls(const JVal* tcs, bool content_nonempty) {
+    if (!tcs || tcs->type != JVal::ARR) return std::string();
+    std::string out;
+    bool first = true;
+    for (const auto& tc : tcs->arr) {
+        if (tc.type != JVal::OBJ) continue;
+        const JVal* fn = tc.get("function");
+        if (!fn || fn->type != JVal::OBJ) fn = &tc;
+        const JVal* nm = fn->get("name");
+        if (!nm || nm->type != JVal::STR || nm->str.empty())
+            throw std::runtime_error("assistant tool_calls[].function.name is required");
+        if (first) {
+            out += content_nonempty ? "\n\n<tool_call>\n<function=" : "<tool_call>\n<function=";
+            first = false;
+        } else {
+            out += "\n<tool_call>\n<function=";
+        }
+        out += nm->str + ">\n";
+        const JVal* args = fn->get("arguments");
+        const JVal* arg_obj = nullptr;
+        JVal parsed_args;
+        if (args && args->type == JVal::OBJ) arg_obj = args;
+        else if (args && args->type == JVal::STR && !args->str.empty()) {
+            try {
+                parsed_args = JsonParser(args->str).parse();
+                if (parsed_args.type == JVal::OBJ) arg_obj = &parsed_args;
+            } catch (...) {}
+        }
+        if (arg_obj) {
+            for (const auto& kv : arg_obj->obj) {
+                out += "<parameter=" + kv.first + ">\n";
+                if (kv.second.type == JVal::STR) out += kv.second.str;
+                else out += py_tojson(kv.second, true, true);
+                out += "\n</parameter>\n";
+            }
+        }
+        out += "</function>\n</tool_call>";
+    }
+    return out;
+}
+static const char* kQwenToolsInstruction =
+    "\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n"
+    "<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n"
+    "<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n"
+    "</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n"
+    "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within "
+    "<tool_call></tool_call> XML tags\n"
+    "- Required parameters MUST be specified\n"
+    "- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n"
+    "- If there is no function call available, answer the question like normal with your current knowledge and do not tell "
+    "the user about function calls\n</IMPORTANT>";
+
+// Incremental output filter: UTF-8 safe text stop sequences + `<tool_call>` tag
+// stripping / tool-call parsing (Qwen3.5 XML or JSON fallback). Used for tools
+// requests and textual stop strings; plain responses keep the legacy fast path.
+struct ToolOutputProcessor {
+    bool tools_enabled = false;
+    const std::vector<const JVal*>* tools_schema = nullptr;
+    std::vector<std::string> text_stops;
+    std::function<void(const std::string&)> on_content;
+    std::function<void(const ToolCallOut&)> on_tool_call;
+    bool stop_hit = false;
+
+    std::string stop_buf, vis_buf;
+    bool in_tool = false;
+    std::string pending_ws;
+    bool content_started = false;
+
+    static bool is_ws(char c) {
+        return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
+    }
+    void emit_content_piece(const std::string& s) {
+        if (s.empty()) return;
+        if (!tools_enabled) { if (on_content) on_content(s); return; }
+        std::string piece = s;
+        if (!content_started) {
+            std::size_t a = 0;
+            while (a < piece.size() && is_ws(piece[a])) ++a;
+            piece.erase(0, a);
+            if (piece.empty()) return;
+        }
+        std::size_t b = piece.size();
+        while (b > 0 && is_ws(piece[b - 1])) --b;
+        const std::string core = piece.substr(0, b);
+        const std::string trail = piece.substr(b);
+        if (!core.empty()) {
+            const std::string out = pending_ws + core;
+            pending_ws.clear();
+            content_started = true;
+            if (on_content) on_content(out);
+        }
+        pending_ws += trail;
+    }
+    void emit_tool_block(const std::string& block) {
+        std::vector<ToolCallOut> calls;
+        parse_tool_call_block(block, tools_schema, calls);
+        if (calls.empty()) return;
+        if (tools_enabled) { pending_ws.clear(); content_started = false; }
+        for (const auto& c : calls) if (on_tool_call) on_tool_call(c);
+    }
+    static std::size_t suffix_tag_hold(const std::string& buf, const std::string& tag) {
+        std::size_t maxh = std::min(buf.size(), tag.size() - 1);
+        for (std::size_t h = maxh; h > 0; --h)
+            if (buf.compare(buf.size() - h, h, tag, 0, h) == 0) return h;
+        return 0;
+    }
+    void process_visible(const std::string& s, bool final) {
+        vis_buf += s;
+        for (;;) {
+            if (!tools_enabled) {
+                if (!vis_buf.empty()) { std::string t; t.swap(vis_buf); emit_content_piece(t); }
+                return;
+            }
+            if (!in_tool) {
+                const std::size_t pos = vis_buf.find("<tool_call>");
+                if (pos != std::string::npos) {
+                    emit_content_piece(vis_buf.substr(0, pos));
+                    vis_buf.erase(0, pos + 11);
+                    in_tool = true;
+                    continue;
+                }
+                if (!final) {
+                    const std::size_t hold = suffix_tag_hold(vis_buf, "<tool_call>");
+                    if (vis_buf.size() > hold) {
+                        const std::size_t n = vis_buf.size() - hold;
+                        std::string pre = vis_buf.substr(0, n);
+                        vis_buf.erase(0, n);
+                        emit_content_piece(pre);
+                    }
+                    return;
+                }
+                if (!vis_buf.empty()) { std::string t; t.swap(vis_buf); emit_content_piece(t); }
+                return;
+            }
+            const std::size_t pos = vis_buf.find("</tool_call>");
+            if (pos != std::string::npos) {
+                std::string block = vis_buf.substr(0, pos);
+                vis_buf.erase(0, pos + 12);
+                emit_tool_block(block);
+                in_tool = false;
+                continue;
+            }
+            if (final) {
+                if (!vis_buf.empty()) { std::string block; block.swap(vis_buf); emit_tool_block(block); }
+                in_tool = false;
+                return;
+            }
+            return;
+        }
+    }
+    void feed(const std::string& raw, bool final) {
+        if (stop_hit) return;
+        stop_buf += raw;
+        if (!text_stops.empty()) {
+            std::size_t best = std::string::npos;
+            for (const auto& st : text_stops) {
+                if (st.empty()) continue;
+                const std::size_t p = stop_buf.find(st);
+                if (p != std::string::npos && (best == std::string::npos || p < best)) best = p;
+            }
+            if (best != std::string::npos) {
+                const std::string pre = stop_buf.substr(0, best);
+                stop_buf.clear();
+                process_visible(pre, true);
+                stop_hit = true;
+                return;
+            }
+            if (!final) {
+                std::size_t hold = 0;
+                for (const auto& st : text_stops) {
+                    if (st.empty()) continue;
+                    const std::size_t maxh = std::min(stop_buf.size(), st.size() - 1);
+                    for (std::size_t h = maxh; h > hold; --h) {
+                        if (stop_buf.compare(stop_buf.size() - h, h, st, 0, h) == 0) { hold = h; break; }
+                    }
+                }
+                const std::size_t safe = stop_buf.size() - hold;
+                if (safe > 0) {
+                    std::string pre = stop_buf.substr(0, safe);
+                    stop_buf.erase(0, safe);
+                    process_visible(pre, false);
+                }
+                return;
+            }
+            std::string all;
+            all.swap(stop_buf);
+            process_visible(all, true);
+            process_visible("", true);
+            return;
+        }
+        std::string all;
+        all.swap(stop_buf);
+        process_visible(all, final);
+        if (final) process_visible("", true);
+    }
+    void finalize() { feed("", true); }
+};
 
 } // namespace
 
@@ -3640,17 +4144,117 @@ int main(int argc, char** argv) { @autoreleasepool {
                         }
                         return text;
                     };
+                    // OpenAI tools / tool_choice (messages path only; prompt_ids path unchanged).
+                    std::vector<const JVal*> active_tools;
+                    bool tools_prompt_enabled = false;
+                    bool tool_parse_enabled = false;
+                    bool tool_choice_invalid = false;
+                    std::string tool_choice_err;
                     std::vector<uint32_t> prompt_ids;
                     const JVal* pids = root.get("prompt_ids");
                     if (pids && pids->type == JVal::ARR) {
                         prompt_ids = json_ids_array(*pids);
                     } else if (const JVal* msgs = root.get("messages"); msgs && msgs->type == JVal::ARR) {
+                        // --- tools / tool_choice validation + prompt selection ---
+                        std::vector<const JVal*> request_tools;
+                        bool tools_is_array = true;
+                        if (const JVal* tv = root.get("tools"); tv && tv->type != JVal::NUL) {
+                            if (tv->type != JVal::ARR) { tools_is_array = false; }
+                            else {
+                                for (const auto& t : tv->arr) {
+                                    if (t.type != JVal::OBJ) { tools_is_array = false; break; }
+                                    request_tools.push_back(&t);
+                                }
+                            }
+                        }
+                        enum { TC_AUTO, TC_NONE, TC_REQUIRED, TC_NAMED } tc_mode = TC_AUTO;
+                        std::string tc_name;
+                        if (const JVal* tc = root.get("tool_choice"); tc && tc->type != JVal::NUL) {
+                            if (tc->type == JVal::STR) {
+                                if (tc->str == "auto") tc_mode = TC_AUTO;
+                                else if (tc->str == "none") tc_mode = TC_NONE;
+                                else if (tc->str == "required") tc_mode = TC_REQUIRED;
+                                else { tool_choice_invalid = true; tool_choice_err = "invalid tool_choice: " + tc->str; }
+                            } else if (tc->type == JVal::OBJ) {
+                                const JVal* fn = tc->get("function");
+                                const JVal* nm = (fn && fn->type == JVal::OBJ) ? fn->get("name") : tc->get("name");
+                                if ((fn && fn->type != JVal::OBJ) || !nm || nm->type != JVal::STR || nm->str.empty()) {
+                                    tool_choice_invalid = true;
+                                    tool_choice_err = "tool_choice function.name is required";
+                                } else {
+                                    tc_mode = TC_NAMED;
+                                    tc_name = nm->str;
+                                }
+                            } else {
+                                tool_choice_invalid = true;
+                                tool_choice_err = "tool_choice must be 'auto'|'none'|'required' or a function object";
+                            }
+                        }
+                        auto tool_fn_name_of = [](const JVal* t) -> std::string {
+                            if (!t || t->type != JVal::OBJ) return std::string();
+                            const JVal* fn = t->get("function");
+                            if (!fn || fn->type != JVal::OBJ) return std::string();
+                            const JVal* nm = fn->get("name");
+                            return (nm && nm->type == JVal::STR) ? nm->str : std::string();
+                        };
+                        if (!tool_choice_invalid) {
+                            if (tc_mode == TC_NAMED) {
+                                for (const JVal* t : request_tools)
+                                    if (tool_fn_name_of(t) == tc_name) active_tools.push_back(t);
+                                if (active_tools.empty()) {
+                                    tool_choice_invalid = true;
+                                    tool_choice_err = "tool_choice function not found in tools: " + tc_name;
+                                }
+                            } else if (tc_mode != TC_NONE) {
+                                active_tools = request_tools;
+                            }
+                        }
+                        bool has_tool_messages = false;
+                        for (const auto& m : msgs->arr) {
+                            if (m.type != JVal::OBJ) continue;
+                            const JVal* r = m.get("role");
+                            if (r && r->type == JVal::STR && r->str == "tool") has_tool_messages = true;
+                            if (r && r->type == JVal::STR && r->str == "assistant") {
+                                const JVal* tcs = m.get("tool_calls");
+                                if (tcs && tcs->type == JVal::ARR && !tcs->arr.empty()) has_tool_messages = true;
+                            }
+                        }
+                        if (tool_choice_invalid) throw std::runtime_error(tool_choice_err);
+                        if (!tools_is_array) throw std::runtime_error("tools must be an array of function objects");
+                        tools_prompt_enabled = !active_tools.empty() && tc_mode != TC_NONE;
+                        tool_parse_enabled = tools_prompt_enabled;
+                        if (!tok.loaded && (tools_prompt_enabled || !request_tools.empty() || tc_mode == TC_NAMED ||
+                                            tc_mode == TC_REQUIRED || has_tool_messages)) {
+                            send_json(cfd, 400, json_error("--tokenizer is required for tools/tool_choice/tool messages"));
+                            return;
+                        }
                         if (tok.loaded) {
                             // H10c tokenizer: render Qwen3.5 ChatML chat template and BPE-encode it.
                             bool thinking = true;
+                            const JVal* ck = nullptr;
                             if (const JVal* et = root.get("enable_thinking"); et && et->type == JVal::BOOL) thinking = et->b;
-                            else if (const JVal* ck = root.get("chat_template_kwargs"); ck && ck->type == JVal::OBJ) {
-                                if (const JVal* et = ck->get("enable_thinking"); et && et->type == JVal::BOOL) thinking = et->b;
+                            else if (const JVal* tmp = root.get("chat_template_kwargs"); tmp && tmp->type == JVal::OBJ) {
+                                ck = tmp;
+                                if (const JVal* et = tmp->get("enable_thinking"); et && et->type == JVal::BOOL) thinking = et->b;
+                            }
+                            std::string reasoning_effort = "xhigh";
+                            if (const JVal* re = root.get("reasoning_effort"); re && re->type == JVal::STR)
+                                reasoning_effort = re->str;
+                            else if (const JVal* tmp = root.get("chat_template_kwargs"); tmp && tmp->type == JVal::OBJ) {
+                                if (const JVal* re = tmp->get("reasoning_effort"); re && re->type == JVal::STR)
+                                    reasoning_effort = re->str;
+                            }
+                            std::string reasoning_instructions;
+                            if (tools_prompt_enabled && thinking) {
+                                if (reasoning_effort == "xhigh")
+                                    reasoning_instructions =
+                                        "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.";
+                                else if (reasoning_effort == "low")
+                                    reasoning_instructions =
+                                        "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.";
+                                else if (reasoning_effort != "medium")
+                                    throw std::runtime_error("Unexpected reasoning effort " + reasoning_effort +
+                                                             ". Supported types are xhigh (default), medium, and low.");
                             }
                             auto role_of = [](const JVal& m) -> std::string {
                                 if (m.type != JVal::OBJ) return std::string();
@@ -3659,19 +4263,23 @@ int main(int argc, char** argv) { @autoreleasepool {
                             };
                             std::string chat;
                             const auto& arr = msgs->arr;
-                            for (std::size_t mi = 0; mi < arr.size(); ++mi) {
+                            auto append_msg = [&](std::size_t mi, bool tools_branch) {
                                 const JVal& m = arr[mi];
-                                if (m.type != JVal::OBJ) continue;
+                                if (m.type != JVal::OBJ) return;
                                 const std::string role = role_of(m);
                                 const std::string text = trim_ws_ascii(extract_content(m.get("content")));
                                 if (role == "system" || role == "user") {
+                                    if (role == "system" && tools_branch)
+                                        throw std::runtime_error("System message must be at the beginning.");
                                     chat += "<|im_start|>" + role + "\n" + text + "<|im_end|>\n";
                                 } else if (role == "assistant") {
                                     std::string reasoning;
                                     if (const JVal* rc = m.get("reasoning_content"); rc && rc->type == JVal::STR)
                                         reasoning = trim_ws_ascii(rc->str);
                                     chat += "<|im_start|>assistant\n<think>\n" + reasoning +
-                                            "\n</think>\n\n" + text + "<|im_end|>\n";
+                                            "\n</think>\n\n" + text;
+                                    chat += render_assistant_tool_calls(m.get("tool_calls"), !text.empty());
+                                    chat += "<|im_end|>\n";
                                 } else if (role == "tool") {
                                     const bool prev_tool = (mi > 0 && role_of(arr[mi - 1]) == "tool");
                                     const bool next_tool = (mi + 1 < arr.size() && role_of(arr[mi + 1]) == "tool");
@@ -3681,6 +4289,27 @@ int main(int argc, char** argv) { @autoreleasepool {
                                 } else {
                                     throw std::runtime_error("Unexpected message role: " + role);
                                 }
+                            };
+                            if (tools_prompt_enabled) {
+                                chat += "<|im_start|>system\n";
+                                if (!reasoning_instructions.empty()) chat += reasoning_instructions + "\n\n";
+                                chat += "# Tools\n\nYou have access to the following functions:\n\n<tools>";
+                                for (const JVal* t : active_tools) {
+                                    chat += "\n";
+                                    chat += py_tojson(*t, true, true);
+                                }
+                                chat += "\n</tools>";
+                                chat += kQwenToolsInstruction;
+                                std::size_t start = 0;
+                                if (!arr.empty() && arr[0].type == JVal::OBJ && role_of(arr[0]) == "system") {
+                                    const std::string sc = trim_ws_ascii(extract_content(arr[0].get("content")));
+                                    if (!sc.empty()) chat += "\n\n" + sc;
+                                    start = 1;
+                                }
+                                chat += "<|im_end|>\n";
+                                for (std::size_t mi = start; mi < arr.size(); ++mi) append_msg(mi, true);
+                            } else {
+                                for (std::size_t mi = 0; mi < arr.size(); ++mi) append_msg(mi, false);
                             }
                             chat += "<|im_start|>assistant\n";
                             chat += thinking ? "<think>\n" : "<think>\n\n</think>\n\n";
@@ -3728,16 +4357,19 @@ int main(int argc, char** argv) { @autoreleasepool {
                         return;
                     }
                     int max_tokens = max_new;
-                    if (const JVal* mt = root.get("max_tokens"); mt) {
+                    const JVal* mct = root.get("max_completion_tokens");
+                    const JVal* mt = mct ? mct : root.get("max_tokens");
+                    if (mt) {
+                        const char* mt_name = mct ? "max_completion_tokens" : "max_tokens";
                         if (mt->type == JVal::NUM) {
                             if (!std::isfinite(mt->num)) {
-                                send_json(cfd, 400, json_error("non-finite max_tokens"));
+                                send_json(cfd, 400, json_error(std::string("non-finite ") + mt_name));
                                 return;
                             }
                             const double clamped = std::clamp(std::floor(mt->num), 1.0, 1000000.0);
                             max_tokens = int(clamped);
                         } else if (mt->type != JVal::NUL) {
-                            send_json(cfd, 400, json_error("max_tokens must be a number"));
+                            send_json(cfd, 400, json_error(std::string(mt_name) + " must be a number"));
                             return;
                         }
                     }
@@ -3790,6 +4422,13 @@ int main(int argc, char** argv) { @autoreleasepool {
                     auto is_stop_eos = [&](uint32_t tk) -> bool {
                         return tk == hdr.eos_token_id || (tok.loaded && tok.im_end_id != 0u && tk == tok.im_end_id);
                     };
+                    // Textual stop sequences (non-digit strings) apply to decoded output when the
+                    // tokenizer is loaded. Pure-digit stop strings keep the legacy token-id matching.
+                    std::vector<std::string> text_stops;
+                    if (tok.loaded) {
+                        for (const auto& s : stop_strings) if (!s.empty() && !is_ascii_digits(s)) text_stops.push_back(s);
+                    }
+                    const bool tool_parse_enabled_final = tool_parse_enabled && tok.loaded;
 
                     // Prefix decision: reuse only if the new prompt strictly extends the snapshot.
                     uint32_t reuse_len = 0;
@@ -3856,8 +4495,82 @@ int main(int argc, char** argv) { @autoreleasepool {
                     std::vector<uint32_t> gen;
                     gen.reserve(std::size_t(max_tokens));
                     std::string stream_pending;
+                    const bool proc_active = tok.loaded && (tool_parse_enabled || !text_stops.empty());
+                    std::string proc_content;
+                    std::vector<ToolCallOut> proc_calls;
+                    long long proc_token_id = -1;
+                    bool proc_token_id_sent = false;
+                    auto proc_make_chunk = [&](const std::string& delta_json) -> std::string {
+                        std::string tid;
+                        if (proc_token_id >= 0 && !proc_token_id_sent) {
+                            proc_token_id_sent = true;
+                            tid = ",\"token_id\":" + std::to_string(proc_token_id);
+                        }
+                        return "data: {\"id\":\"" + cmpl_id +
+                            "\",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created) +
+                            ",\"model\":\"" + model_id +
+                            "\",\"choices\":[{\"index\":0,\"delta\":" + delta_json +
+                            ",\"finish_reason\":null}]" + tid + "}\n\n";
+                    };
+                    ToolOutputProcessor proc;
+                    if (proc_active) {
+                        proc.tools_enabled = tool_parse_enabled;
+                        proc.tools_schema = tool_parse_enabled ? &active_tools : nullptr;
+                        proc.text_stops = text_stops;
+                        proc.on_content = [&](const std::string& piece) {
+                            if (piece.empty()) return;
+                            if (!stream) { proc_content += piece; return; }
+                            if (send_failed) return;
+                            send_or_fail(proc_make_chunk("{\"content\":\"" + json_escape(piece) + "\"}"));
+                        };
+                        proc.on_tool_call = [&](const ToolCallOut& call) {
+                            proc_calls.push_back(call);
+                            if (!stream || send_failed) return;
+                            const int idx = int(proc_calls.size()) - 1;
+                            const std::string call_id = "call_" + std::to_string(cid) + "_" + std::to_string(idx);
+                            const std::string& args = call.arguments;
+                            std::size_t off = 0;
+                            bool first = true;
+                            while (first || off < args.size()) {
+                                std::size_t cut = std::min(args.size(), off + 48u);
+                                if (cut < args.size()) {
+                                    while (cut > off && (static_cast<unsigned char>(args[cut]) & 0xC0u) == 0x80u) --cut;
+                                    if (cut == off) cut = std::min(args.size(), off + 48u);
+                                }
+                                const std::string frag = args.substr(off, cut - off);
+                                std::string delta;
+                                if (first) {
+                                    delta = "{\"tool_calls\":[{\"index\":" + std::to_string(idx) + ",\"id\":\"" +
+                                            call_id + "\",\"type\":\"function\",\"function\":{\"name\":\"" +
+                                            json_escape(call.name) + "\",\"arguments\":\"" + json_escape(frag) + "\"}}]}";
+                                    first = false;
+                                } else {
+                                    delta = "{\"tool_calls\":[{\"index\":" + std::to_string(idx) +
+                                            ",\"function\":{\"arguments\":\"" + json_escape(frag) + "\"}}]}";
+                                }
+                                if (!send_or_fail(proc_make_chunk(delta))) break;
+                                off = cut;
+                                if (args.empty()) break;
+                            }
+                        };
+                    }
                     auto emit = [&](uint32_t tk) -> bool {
                         gen.push_back(tk);
+                        if (proc_active) {
+                            proc_token_id = static_cast<long long>(tk);
+                            proc_token_id_sent = false;
+                            std::string tb;
+                            tok.append_token_bytes(tk, tb);
+                            stream_pending += tb;
+                            const std::string ready = utf8_take_ready(stream_pending, false);
+                            if (!ready.empty()) proc.feed(ready, false);
+                            if (stream) {
+                                if (!proc_token_id_sent && !send_failed)
+                                    send_or_fail(proc_make_chunk("{\"content\":\"\"}"));
+                                if (send_failed) return false;
+                            }
+                            return !proc.stop_hit && !send_failed;
+                        }
                         if (!stream) return true;
                         std::string content_str;
                         if (tok.loaded) {
@@ -4040,12 +4753,22 @@ int main(int argc, char** argv) { @autoreleasepool {
                             std::fflush(stderr);
                         }
                     }
+                    if (proc_active) {
+                        proc_token_id = -1;
+                        if (!stream || !send_failed) {
+                            const std::string tailb = utf8_take_ready(stream_pending, true);
+                            if (!tailb.empty()) proc.feed(tailb, false);
+                            proc.finalize();
+                        }
+                    }
                     if (send_failed) finish_reason = "stop";
                     else if (!stopped && int(gen.size()) >= max_tokens) finish_reason = "length";
+                    if (proc_active && !proc_calls.empty() && std::string(finish_reason) == "stop")
+                        finish_reason = "tool_calls";
                     const char* reason_str = finish_reason;
                     if (stream) {
                         if (!send_failed) {
-                            if (tok.loaded && !stream_pending.empty()) {
+                            if (!proc_active && tok.loaded && !stream_pending.empty()) {
                                 const std::string tail = utf8_take_ready(stream_pending, true);
                                 if (!tail.empty()) {
                                     const std::string tev = "data: {\"id\":\"" + cmpl_id +
@@ -4067,25 +4790,44 @@ int main(int argc, char** argv) { @autoreleasepool {
                                     ",\"model\":\"" + model_id +
                                     "\",\"choices\":[],\"usage\":{\"prompt_tokens\":" + std::to_string(P) +
                                     ",\"completion_tokens\":" + std::to_string(gen.size()) +
-                                    ",\"total_tokens\":" + std::to_string(std::size_t(P) + gen.size()) + "}}\n\n";
+                                    ",\"total_tokens\":" + std::to_string(std::size_t(P) + gen.size()) +
+                                    ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(reuse_len) + "}}}\n\n";
                                 send_or_fail(usage);
                             }
                             send_or_fail("data: [DONE]\n\n");
                         }
                     } else {
                         std::ostringstream body;
+                        const bool have_tool_calls = proc_active && !proc_calls.empty();
                         body << "{\"id\":\"" << cmpl_id << "\",\"object\":\"chat.completion\",\"created\":"
                              << created << ",\"model\":\"" << model_id
-                             << "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"";
-                        if (tok.loaded) {
-                            body << json_escape(utf8_sanitize(tok.decode_ids(gen)));
+                             << "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":";
+                        if (proc_active) {
+                            if (have_tool_calls && proc_content.empty()) body << "null";
+                            else body << "\"" << json_escape(proc_content) << "\"";
+                        } else if (tok.loaded) {
+                            body << "\"" << json_escape(utf8_sanitize(tok.decode_ids(gen))) << "\"";
                         } else {
+                            body << "\"";
                             for (std::size_t i = 0; i < gen.size(); ++i) body << (i ? "," : "") << gen[i];
+                            body << "\"";
                         }
-                        body << "\"},\"finish_reason\":\"" << reason_str << "\"}],\"usage\":{\"prompt_tokens\":" << P
+                        if (have_tool_calls) {
+                            body << ",\"tool_calls\":[";
+                            for (std::size_t i = 0; i < proc_calls.size(); ++i) {
+                                if (i) body << ",";
+                                body << "{\"id\":\"call_" << cid << "_" << i
+                                     << "\",\"type\":\"function\",\"function\":{\"name\":\""
+                                     << json_escape(proc_calls[i].name) << "\",\"arguments\":\""
+                                     << json_escape(proc_calls[i].arguments) << "\"}}";
+                            }
+                            body << "]";
+                        }
+                        body << "},\"finish_reason\":\"" << reason_str << "\"}],\"usage\":{\"prompt_tokens\":" << P
                              << ",\"completion_tokens\":" << gen.size()
                              << ",\"total_tokens\":" << (P + gen.size())
-                             << "},\"prefix_reused\":" << (prefix_reused ? "true" : "false")
+                             << ",\"prompt_tokens_details\":{\"cached_tokens\":" << reuse_len << "}}"
+                             << ",\"prefix_reused\":" << (prefix_reused ? "true" : "false")
                              << ",\"token_ids\":[";
                         for (std::size_t i = 0; i < gen.size(); ++i) body << (i ? "," : "") << gen[i];
                         body << "]}";
