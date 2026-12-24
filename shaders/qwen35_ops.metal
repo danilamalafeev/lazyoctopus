@@ -1149,6 +1149,42 @@ kernel void gdn_conv_silu_par_q35(
     }
 }
 
+// 8c. W6-T2: batched multi-slot causal conv1d k=4 + SiLU. Row b is an independent
+//     sequence whose conv history lives in conv_pool[slot_ids[b]] (read + rewritten in
+//     place, one token per row). Same float expression order as gdn_conv_silu_q35 with
+//     M=1 and s_in=s_out=slot -> bit-identical per-row arithmetic. Never touches other slots.
+//     grid = ((conv_dim + 255) / 256, 1, 1), tg = (256, 1, 1)
+kernel void gdn_conv_silu_batched_q35(
+    device const half*  qkv       [[buffer(0)]], // [B, conv_dim]
+    device const float* conv_w    [[buffer(1)]], // [conv_dim, 4]
+    device half*        conv_pool [[buffer(2)]], // [n_slots, 3, conv_dim]
+    device half*        out       [[buffer(3)]], // [B, conv_dim]
+    constant uint4&     p         [[buffer(4)]], // .x=B, .y=conv_dim
+    constant uint4&     slot_ids  [[buffer(5)]], // per-row state slot (b=0..3)
+    uint                c         [[thread_position_in_grid]]
+) {
+    const uint B = p.x, C = p.y;
+    if (c >= C) return;
+    const ulong slot_stride = 3ul * ulong(C);
+    const float w0 = conv_w[ulong(c) * 4u + 0u];
+    const float w1 = conv_w[ulong(c) * 4u + 1u];
+    const float w2 = conv_w[ulong(c) * 4u + 2u];
+    const float w3 = conv_w[ulong(c) * 4u + 3u];
+    for (uint b = 0u; b < B; ++b) {
+        const ulong so_off = ulong(slot_ids[b]) * slot_stride;
+        device half* ci = conv_pool + so_off;
+        const float s0 = float(ci[0u * C + c]);
+        const float s1 = float(ci[1u * C + c]);
+        const float s2 = float(ci[2u * C + c]);
+        const float x = float(qkv[ulong(b) * C + c]);
+        const float y = s0 * w0 + s1 * w1 + s2 * w2 + x * w3;
+        out[ulong(b) * C + c] = half(y / (1.0f + exp(-y)));
+        ci[0u * C + c] = half(s1);
+        ci[1u * C + c] = half(s2);
+        ci[2u * C + c] = half(x);
+    }
+}
+
 // 9. Fused Gated DeltaNet recurrent step + L2 normalize_qk + RMSNormGated(y, z)
 //    grid = (nv, 1, 1), tg = (256, 1, 1) (8 SG x 32 lanes; lane holds float4 of dk=128)
 kernel void gdn_recurrent_norm_q35(
@@ -2541,6 +2577,132 @@ kernel void qwen35_split_kv_stage1_b4(
 ) {
     threadgroup float sg_m[4 * 4], sg_l[4 * 4], sg_acc[4 * 4 * 256];
     q35_split_kv_stage1_batched_impl<4>(q_rot, K_cache, V_cache, part, p, tgid, lane, sgid, sg_m, sg_l, sg_acc);
+}
+
+// 17a2. W6-T2: batched multi-slot attention prep. Row b is an independent sequence at
+//       position positions[b] whose KV cache slice starts at slot_ids[b] * p.pad (p.pad =
+//       slot stride in halfs of the [n_slots, max_seq+128, nkv, hd] cache). grid=(nh, B, 1),
+//       tg=(128,1,1). Same per-element math as qwen35_attn_prep_m1 at m=0 -> bit-identical
+//       per-row; each row only reads/writes its own slot slice.
+kernel void qwen35_attn_prep_batched(
+    device const half*      QKV      [[buffer(0)]],
+    device half*            K_cache  [[buffer(1)]],
+    device half*            V_cache  [[buffer(2)]],
+    device half*            q_rot    [[buffer(3)]],
+    device const half*      q_norm   [[buffer(4)]],
+    device const half*      k_norm   [[buffer(5)]],
+    constant Q35AttnParams& p        [[buffer(6)]], // .pad = kv slot stride (halfs), .pos unused
+    constant uint4&         slot_ids [[buffer(7)]],
+    constant uint4&         positions [[buffer(8)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint sgid [[simdgroup_index_in_threadgroup]]
+) {
+    const uint h = tgid.x, b = tgid.y;
+    if (h >= p.nh || b >= p.M || p.hd != 256u) return;
+    const uint hd = 256u, rdim = p.rotary_dim, half_r = rdim >> 1;
+    const uint q_tot = p.nh * 512u, kv_dim = p.nkv * 256u, qkv_stride = q_tot + 2u * kv_dim;
+    const uint kv_group = p.nh / p.nkv, kv_h = h / kv_group;
+    const uint cur_pos = positions[b];
+    const ulong slot_base = ulong(slot_ids[b]) * ulong(p.pad);
+    threadgroup half q_tg[256], k_tg[256];
+    threadgroup float sg_qss[4], sg_kss[4];
+
+    device const half* row = QKV + ulong(b) * qkv_stride;
+    device const half* qs = row + h * 512u;
+    device const half* ks = row + q_tot + kv_h * 256u;
+    device const half* vs = row + q_tot + kv_dim + kv_h * 256u;
+    const float qa = float(qs[tid]), qb = float(qs[tid + 128u]);
+    const float ka = float(ks[tid]), kb = float(ks[tid + 128u]);
+    const float qss = simd_sum(qa * qa + qb * qb);
+    const float kss = simd_sum(ka * ka + kb * kb);
+    if (lane == 0u) { sg_qss[sgid] = qss; sg_kss[sgid] = kss; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float q_ir = rsqrt(((sg_qss[0] + sg_qss[1]) + (sg_qss[2] + sg_qss[3])) / 256.0f + p.eps);
+    const float k_ir = rsqrt(((sg_kss[0] + sg_kss[1]) + (sg_kss[2] + sg_kss[3])) / 256.0f + p.eps);
+    q_tg[tid]        = half(qa * q_ir * float(q_norm[tid]));
+    q_tg[tid + 128u] = half(qb * q_ir * float(q_norm[tid + 128u]));
+    k_tg[tid]        = half(ka * k_ir * float(k_norm[tid]));
+    k_tg[tid + 128u] = half(kb * k_ir * float(k_norm[tid + 128u]));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < half_r) {
+        const float freq = float(cur_pos) * pow(p.theta, -float(tid * 2u) / float(rdim));
+        float c, s = sincos(freq, c);
+        const float q0 = float(q_tg[tid]), q1 = float(q_tg[tid + half_r]);
+        q_tg[tid] = half(q0 * c - q1 * s); q_tg[tid + half_r] = half(q0 * s + q1 * c);
+        const float k0 = float(k_tg[tid]), k1 = float(k_tg[tid + half_r]);
+        k_tg[tid] = half(k0 * c - k1 * s); k_tg[tid + half_r] = half(k0 * s + k1 * c);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device half* qr_out = q_rot + (ulong(b) * p.nh + ulong(h)) * hd;
+    qr_out[tid] = q_tg[tid]; qr_out[tid + 128u] = q_tg[tid + 128u];
+    if ((h % kv_group) == 0u && cur_pos < p.max_seq) {
+        const ulong dst_o = slot_base + (ulong(cur_pos) * ulong(p.nkv) + ulong(kv_h)) * hd;
+        K_cache[dst_o + tid]        = k_tg[tid];
+        K_cache[dst_o + tid + 128u] = k_tg[tid + 128u];
+        V_cache[dst_o + tid]        = vs[tid];
+        V_cache[dst_o + tid + 128u] = vs[tid + 128u];
+    }
+}
+
+// 17a3. W6-T2: per-slot head-group Split-KV stage1. grid=(nkv, nsplits, B), tg=(192,1,1)
+//       (6 warps, one query head each, H8a geometry). Row b scans its own KV slice
+//       slot_ids[b]*p.pad for t in [0, min(positions[b]+1, max_seq)) with its own RoPE
+//       position/query; partial layout is the existing [B, nh, nsplits, 260] so
+//       qwen35_split_kv_reduce_s32 (M=B) merges rows unchanged. Same arithmetic/order as
+//       qwen35_split_kv_stage1_mh1 at M=1 -> bit-identical per-row.
+kernel void qwen35_split_kv_stage1_slot_mh(
+    device const half*      q_rot    [[buffer(0)]],
+    device const half*      K_cache  [[buffer(1)]],
+    device const half*      V_cache  [[buffer(2)]],
+    device float*           part     [[buffer(3)]],
+    constant Q35AttnParams& p        [[buffer(4)]], // .M = B, .pad = kv slot stride (halfs)
+    constant uint&          nsplits  [[buffer(5)]],
+    constant uint4&         slot_ids [[buffer(6)]],
+    constant uint4&         positions [[buffer(7)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]], uint sgid [[simdgroup_index_in_threadgroup]]
+) {
+    const uint kv_h = tgid.x, split_id = tgid.y, b = tgid.z;
+    const uint kv_group = p.nh / p.nkv;
+    if (kv_h >= p.nkv || b >= p.M || p.hd != 256u || kv_group != 6u || split_id >= nsplits) return;
+    const uint h = kv_h * 6u + sgid;
+    const uint seq_len = (p.max_seq > 0u) ? min(positions[b] + 1u, p.max_seq) : 0u;
+    const uint chunk = (seq_len + nsplits - 1u) / nsplits;
+    const uint t_start = split_id * chunk;
+    const uint t_end = min(seq_len, t_start + chunk);
+    device float* out_p = part + ((ulong(b) * p.nh + ulong(h)) * ulong(nsplits) + ulong(split_id)) * 260u;
+    if (t_start >= t_end) {
+        if (lane == 0u) { out_p[256u] = -INFINITY; out_p[257u] = 0.0f; }
+        return;
+    }
+    const uint kv_dim = p.nkv * 256u;
+    const float scale_log2e = p.scale * 1.4426950408889634f;
+    device const half4* qr4 = reinterpret_cast<device const half4*>(q_rot + (ulong(b) * p.nh + ulong(h)) * 256u);
+    const float4 q0 = float4(qr4[lane]) * scale_log2e;
+    const float4 q1 = float4(qr4[32u + lane]) * scale_log2e;
+    const ulong slot_base = ulong(slot_ids[b]) * ulong(p.pad);
+    device const half* kb = K_cache + slot_base + ulong(kv_h) * 256u;
+    device const half* vb = V_cache + slot_base + ulong(kv_h) * 256u;
+    float4 a0 = 0.0f, a1 = 0.0f;
+    float mi = -INFINITY, li = 0.0f;
+    for (uint t = t_start; t < t_end; ++t) {
+        device const half4* k4 = reinterpret_cast<device const half4*>(kb + ulong(t) * kv_dim);
+        device const half4* v4 = reinterpret_cast<device const half4*>(vb + ulong(t) * kv_dim);
+        const float score = simd_sum(dot(q0, float4(k4[lane])) + dot(q1, float4(k4[32u + lane])));
+        const float mn = max(mi, score);
+        const float al = (li == 0.0f) ? 0.0f : exp2(mi - mn);
+        const float pv = exp2(score - mn);
+        li = li * al + pv; mi = mn;
+        a0 = a0 * al + pv * float4(v4[lane]);
+        a1 = a1 * al + pv * float4(v4[32u + lane]);
+    }
+    device float4* op4 = reinterpret_cast<device float4*>(out_p);
+    op4[lane] = a0;
+    op4[32u + lane] = a1;
+    if (lane == 0u) { out_p[256u] = mi; out_p[257u] = li; }
 }
 
 // 17b. H8: head-group Split-KV stage1 — one TG per (kv_h, split) with kv_group warps;
