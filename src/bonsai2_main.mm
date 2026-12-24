@@ -1418,8 +1418,16 @@ int main(int argc, char** argv) { @autoreleasepool {
             }
             std::vector<uint32_t> snap_prompt;
             bool snap_valid = false;
+            // T25 (c): pending async GPU snapshot copy (prompt-state blit committed
+            // right after prefill, before decode mutates the active GDN slot). Host
+            // reads of snaps (restore_snapshot) must join it first.
+            id<MTLCommandBuffer> snap_cb = nil;
+            auto wait_snap = [&]() {
+                if (snap_cb) { [snap_cb waitUntilCompleted]; snap_cb = nil; }
+            };
 
             auto reset_gdn_state = [&]() {
+                wait_snap();  // host memset of GDN slots must not race a pending snapshot blit
                 for (auto& ly : layers) {
                     if (!ly.is_linear) continue;
                     ly.cur_slot = 0u;
@@ -1428,6 +1436,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                 }
             };
             auto restore_snapshot = [&](uint32_t len) {
+                wait_snap();
                 for (uint32_t i = 0; i < hdr.num_layers; ++i) {
                     auto& ly = layers[i];
                     auto& sn = snaps[i];
@@ -1442,20 +1451,39 @@ int main(int argc, char** argv) { @autoreleasepool {
                     }
                 }
             };
+            // T25 (c): non-blocking snapshot. Copies the exact same byte ranges as the
+            // former host memcpy (~187 MB: 48 GDN conv+SSM slots + 16 FullAttn KV rows
+            // 0..P-1) with a GPU blit command buffer committed immediately after the
+            // prefill CB and BEFORE any decode CB (same FIFO queue => pre-decode GDN/KV
+            // state, no race with decode mutation). The host returns without waiting so
+            // SSE headers/role/first token are not stalled by ~187 MB of memcpy; the
+            // copy is joined before any host read of snaps (restore_snapshot).
             auto save_snapshot = [&](const std::vector<uint32_t>& pids) {
+                wait_snap();
                 const uint32_t len = uint32_t(pids.size());
-                for (uint32_t i = 0; i < hdr.num_layers; ++i) {
-                    auto& ly = layers[i];
-                    auto& sn = snaps[i];
-                    if (ly.is_linear) {
-                        ly.cur_slot = 0u;
-                        std::memcpy(sn.conv.contents, ly.conv_pool.contents, conv_slot_bytes);
-                        std::memcpy(sn.ssm.contents, ly.ssm_pool.contents, ssm_slot_bytes);
-                    } else {
-                        const std::size_t kv_bytes = std::size_t(len) * hdr.nkv * hdr.hd * 2u;
-                        std::memcpy(sn.k.contents, ly.k_cache.contents, kv_bytes);
-                        std::memcpy(sn.v.contents, ly.v_cache.contents, kv_bytes);
+                @autoreleasepool {
+                    id<MTLCommandBuffer> cb = [q commandBuffer];
+                    id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+                    for (uint32_t i = 0; i < hdr.num_layers; ++i) {
+                        auto& ly = layers[i];
+                        auto& sn = snaps[i];
+                        if (ly.is_linear) {
+                            ly.cur_slot = 0u;
+                            [be copyFromBuffer:ly.conv_pool sourceOffset:0 toBuffer:sn.conv
+                                destinationOffset:0 size:conv_slot_bytes];
+                            [be copyFromBuffer:ly.ssm_pool sourceOffset:0 toBuffer:sn.ssm
+                                destinationOffset:0 size:ssm_slot_bytes];
+                        } else {
+                            const std::size_t kv_bytes = std::size_t(len) * hdr.nkv * hdr.hd * 2u;
+                            [be copyFromBuffer:ly.k_cache sourceOffset:0 toBuffer:sn.k
+                                destinationOffset:0 size:kv_bytes];
+                            [be copyFromBuffer:ly.v_cache sourceOffset:0 toBuffer:sn.v
+                                destinationOffset:0 size:kv_bytes];
+                        }
                     }
+                    [be endEncoding];
+                    [cb commit];
+                    snap_cb = cb;
                 }
                 snap_prompt = pids;
                 snap_valid = true;
@@ -1463,6 +1491,14 @@ int main(int argc, char** argv) { @autoreleasepool {
 
             const std::string model_id = "bonsai-2.5-27b";
             uint64_t req_counter = 0;
+            // T25 (b): decode command buffers kept in flight ahead of host token
+            // consumption (SSE formatting/socket writes overlap GPU execution).
+            // 1 = serialized baseline; default 4 matches CLI --async-depth.
+            int serve_async_depth = 4;
+            if (const char* env = std::getenv("BONSAI2_SERVE_ASYNC_DEPTH")) {
+                const int v = std::atoi(env);
+                if (v >= 1 && v <= 16) serve_async_depth = v;
+            }
 
             auto handle_http = [&](int cfd, const HttpRequest& req) {
                 std::string path = req.path;
@@ -1648,23 +1684,6 @@ int main(int argc, char** argv) { @autoreleasepool {
                         if (!send_all(cfd, s.data(), s.size())) { send_failed = true; return false; }
                         return true;
                     };
-                    if (stream) {
-                        std::ostringstream h;
-                        h << "HTTP/1.1 200 OK\r\n"
-                          << "Content-Type: text/event-stream\r\n"
-                          << "Cache-Control: no-cache\r\n"
-                          << "Connection: close\r\n"
-                          << "X-Prefix-Reused: " << reused_str << "\r\n\r\n";
-                        if (send_or_fail(h.str())) {
-                            // Standard OpenAI SSE shape: first chunk carries delta.role = assistant.
-                            const std::string role_ev = "data: {\"id\":\"" + cmpl_id +
-                                "\",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created) +
-                                ",\"model\":\"" + model_id +
-                                "\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n";
-                            send_or_fail(role_ev);
-                        }
-                    }
-
                     std::vector<uint32_t> gen;
                     gen.reserve(std::size_t(max_tokens));
                     auto emit = [&](uint32_t tk) -> bool {
@@ -1681,20 +1700,77 @@ int main(int argc, char** argv) { @autoreleasepool {
                     const char* finish_reason = "stop";
                     bool stopped = false;   // stop sequence / EOS / disconnect
                     uint32_t pos = P;
+
+                    // T25 (b): pipelined decode. Each step is enqueue_decode_m1 (the exact
+                    // same M=1 argmax command graph as run_step(1u, pos, false)); CBs are
+                    // ordered on queue q, so the token-ring dependency (step s writes
+                    // ring[s], step s+1 reads ring[s] as its input token) resolves on GPU.
+                    // The host issues up to serve_async_depth steps ahead and only waits
+                    // for the oldest CB when it must consume/log/emit that token, so SSE
+                    // header/role/content formatting + socket writes overlap GPU decode.
+                    const bool prefill_stop = (stop_match(cur) || cur == hdr.eos_token_id);
+                    int dec_cap = 0;
+                    if (!prefill_stop && max_tokens > 1 && pos < max_seq)
+                        dec_cap = std::min(max_tokens - 1, int(max_seq - pos));
+                    id<MTLBuffer> dec_ring = nil;
+                    uint32_t* dec_rp = nullptr;
+                    struct ServeInflight { id<MTLCommandBuffer> cb; int step; };
+                    std::vector<ServeInflight> serve_inflight;
+                    std::size_t serve_head = 0;
+                    int serve_issued = 0;
+                    if (dec_cap > 0) {
+                        dec_ring = mk(std::max<std::size_t>(16, std::size_t(dec_cap) + 8) * 4);
+                        dec_rp = static_cast<uint32_t*>(dec_ring.contents);
+                        dec_rp[0] = cur;
+                        serve_inflight.reserve(std::size_t(serve_async_depth) + 2);
+                        while (serve_issued < dec_cap && serve_issued < serve_async_depth) {
+                            id<MTLCommandBuffer> cb = enqueue_decode_m1(pos, dec_ring, NSUInteger(serve_issued) * 4,
+                                                                        dec_ring, NSUInteger(serve_issued + 1) * 4);
+                            serve_inflight.push_back({cb, serve_issued + 1});
+                            ++serve_issued; ++pos;
+                        }
+                    }
+                    if (stream) {
+                        std::ostringstream h;
+                        h << "HTTP/1.1 200 OK\r\n"
+                          << "Content-Type: text/event-stream\r\n"
+                          << "Cache-Control: no-cache\r\n"
+                          << "Connection: close\r\n"
+                          << "X-Prefix-Reused: " << reused_str << "\r\n\r\n";
+                        if (send_or_fail(h.str())) {
+                            // Standard OpenAI SSE shape: first chunk carries delta.role = assistant.
+                            const std::string role_ev = "data: {\"id\":\"" + cmpl_id +
+                                "\",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created) +
+                                ",\"model\":\"" + model_id +
+                                "\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n";
+                            send_or_fail(role_ev);
+                        }
+                    }
                     // Prefill token: stop before emitting a matched stop token or EOS.
-                    if (stop_match(cur) || cur == hdr.eos_token_id) {
+                    if (prefill_stop) {
                         stopped = true;
                     } else if (!emit(cur)) {
                         stopped = true;
                     }
-                    while (!stopped && !send_failed && int(gen.size()) < max_tokens && pos < max_seq) {
-                        static_cast<uint32_t*>(tok_buf.contents)[0] = gen.back();
-                        double dt = 0.0;
-                        cur = run_step(1u, pos, dt, false);
-                        ++pos;
-                        if (stop_match(cur) || cur == hdr.eos_token_id) { stopped = true; break; }
-                        if (!emit(cur)) { stopped = true; break; }
+                    // Consume pipelined tokens in order: top up to depth, wait oldest,
+                    // then stop-check/emit (host work overlaps the still-running CBs).
+                    while (dec_cap > 0 && !stopped && !send_failed && int(serve_head) < dec_cap) {
+                        while (serve_issued < dec_cap && serve_issued - int(serve_head) < serve_async_depth) {
+                            id<MTLCommandBuffer> cb = enqueue_decode_m1(pos, dec_ring, NSUInteger(serve_issued) * 4,
+                                                                        dec_ring, NSUInteger(serve_issued + 1) * 4);
+                            serve_inflight.push_back({cb, serve_issued + 1});
+                            ++serve_issued; ++pos;
+                        }
+                        const ServeInflight d = serve_inflight[serve_head++];
+                        [d.cb waitUntilCompleted];
+                        const uint32_t tk = dec_rp[d.step];
+                        if (stop_match(tk) || tk == hdr.eos_token_id) { stopped = true; break; }
+                        if (!emit(tk)) { stopped = true; break; }
                     }
+                    // Join every in-flight decode CB before returning: work buffers and
+                    // GDN/KV state are reused by the next (serialized) request.
+                    for (; serve_head < serve_inflight.size(); ++serve_head)
+                        [serve_inflight[serve_head].cb waitUntilCompleted];
                     if (send_failed) finish_reason = "stop";
                     else if (!stopped && int(gen.size()) >= max_tokens) finish_reason = "length";
                     const char* reason_str = finish_reason;
@@ -1799,6 +1875,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                 }
                 ::close(cfd);
             }
+            wait_snap();
             ::close(srv);
             return 0;
         }
