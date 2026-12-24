@@ -162,6 +162,7 @@ struct Q35Psos {
     id<MTLComputePipelineState> q2_mpp32, q2_mpp64, q2_mpp128, q2_mpp128_256, q2_mpp256_256, q2_mpp256;
     id<MTLComputePipelineState> q2_quant, q2_int8_mpp;
     id<MTLComputePipelineState> attn_qrot_pre, attn_prefill_mpp;
+    id<MTLComputePipelineState> q2_xs4;
 };
 
 static id<MTLComputePipelineState> make_pso(id<MTLDevice> dev, id<MTLLibrary> lib, const char* nm) {
@@ -277,23 +278,33 @@ static void enc_q2(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MTLBuff
         [e dispatchThreadgroups:MTLSizeMake((pr.N + 63u) / 64u, (M + bm - 1u) / bm, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         return;
     }
-    const uint32_t n_tg = (pr.N + 7u) / 8u;
+    // H4: M=4 blocks use the X-sharing row-tile GEMV (R=32 rows/TG, 8 lanes/row, X K-tile
+    // staged in threadgroup memory); M=1..3 keep the original low-overhead scalar kernels.
+    const uint32_t R = 32u;
     const uint32_t full4 = M >> 2;
     if (full4 > 0u) {
-        Q35LinearParams lp{full4 * 4u, pr.N, pr.K, ng};
-        [e setComputePipelineState:ps.q2_m4];
-        [e setBuffer:x offset:0 atIndex:0]; [e setBuffer:pr.w offset:0 atIndex:1]; [e setBuffer:pr.s offset:0 atIndex:2];
-        [e setBuffer:y offset:0 atIndex:3]; [e setBuffer:gs offset:0 atIndex:4]; [e setBytes:&lp length:sizeof(lp) atIndex:5];
-        [e dispatchThreadgroups:MTLSizeMake(n_tg, full4, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        const uint32_t n_tg_xs = (pr.N + R - 1u) / R;
+        for (uint32_t mb = 0u; mb < full4; ++mb) {
+            const uint32_t m0 = mb * 4u;
+            Q35LinearParams lp{4u, pr.N, pr.K, ng};
+            [e setComputePipelineState:ps.q2_xs4];
+            [e setBuffer:x offset:NSUInteger(m0) * pr.K * 2 atIndex:0]; [e setBuffer:pr.w offset:0 atIndex:1];
+            [e setBuffer:pr.s offset:0 atIndex:2];
+            [e setBuffer:y offset:NSUInteger(m0) * pr.N * 2 atIndex:3];
+            [e setBuffer:gs offset:NSUInteger(m0) * ng * 4 atIndex:4]; [e setBytes:&lp length:sizeof(lp) atIndex:5];
+            [e dispatchThreadgroups:MTLSizeMake(n_tg_xs, 1, 1) threadsPerThreadgroup:MTLSizeMake(R * 8u, 1, 1)];
+        }
     }
     const uint32_t rem = M & 3u;
     if (rem > 0u) {
         const uint32_t done = full4 * 4u;
+        const uint32_t n_tg = (pr.N + 7u) / 8u;
         Q35LinearParams lp{rem, pr.N, pr.K, ng};
         id<MTLComputePipelineState> p = (rem == 1u) ? ps.q2_m1 : (rem == 2u) ? ps.q2_m2 : ps.q2_m3;
         [e setComputePipelineState:p];
         [e setBuffer:x offset:NSUInteger(done) * pr.K * 2 atIndex:0]; [e setBuffer:pr.w offset:0 atIndex:1];
-        [e setBuffer:pr.s offset:0 atIndex:2]; [e setBuffer:y offset:NSUInteger(done) * pr.N * 2 atIndex:3];
+        [e setBuffer:pr.s offset:0 atIndex:2];
+        [e setBuffer:y offset:NSUInteger(done) * pr.N * 2 atIndex:3];
         [e setBuffer:gs offset:NSUInteger(done) * ng * 4 atIndex:4]; [e setBytes:&lp length:sizeof(lp) atIndex:5];
         [e dispatchThreadgroups:MTLSizeMake(n_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
     }
@@ -1045,6 +1056,7 @@ int main(int argc, char** argv) { @autoreleasepool {
             make_pso(dev, lib, "qwen35_split_kv_reduce"),
             nil, nil, nil, nil, nil, nil, nil, nil,
             make_pso(dev, lib, "qwen35_attn_qrot_prefill"), nil,
+            make_pso(dev, lib, "gemv_2bit_g128_q35_xs_m4"),
         };
         {
             bool mpp_ok = false;
@@ -1634,29 +1646,35 @@ int main(int argc, char** argv) { @autoreleasepool {
                     });
                     return;
                 }
-                const uint32_t n_tg = (pr.N + 7u) / 8u;
+                const uint32_t R_xs = 32u;
                 const uint32_t full4 = M_p >> 2;
                 if (full4 > 0u) {
-                    Q35LinearParams lp{full4 * 4u, pr.N, pr.K, ng};
-                    const uint64_t fl4 = 2ull * uint64_t(full4 * 4u) * pr.N * pr.K;
-                    prof.op("GEMV." + nm + "_m4", wb, fl4, [&](id<MTLComputeCommandEncoder> e) {
-                        [e setComputePipelineState:ps.q2_m4];
-                        [e setBuffer:x offset:0 atIndex:0]; [e setBuffer:pr.w offset:0 atIndex:1]; [e setBuffer:pr.s offset:0 atIndex:2];
-                        [e setBuffer:y offset:0 atIndex:3]; [e setBuffer:gs offset:0 atIndex:4]; [e setBytes:&lp length:sizeof(lp) atIndex:5];
-                        [e dispatchThreadgroups:MTLSizeMake(n_tg, full4, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-                    });
+                    const uint32_t n_tg_xs = (pr.N + R_xs - 1u) / R_xs;
+                    for (uint32_t mb = 0u; mb < full4; ++mb) {
+                        const uint32_t m0 = mb * 4u;
+                        Q35LinearParams lp{4u, pr.N, pr.K, ng};
+                        const uint64_t flr = 2ull * uint64_t(4u) * pr.N * pr.K;
+                        prof.op("GEMV." + nm + "_m4", wb, flr, [&](id<MTLComputeCommandEncoder> e) {
+                            [e setComputePipelineState:ps.q2_xs4];
+                            [e setBuffer:x offset:NSUInteger(m0) * pr.K * 2u atIndex:0]; [e setBuffer:pr.w offset:0 atIndex:1];
+                            [e setBuffer:pr.s offset:0 atIndex:2];
+                            [e setBuffer:y offset:NSUInteger(m0) * pr.N * 2u atIndex:3];
+                            [e setBuffer:gs offset:NSUInteger(m0) * ng * 4u atIndex:4]; [e setBytes:&lp length:sizeof(lp) atIndex:5];
+                            [e dispatchThreadgroups:MTLSizeMake(n_tg_xs, 1, 1) threadsPerThreadgroup:MTLSizeMake(R_xs * 8u, 1, 1)];
+                        });
+                    }
                 }
                 const uint32_t rem = M_p & 3u;
                 if (rem > 0u) {
                     const uint32_t done = full4 * 4u;
+                    const uint32_t n_tg = (pr.N + 7u) / 8u;
                     Q35LinearParams lp{rem, pr.N, pr.K, ng};
                     id<MTLComputePipelineState> p = (rem == 1u) ? ps.q2_m1 : (rem == 2u) ? ps.q2_m2 : ps.q2_m3;
                     const uint64_t flr = 2ull * uint64_t(rem) * pr.N * pr.K;
                     prof.op("GEMV." + nm + "_m" + std::to_string(rem), wb, flr, [&](id<MTLComputeCommandEncoder> e) {
                         [e setComputePipelineState:p];
                         [e setBuffer:x offset:NSUInteger(done) * pr.K * 2u atIndex:0]; [e setBuffer:pr.w offset:0 atIndex:1];
-                        [e setBuffer:pr.s offset:0 atIndex:2];
-                        [e setBuffer:y offset:NSUInteger(done) * pr.N * 2u atIndex:3];
+                        [e setBuffer:pr.s offset:0 atIndex:2]; [e setBuffer:y offset:NSUInteger(done) * pr.N * 2u atIndex:3];
                         [e setBuffer:gs offset:NSUInteger(done) * ng * 4u atIndex:4]; [e setBytes:&lp length:sizeof(lp) atIndex:5];
                         [e dispatchThreadgroups:MTLSizeMake(n_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                     });

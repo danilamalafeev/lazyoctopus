@@ -306,6 +306,111 @@ DEF_Q2_M(gemv_2bit_g128_q35_m2, 2u)
 DEF_Q2_M(gemv_2bit_g128_q35_m3, 3u)
 DEF_Q2_M(gemv_2bit_g128_q35_m4, 4u)
 
+// 6b. H4 X-sharing row-tile GEMV: R rows per TG (8 lanes/row, R*8 threads), X K-tile
+//     [MT, G*128] staged once in threadgroup memory and shared across the R output rows.
+//     Preserves the exact arithmetic order of gemv_2bit_g128_q35_impl<MT>: sl=lane&7,
+//     g=sl..ng step 8 ascending, identical half4 FMA chain, identical reduction expression
+//     and xor-4/2/1 shuffle order -> bit-exact output.
+template <uint MT, uint R, uint G>
+inline void gemv_2bit_g128_q35_xs_impl(
+    device const half*        X,
+    device const float*       GS,
+    device const uint4*       W_row,
+    device const half*        S_row,
+    device half*              Y,
+    constant Q35LinearParams& p,
+    threadgroup half4*        xtg,
+    uint row, uint sl, uint tid
+) {
+    const uint num_g = p.num_g;
+    const uint K4 = p.K >> 2;
+    const uint T = R * 8u;
+    constexpr uint HALF4_PER_TOK = G * 32u;      // G groups x 128 half = G*32 half4
+    constexpr uint TOTAL4 = MT * HALF4_PER_TOK;
+    const bool valid = (row < p.N);
+    device const half4* X4 = reinterpret_cast<device const half4*>(X);
+    float acc[MT];
+    #pragma clang loop unroll(full)
+    for (uint m = 0u; m < MT; ++m) acc[m] = 0.0f;
+
+    const uint ngc = (num_g + G - 1u) / G;
+    for (uint ch = 0u; ch < ngc; ++ch) {
+        const uint g0 = ch * G;
+        for (uint idx = tid; idx < TOTAL4; idx += T) {
+            const uint m = idx / HALF4_PER_TOK;
+            const uint rem = idx % HALF4_PER_TOK;
+            const uint gg = rem >> 5;
+            const uint pos = rem & 31u;
+            const uint k4 = g0 * 32u + rem;
+            xtg[m * HALF4_PER_TOK + pos * G + gg] =
+                (g0 + gg < num_g && k4 < K4) ? X4[m * K4 + k4] : half4(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (valid) {
+            #pragma clang loop unroll(full)
+            for (uint kk = 0u; kk < G / 8u; ++kk) {
+                const uint gg = sl + kk * 8u;
+                const uint g = g0 + gg;
+                if (g < num_g) {
+                    const uint4 r0 = W_row[g * 2u + 0u];
+                    const uint4 r1 = W_row[g * 2u + 1u];
+                    const float sg = float(S_row[g]);
+                    half4 h[MT];
+                    #pragma clang loop unroll(full)
+                    for (uint m = 0u; m < MT; ++m) h[m] = 0.0h;
+                    #pragma clang loop unroll(full)
+                    for (uint hi = 0u; hi < 2u; ++hi) {
+                        const uint4 rr = (hi == 0u) ? r0 : r1;
+                        #pragma clang loop unroll(full)
+                        for (uint cc = 0u; cc < 4u; ++cc) {
+                            const uint u = rr[cc];
+                            const uint xo = hi * 16u + cc * 4u;
+                            #pragma clang loop unroll(full)
+                            for (uint j = 0u; j < 4u; ++j) {
+                                const half4 w = half4(as_type<uchar4>((u >> (j * 2u)) & 0x03030303u));
+                                const uint xp = (xo + j) * G + gg;
+                                #pragma clang loop unroll(full)
+                                for (uint m = 0u; m < MT; ++m) {
+                                    const half4 xv = xtg[m * HALF4_PER_TOK + xp];
+                                    h[m] = fma(w, xv, h[m]);
+                                }
+                            }
+                        }
+                    }
+                    #pragma clang loop unroll(full)
+                    for (uint m = 0u; m < MT; ++m) {
+                        const half4 qd = h[m];
+                        acc[m] += ((float(qd.x + qd.y) + float(qd.z + qd.w)) - GS[m * num_g + g]) * sg;
+                    }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    #pragma clang loop unroll(full)
+    for (uint m = 0u; m < MT; ++m) {
+        float v = acc[m];
+        v += simd_shuffle_xor(v, 4u); v += simd_shuffle_xor(v, 2u); v += simd_shuffle_xor(v, 1u);
+        if (sl == 0u && valid) Y[ulong(m) * p.N + row] = half(v);
+    }
+}
+
+#define DEF_Q2_XS(nm, MT, R, G) \
+kernel void nm( \
+    device const half* X [[buffer(0)]], device const uint4* W [[buffer(1)]], \
+    device const half* scales [[buffer(2)]], device half* Y [[buffer(3)]], \
+    device const float* GS [[buffer(4)]], constant Q35LinearParams& p [[buffer(5)]], \
+    uint tid [[thread_index_in_threadgroup]], \
+    uint2 tg_pos [[threadgroup_position_in_grid]]) { \
+    threadgroup half4 xtg[MT * G * 32u]; \
+    const uint row = tg_pos.x * R + (tid >> 3); \
+    const uint sl = tid & 7u; \
+    gemv_2bit_g128_q35_xs_impl<MT, R, G>(X, GS, W + ulong(row) * (p.num_g * 2u), \
+        scales + ulong(row) * p.num_g, Y, p, xtg, row, sl, tid); \
+}
+
+DEF_Q2_XS(gemv_2bit_g128_q35_xs_m4, 4u, 32u, 8u)
+
 // 7. 248k-vocab g128 LM head (+ fused TG argmax)
 kernel void lm_head_gemv_2bit_g128_q35(
     device const half*  x      [[buffer(0)]],
@@ -480,7 +585,6 @@ kernel void nm(device const half* X[[buffer(0)]], device const uint4* W[[buffer(
 DEF_LM_MT(lm_head_m2_argmax_q35, 2u, 4u)
 DEF_LM_MT(lm_head_m3_argmax_q35, 3u, 2u)
 DEF_LM_MT(lm_head_m4_argmax_q35, 4u, 2u)
-
 
 // 8. Gated DeltaNet depthwise causal conv1d (k=4) + SiLU (slot-indexed state pool)
 //    grid = ((conv_dim + 255) / 256, 1, 1), tg = (256, 1, 1)
