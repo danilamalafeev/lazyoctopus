@@ -717,6 +717,194 @@ kernel void qwen35_full_attn(
     }
 }
 
+// 10a. Prefill K/V prolog: RMSNorm + partial RoPE on K, append K/V to cache for all M tokens.
+//      grid = (nkv, M, 1), tg = (128, 1, 1). Bit-identical to the cache write inside qwen35_full_attn.
+kernel void qwen35_attn_kv_prolog(
+    device const half*     QKV     [[buffer(0)]], // [M, nh*512 + 2*nkv*256]
+    device half*           K_cache [[buffer(1)]], // [max_seq, nkv*256]
+    device half*           V_cache [[buffer(2)]], // [max_seq, nkv*256]
+    device const half*     k_norm  [[buffer(3)]], // [256]
+    constant Q35AttnParams& p      [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]]
+) {
+    const uint kv_h = tgid.x, m = tgid.y;
+    if (m >= p.M || kv_h >= p.nkv || p.hd != 256u) return;
+    const uint hd = 256u, rdim = p.rotary_dim, half_r = rdim >> 1;
+    const uint q_tot = p.nh * 512u, kv_dim = p.nkv * 256u, qkv_stride = q_tot + 2u * kv_dim;
+    const uint cur_pos = p.pos + m;
+    if (cur_pos >= p.max_seq) return;
+    threadgroup half k_tg[256];
+    threadgroup float sg_kss[4];
+    device const half* row = QKV + ulong(m) * qkv_stride;
+    device const half* ks  = row + q_tot + kv_h * 256u;
+    const float ka = float(ks[tid]), kb = float(ks[tid + 128u]);
+    const float kss = simd_sum(ka * ka + kb * kb);
+    if (lane == 0u) sg_kss[sgid] = kss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float k_ir = rsqrt(((sg_kss[0] + sg_kss[1]) + (sg_kss[2] + sg_kss[3])) / 256.0f + p.eps);
+    k_tg[tid]        = half(ka * k_ir * float(k_norm[tid]));
+    k_tg[tid + 128u] = half(kb * k_ir * float(k_norm[tid + 128u]));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < half_r) {
+        const float freq = float(cur_pos) * pow(p.theta, -float(tid * 2u) / float(rdim));
+        float c, s = sincos(freq, c);
+        const float k0 = float(k_tg[tid]), k1 = float(k_tg[tid + half_r]);
+        k_tg[tid] = half(k0 * c - k1 * s); k_tg[tid + half_r] = half(k0 * s + k1 * c);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const ulong dst_o = (ulong(cur_pos) * ulong(p.nkv) + ulong(kv_h)) * hd;
+    K_cache[dst_o + tid]        = k_tg[tid];
+    K_cache[dst_o + tid + 128u] = k_tg[tid + 128u];
+    device const half* vs = row + q_tot + kv_dim + kv_h * 256u;
+    V_cache[dst_o + tid]        = vs[tid];
+    V_cache[dst_o + tid + 128u] = vs[tid + 128u];
+}
+
+// 10b. Prefill tiled attention: BQ=4 query tokens per TG share each K/V load.
+//      grid = (nh, ceil(M/4), 1), tg = (128, 1, 1). Per-token FP32 online-softmax math
+//      (same t order, same SG reduction, same sigmoid gate) as qwen35_full_attn -> bit-exact.
+#define Q35_PREFILL_BQ 4u
+kernel void qwen35_full_attn_prefill(
+    device const half*     QKV     [[buffer(0)]],
+    device const half*     K_cache [[buffer(1)]],
+    device const half*     V_cache [[buffer(2)]],
+    device half*           O       [[buffer(3)]],
+    device const half*     q_norm  [[buffer(4)]],
+    device const half*     k_norm  [[buffer(5)]],
+    constant Q35AttnParams& p      [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]]
+) {
+    const uint h = tgid.x, m0 = tgid.y * Q35_PREFILL_BQ;
+    if (h >= p.nh || m0 >= p.M || p.hd != 256u) return;
+    const uint hd = 256u, rdim = p.rotary_dim, half_r = rdim >> 1;
+    const uint q_tot = p.nh * 512u, kv_dim = p.nkv * 256u, qkv_stride = q_tot + 2u * kv_dim;
+    const uint kv_group = p.nh / p.nkv, kv_h = h / kv_group;
+    const float scale_log2e = p.scale * 1.4426950408889634f;
+    const uint jn = min(Q35_PREFILL_BQ, p.M - m0);
+
+    threadgroup half  q_tg[Q35_PREFILL_BQ][256];
+    threadgroup float sg_qss[Q35_PREFILL_BQ * 4u];
+    threadgroup float sg_m[4], sg_l[4];
+    threadgroup float sg_acc[4 * 256];
+
+    uint cl[Q35_PREFILL_BQ];
+    float qa[Q35_PREFILL_BQ], qb[Q35_PREFILL_BQ];
+    #pragma clang loop unroll(full)
+    for (uint j = 0u; j < Q35_PREFILL_BQ; ++j) {
+        const bool valid = (j < jn);
+        cl[j] = valid ? min(p.pos + m0 + j, p.max_seq) : 0u;
+        if (valid) {
+            device const half* row = QKV + ulong(m0 + j) * qkv_stride;
+            device const half* qs  = row + h * 512u;
+            qa[j] = float(qs[tid]); qb[j] = float(qs[tid + 128u]);
+            const float qss = simd_sum(qa[j] * qa[j] + qb[j] * qb[j]);
+            if (lane == 0u) sg_qss[j * 4u + sgid] = qss;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma clang loop unroll(full)
+    for (uint j = 0u; j < Q35_PREFILL_BQ; ++j) {
+        if (j < jn) {
+            const float q_ir = rsqrt(((sg_qss[j * 4u + 0u] + sg_qss[j * 4u + 1u])
+                                    + (sg_qss[j * 4u + 2u] + sg_qss[j * 4u + 3u])) / 256.0f + p.eps);
+            q_tg[j][tid]        = half(qa[j] * q_ir * float(q_norm[tid]));
+            q_tg[j][tid + 128u] = half(qb[j] * q_ir * float(q_norm[tid + 128u]));
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < half_r) {
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < Q35_PREFILL_BQ; ++j) {
+            if (j < jn) {
+                const uint cur_pos = p.pos + m0 + j;
+                const float freq = float(cur_pos) * pow(p.theta, -float(tid * 2u) / float(rdim));
+                float c, s = sincos(freq, c);
+                const float q0 = float(q_tg[j][tid]), q1 = float(q_tg[j][tid + half_r]);
+                q_tg[j][tid] = half(q0 * c - q1 * s); q_tg[j][tid + half_r] = half(q0 * s + q1 * c);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float4 q0v[Q35_PREFILL_BQ], q1v[Q35_PREFILL_BQ], a0v[Q35_PREFILL_BQ], a1v[Q35_PREFILL_BQ];
+    float mi[Q35_PREFILL_BQ], li[Q35_PREFILL_BQ];
+    #pragma clang loop unroll(full)
+    for (uint j = 0u; j < Q35_PREFILL_BQ; ++j) {
+        q0v[j] = float4(reinterpret_cast<threadgroup const half4*>(q_tg[j])[lane]) * scale_log2e;
+        q1v[j] = float4(reinterpret_cast<threadgroup const half4*>(q_tg[j])[32u + lane]) * scale_log2e;
+        a0v[j] = 0.0f; a1v[j] = 0.0f; mi[j] = -INFINITY; li[j] = 0.0f;
+    }
+    device const half* kb_ptr = K_cache + ulong(kv_h) * hd;
+    device const half* vb_ptr = V_cache + ulong(kv_h) * hd;
+    const uint t_limit_all = min(p.pos + m0 + jn - 1u, p.max_seq);
+    for (uint t = sgid; t < t_limit_all; t += 4u) {
+        device const half4* k4 = reinterpret_cast<device const half4*>(kb_ptr + ulong(t) * kv_dim);
+        device const half4* v4 = reinterpret_cast<device const half4*>(vb_ptr + ulong(t) * kv_dim);
+        const float4 kf0 = float4(k4[lane]), kf1 = float4(k4[32u + lane]);
+        const float4 vf0 = float4(v4[lane]), vf1 = float4(v4[32u + lane]);
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < Q35_PREFILL_BQ; ++j) {
+            if (t < cl[j]) {
+                const float score = simd_sum(dot(q0v[j], kf0) + dot(q1v[j], kf1));
+                const float mn = max(mi[j], score);
+                const float al = (li[j] == 0.0f) ? 0.0f : exp2(mi[j] - mn);
+                const float pv = exp2(score - mn);
+                li[j] = li[j] * al + pv; mi[j] = mn;
+                a0v[j] = a0v[j] * al + pv * vf0; a1v[j] = a1v[j] * al + pv * vf1;
+            }
+        }
+    }
+    if (sgid == 0u) {
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < Q35_PREFILL_BQ; ++j) {
+            const uint cur_pos = p.pos + m0 + j;
+            if (j < jn && cur_pos < p.max_seq) {
+                const ulong ko = (ulong(cur_pos) * ulong(p.nkv) + ulong(kv_h)) * hd;
+                device const half4* kc = reinterpret_cast<device const half4*>(K_cache + ko);
+                device const half4* vc = reinterpret_cast<device const half4*>(V_cache + ko);
+                const float score = simd_sum(dot(q0v[j], float4(kc[lane])) + dot(q1v[j], float4(kc[32u + lane])));
+                const float mn = max(mi[j], score);
+                const float al = (li[j] == 0.0f) ? 0.0f : exp2(mi[j] - mn);
+                const float pv = exp2(score - mn);
+                li[j] = li[j] * al + pv; mi[j] = mn;
+                a0v[j] = a0v[j] * al + pv * float4(vc[lane]);
+                a1v[j] = a1v[j] * al + pv * float4(vc[32u + lane]);
+            }
+        }
+    }
+    threadgroup float4* s4 = reinterpret_cast<threadgroup float4*>(sg_acc);
+    for (uint j = 0u; j < jn; ++j) {
+        const uint m = m0 + j;
+        if (lane == 0u) { sg_m[sgid] = mi[j]; sg_l[sgid] = li[j]; }
+        s4[sgid * 64u + lane]       = a0v[j];
+        s4[sgid * 64u + 32u + lane] = a1v[j];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgid == 0u) {
+            const float gm = max(max(sg_m[0], sg_m[1]), max(sg_m[2], sg_m[3]));
+            const float w0 = (sg_l[0] > 0.0f) ? exp2(sg_m[0] - gm) : 0.0f;
+            const float w1 = (sg_l[1] > 0.0f) ? exp2(sg_m[1] - gm) : 0.0f;
+            const float w2 = (sg_l[2] > 0.0f) ? exp2(sg_m[2] - gm) : 0.0f;
+            const float w3 = (sg_l[3] > 0.0f) ? exp2(sg_m[3] - gm) : 0.0f;
+            const float gl = w0 * sg_l[0] + w1 * sg_l[1] + w2 * sg_l[2] + w3 * sg_l[3];
+            const float il = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
+            const float4 o0 = (w0*s4[lane]     + w1*s4[64u+lane]     + w2*s4[128u+lane]     + w3*s4[192u+lane]) * il;
+            const float4 o1 = (w0*s4[32u+lane] + w1*s4[96u+lane]     + w2*s4[160u+lane]     + w3*s4[224u+lane]) * il;
+            device const half* gs = QKV + ulong(m) * qkv_stride + h * 512u + 256u;
+            const float4 g0 = float4(reinterpret_cast<device const half4*>(gs)[lane]);
+            const float4 g1 = float4(reinterpret_cast<device const half4*>(gs)[32u + lane]);
+            device half4* oh = reinterpret_cast<device half4*>(O + ulong(m) * (p.nh * hd) + ulong(h) * hd);
+            oh[lane]       = half4(o0 / (1.0f + exp(-g0)));
+            oh[32u + lane] = half4(o1 / (1.0f + exp(-g1)));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+#undef Q35_PREFILL_BQ
+
 kernel void argmax_reduce_q35(
     device const float* tg_vals [[buffer(0)]], device const uint* tg_idxs [[buffer(1)]],
     device uint* out_tok [[buffer(2)]], constant uint& count [[buffer(3)]],

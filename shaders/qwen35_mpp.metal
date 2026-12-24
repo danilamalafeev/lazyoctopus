@@ -76,3 +76,10 @@ kernel void q35_g128_mpp_bm64(device half* X[[buffer(0)]], device const uint4* W
     threadgroup half B_tg[64 * 128];
     q35_g128_otf_impl<64, 64, 128>(X, W, S, Y, p, B_tg, tid, tg);
 }
+
+kernel void q35_g128_mpp_bm128(device half* X[[buffer(0)]], device const uint4* W[[buffer(1)]],
+    device const half* S[[buffer(2)]], device half* Y[[buffer(3)]], constant Q35LinearParams& p[[buffer(4)]],
+    uint tid[[thread_index_in_threadgroup]], uint2 tg[[threadgroup_position_in_grid]]) {
+    threadgroup half B_tg[64 * 128];  // 16 KB
+    q35_g128_otf_impl<128, 64, 128>(X, W, S, Y, p, B_tg, tid, tg);
+}
