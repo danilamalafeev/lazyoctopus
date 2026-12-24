@@ -90,15 +90,16 @@ PY
 pass "/v1/models lists $MODEL_ID"
 
 # ---- helpers ---------------------------------------------------------------
-parse_sse_tokens() { # $1 = sse file -> prints "id,id,..."
-  python3 - "$1" <<'PY'
+parse_sse_tokens() { # $1 = sse file, $2 = request max_tokens -> prints "id,id,..."
+  python3 - "$1" "$2" <<'PY'
 import json, sys
 txt = open(sys.argv[1], "r", errors="replace").read()
+max_tokens = int(sys.argv[2])
 lines = [ln for ln in txt.splitlines() if ln.strip()]
 if not lines or not lines[-1].startswith("data: [DONE]"):
     sys.stderr.write("SSE missing terminating 'data: [DONE]'\n")
     sys.exit(1)
-toks, finish = [], None
+toks, finish, saw_role = [], None, False
 for ln in txt.splitlines():
     if not ln.startswith("data: "):
         continue
@@ -107,16 +108,25 @@ for ln in txt.splitlines():
         continue
     ev = json.loads(payload)
     assert ev.get("object") == "chat.completion.chunk", ev
-    ch = ev["choices"][0]
+    choices = ev.get("choices") or []
+    if not choices:
+        continue  # usage chunk (stream_options)
+    ch = choices[0]
+    delta = ch.get("delta") or {}
+    if delta.get("role") == "assistant":
+        saw_role = True
     if ch.get("finish_reason"):
         finish = ch["finish_reason"]
-    delta = ch.get("delta") or {}
     if "token_id" in ev:
         toks.append(int(ev["token_id"]))
     elif delta.get("content") not in (None, ""):
         toks.append(int(delta["content"]))
-if finish != "stop":
-    sys.stderr.write("SSE missing finish_reason:'stop' chunk\n")
+if not saw_role:
+    sys.stderr.write("SSE missing first delta.role:'assistant' chunk\n")
+    sys.exit(4)
+expected_finish = "length" if len(toks) >= max_tokens else "stop"
+if finish != expected_finish:
+    sys.stderr.write(f"SSE finish_reason={finish!r}, expected {expected_finish!r} (tokens={len(toks)}/{max_tokens})\n")
     sys.exit(2)
 if not toks:
     sys.stderr.write("SSE produced no tokens\n")
@@ -125,18 +135,20 @@ print(",".join(map(str, toks)))
 PY
 }
 
-parse_nostream_json() { # $1 = json file, $2 = expected prefix_reused ("true"/"false")
-  python3 - "$1" "$2" <<'PY'
+parse_nostream_json() { # $1 = json file, $2 = expected prefix_reused ("true"/"false"), $3 = request max_tokens
+  python3 - "$1" "$2" "$3" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
 exp = sys.argv[2] == "true"
+max_tokens = int(sys.argv[3])
 assert d.get("object") == "chat.completion", d
 assert d.get("prefix_reused") is exp, (d.get("prefix_reused"), exp)
 ids = d.get("token_ids")
 assert isinstance(ids, list) and len(ids) >= 1, ids
 content = d["choices"][0]["message"]["content"]
 assert content == ",".join(map(str, ids)), (content, ids)
-assert d["choices"][0]["finish_reason"] == "stop", d["choices"][0]
+expected_finish = "length" if len(ids) >= max_tokens else "stop"
+assert d["choices"][0]["finish_reason"] == expected_finish, (d["choices"][0], expected_finish)
 print(",".join(map(str, ids)))
 PY
 }
@@ -157,10 +169,10 @@ CODE="$(post_chat "$DIR/req_short.json" "$DIR/short.hdr" "$DIR/short.sse")"
 [ "$CODE" = "200" ] || { cat "$DIR/short.sse" >&2; fail "short stream HTTP $CODE"; }
 grep -qi '^Content-Type: text/event-stream' "$DIR/short.hdr" || fail "short stream missing SSE Content-Type"
 grep -qi '^X-Prefix-Reused: 0' "$DIR/short.hdr" || fail "short stream first request should report X-Prefix-Reused: 0"
-SHORT_TOKS="$(parse_sse_tokens "$DIR/short.sse")" || fail "short stream SSE parse failed"
+SHORT_TOKS="$(parse_sse_tokens "$DIR/short.sse" 8)" || fail "short stream SSE parse failed"
 SHORT_N="$(echo "$SHORT_TOKS" | awk -F, '{print NF}')"
 [ "$SHORT_N" -ge 1 ] || fail "short stream no tokens"
-pass "streaming SSE short prompt: $SHORT_N tokens [$SHORT_TOKS], ends with [DONE], finish_reason=stop"
+pass "streaming SSE short prompt: $SHORT_N tokens [$SHORT_TOKS], role chunk + [DONE], finish_reason stop/length consistent"
 
 # ---- 2) deterministic long prompts (daemon generator) for prefix reuse ----
 # A = ids[0..127], B = ids[0..255] = A + suffix(128 > 96 -> MPP bm128 on both
@@ -186,7 +198,7 @@ PY
 CODE="$(post_chat "$DIR/req_A.json" "$DIR/A.hdr" "$DIR/A.json")"
 [ "$CODE" = "200" ] || { cat "$DIR/A.json" >&2; fail "A request HTTP $CODE"; }
 grep -qi '^X-Prefix-Reused: 0' "$DIR/A.hdr" || fail "A should be full prefill (X-Prefix-Reused: 0)"
-parse_nostream_json "$DIR/A.json" false >/dev/null || fail "A non-stream JSON invalid"
+parse_nostream_json "$DIR/A.json" false 1 >/dev/null || fail "A non-stream JSON invalid"
 pass "prime snapshot A (128 tok): full prefill, X-Prefix-Reused: 0"
 
 # 2b) B extends A -> prefix reuse (snapshot A restored, only 128 suffix prefilled)
@@ -194,7 +206,7 @@ CODE="$(post_chat "$DIR/req_B.json" "$DIR/B_reuse.hdr" "$DIR/B_reuse.sse")"
 [ "$CODE" = "200" ] || { cat "$DIR/B_reuse.sse" >&2; fail "B reuse HTTP $CODE"; }
 grep -qi '^Content-Type: text/event-stream' "$DIR/B_reuse.hdr" || fail "B reuse missing SSE Content-Type"
 grep -qi '^X-Prefix-Reused: 1' "$DIR/B_reuse.hdr" || fail "B reuse expected X-Prefix-Reused: 1 (got: $(grep -i '^X-Prefix-Reused' "$DIR/B_reuse.hdr" || true))"
-TB_REUSE="$(parse_sse_tokens "$DIR/B_reuse.sse")" || fail "B reuse SSE parse failed"
+TB_REUSE="$(parse_sse_tokens "$DIR/B_reuse.sse" 8)" || fail "B reuse SSE parse failed"
 pass "prefix reuse B=A+128 suffix: X-Prefix-Reused: 1, tokens=[$TB_REUSE]"
 
 # 2c) divergent prompt C replaces snapshot (full prefill)
@@ -207,7 +219,7 @@ pass "divergent prompt C: full prefill, snapshot replaced"
 CODE="$(post_chat "$DIR/req_B.json" "$DIR/B_full.hdr" "$DIR/B_full.sse")"
 [ "$CODE" = "200" ] || { cat "$DIR/B_full.sse" >&2; fail "B full baseline HTTP $CODE"; }
 grep -qi '^X-Prefix-Reused: 0' "$DIR/B_full.hdr" || fail "B baseline expected X-Prefix-Reused: 0"
-TB_FULL="$(parse_sse_tokens "$DIR/B_full.sse")" || fail "B baseline SSE parse failed"
+TB_FULL="$(parse_sse_tokens "$DIR/B_full.sse" 8)" || fail "B baseline SSE parse failed"
 [ "$TB_REUSE" = "$TB_FULL" ] || fail "PARITY MISMATCH reuse=[$TB_REUSE] baseline=[$TB_FULL]"
 pass "bit-exact greedy parity: prefix-reuse tokens == full-prefill baseline tokens [$TB_FULL]"
 
@@ -215,13 +227,13 @@ pass "bit-exact greedy parity: prefix-reuse tokens == full-prefill baseline toke
 CODE="$(post_chat "$DIR/req_B2.json" "$DIR/B2.hdr" "$DIR/B2.json")"
 [ "$CODE" = "200" ] || { cat "$DIR/B2.json" >&2; fail "B2 non-stream HTTP $CODE"; }
 grep -qi '^X-Prefix-Reused: 1' "$DIR/B2.hdr" || fail "B2 expected X-Prefix-Reused: 1"
-parse_nostream_json "$DIR/B2.json" true >/dev/null || fail "B2 non-stream reuse JSON invalid"
+parse_nostream_json "$DIR/B2.json" true 2 >/dev/null || fail "B2 non-stream reuse JSON invalid"
 pass "non-stream chat.completion with reuse (prefix_reused:true, content == token_ids CSV)"
 
 # 2f) messages fallback (deterministic byte->id mapping)
 CODE="$(post_chat "$DIR/req_msgs.json" "$DIR/msgs.hdr" "$DIR/msgs.json")"
 [ "$CODE" = "200" ] || { cat "$DIR/msgs.json" >&2; fail "messages request HTTP $CODE"; }
-parse_nostream_json "$DIR/msgs.json" false >/dev/null || fail "messages fallback JSON invalid"
+parse_nostream_json "$DIR/msgs.json" false 2 >/dev/null || fail "messages fallback JSON invalid"
 pass "messages fallback accepted (deterministic UTF-8 byte->token ids 1000+b)"
 
 echo "ALL TESTS PASSED (port $SRV_PORT)"
