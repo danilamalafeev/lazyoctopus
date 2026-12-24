@@ -113,6 +113,8 @@ CASES = [
 NOTES = [
     "Prompt ids are the exact bench_daemon deterministic formula fed as token ids to both engines; greedy temp=0.",
     "Ours TTFT is GPU command-buffer time (prefill + lm_head/argmax). MLX TTFT is synced wall time (input prep + single-pass prefill + first token); MLX exposes no separate GPU timer.",
+    "MLX warmup: each MLX worker process runs one untimed stream_generate warmup (min(128, P) synthetic prompt tokens, max_new>=4 to cover the requested MTP block size, same mode/block-size path) before timed reps to absorb Metal/JIT compile (~1.35 s first-call bias observed on the first run). Ours compiles shaders during model load before TTFT; no separate warmup needed.",
+    "MLX EOS stopping is disabled for the benchmark via a never-stop stopping-criteria callable: HF generation_config eos_token_id is [248046, 248044] and the deterministic prompt's first generated token is 248046, which made MLX stop after 1 token while ours (BQ35 header eos=248044) continues. Both engines are therefore forced to emit exactly max_new greedy tokens; token-prefix parity vs ours is reported (first token matches) and later tokens may diverge after the MLX-EOS token.",
     "MLX prefill runs single-pass (prefill_step_size=None) to match ours; mlx_vlm's default is 2048-token chunked prefill.",
     "MLX MTP uses the bundled PrismML v2 head with fixed draft_block_size 2 (K=1) and 3 (K=2); ours uses --draft-k 0 (adaptive k in {1,2}).",
     "Ours computes the MTP drafter prefill inside TTFT; MLX's first token is yielded before the drafter prefill, which is therefore included in MLX decode time (a small one-time penalty to MLX MTP decode tok/s).",
@@ -435,6 +437,11 @@ def _pkg_version(name: str):
 
 def _mlx_lm_version():
     mod = sys.modules.get("mlx_lm")
+    if mod is None:
+        try:
+            import mlx_lm as mod  # noqa: F401
+        except Exception:
+            mod = None
     if mod is not None and getattr(mod, "__version__", None):
         return getattr(mod, "__version__")
     return _pkg_version("mlx-lm")
@@ -543,12 +550,21 @@ def mlx_probe(args) -> int:
     return 0
 
 
-class _DummyStoppingCriteria:
+class _NeverStopStoppingCriteria:
+    """Callable stopping criteria that never stops (benchmark forces max_tokens)."""
+    eos_token_ids: list = []
+
     def __call__(self, token):
         return False
 
     def reset(self, *a, **k):
         return None
+
+    def add_eos_token_ids(self, *a, **k):
+        return None
+
+
+_DummyStoppingCriteria = _NeverStopStoppingCriteria
 
 
 class _DummyTokenizer:
@@ -618,6 +634,14 @@ def mlx_worker(args) -> int:
         "mlx_peak_memory_bytes": None,
         "mx_active_memory_bytes": None,
         "max_rss_bytes": None,
+        "warmup_s": None,
+        "warmup_prompt_len": None,
+        "warmup_max_new": None,
+        "warmup_tokens": None,
+        "warmup_finish_reason": None,
+        "warmup_error": None,
+        "eos_stopping_disabled": True,
+        "original_eos_ids": None,
     }
 
     try:
@@ -668,30 +692,91 @@ def mlx_worker(args) -> int:
             processor = _DummyProcessor()
         result["processor_build_s"] = proc_s
 
+        # Record original HF eos ids, then disable EOS stopping: the deterministic prompt's
+        # first generated token is 248046 (one of the HF eos ids), while ours continues to
+        # max_new; forcing max_tokens makes decode timing comparable.
+        raw_eos = getattr(model.config, "eos_token_id", None)
         try:
-            if hasattr(processor.tokenizer, "stopping_criteria") and processor.tokenizer.stopping_criteria is not None:
-                processor.tokenizer.stopping_criteria.reset(getattr(model.config, "eos_token_id", None))
+            if isinstance(raw_eos, (list, tuple)):
+                result["original_eos_ids"] = [int(x) for x in raw_eos]
+            elif isinstance(raw_eos, int):
+                result["original_eos_ids"] = [int(raw_eos)]
             else:
-                processor.tokenizer.stopping_criteria = _DummyStoppingCriteria()
+                result["original_eos_ids"] = raw_eos if raw_eos is None else str(raw_eos)
         except Exception:
-            processor.tokenizer.stopping_criteria = _DummyStoppingCriteria()
+            result["original_eos_ids"] = str(raw_eos)
+        never_stop = _NeverStopStoppingCriteria()
+        try:
+            processor.tokenizer.stopping_criteria = never_stop
+        except Exception:
+            try:
+                setattr(processor.tokenizer, "stopping_criteria", never_stop)
+            except Exception:
+                pass
+        try:
+            processor.stopping_criteria = never_stop
+        except Exception:
+            pass
+        result["eos_stopping_disabled"] = True
 
         from mlx_vlm import stream_generate
 
-        ids = prompt_ids(args.prompt_len)
-        input_ids = mx.array([ids], dtype=mx.int32)
-        gen_kwargs = {
-            "input_ids": input_ids,
-            "max_tokens": int(args.max_new),
-            "temperature": 0.0,
-            "prefill_step_size": None,
-            "verbose": False,
-        }
+        def _gen_kwargs_for(length: int, max_new: int) -> dict:
+            kw = {
+                "input_ids": mx.array([prompt_ids(length)], dtype=mx.int32),
+                "max_tokens": int(max_new),
+                "temperature": 0.0,
+                "prefill_step_size": None,
+                "verbose": False,
+            }
+            if args.mode == "mtp":
+                if args.draft_block_size is not None:
+                    kw["draft_block_size"] = int(args.draft_block_size)
+                kw["draft_model"] = draft
+                kw["draft_kind"] = "mtp"
+            return kw
+
+        # Untimed warmup to absorb Metal/JIT compile before timed reps (once per worker process).
+        warmup_prompt_len = min(128, max(16, int(args.prompt_len)))
+        warmup_max_new = 4
         if args.mode == "mtp":
-            if args.draft_block_size is not None:
-                gen_kwargs["draft_block_size"] = int(args.draft_block_size)
-            gen_kwargs["draft_model"] = draft
-            gen_kwargs["draft_kind"] = "mtp"
+            warmup_max_new = max(4, int(args.draft_block_size or 3) + 1)
+        warmup_t0 = time.perf_counter()
+        warm_tokens: list[int] = []
+        warm_finish = None
+        try:
+            for resp in stream_generate(model, processor, "",
+                                        **_gen_kwargs_for(warmup_prompt_len, warmup_max_new)):
+                if getattr(resp, "finish_reason", None) is None:
+                    tk = getattr(resp, "token", None)
+                    if tk is not None:
+                        warm_tokens.append(int(tk.item()) if hasattr(tk, "item") else int(tk))
+                else:
+                    warm_finish = getattr(resp, "finish_reason", None)
+            try:
+                mx.synchronize()
+            except Exception:
+                pass
+            result["warmup_s"] = time.perf_counter() - warmup_t0
+            result["warmup_prompt_len"] = warmup_prompt_len
+            result["warmup_max_new"] = warmup_max_new
+            result["warmup_tokens"] = len(warm_tokens)
+            result["warmup_finish_reason"] = warm_finish
+        except Exception as warm_exc:
+            result["warmup_s"] = time.perf_counter() - warmup_t0
+            result["warmup_prompt_len"] = warmup_prompt_len
+            result["warmup_max_new"] = warmup_max_new
+            result["warmup_error"] = f"{type(warm_exc).__name__}: {str(warm_exc)[:300]}"
+
+        # Reset drafter round stats so timed MTP stats only reflect the timed generation.
+        if args.mode == "mtp" and draft is not None:
+            for attr in ("accept_lens", "draft_lens"):
+                try:
+                    setattr(draft, attr, [])
+                except Exception:
+                    pass
+
+        gen_kwargs = _gen_kwargs_for(args.prompt_len, args.max_new)
 
         t_start = time.perf_counter()
         first_ts = None
@@ -839,6 +924,8 @@ def base_row(runtime: str, backend: str, case: dict, mode: str, repeat: int) -> 
         "weights_load_s": None,
         "mtp_load_s": None,
         "processor_build_s": None,
+        "warmup_s": None,
+        "eos_stopping_disabled": None,
         "ttft_ms": None,
         "prefill_tok_s": None,
         "decode_tokens": None,
@@ -975,6 +1062,8 @@ def run_mlx_case(script_path: pathlib.Path, python: str, overlay_dir: str | None
         "weights_load_s": jnum(data.get("weights_load_s")),
         "mtp_load_s": jnum(data.get("mtp_load_s")),
         "processor_build_s": jnum(data.get("processor_build_s")),
+        "warmup_s": jnum(data.get("warmup_s")),
+        "eos_stopping_disabled": data.get("eos_stopping_disabled"),
         "ttft_ms": jnum(data.get("ttft_ms")),
         "prefill_tok_s": jnum(data.get("prefill_tok_s")),
         "decode_tokens": data.get("decode_tokens"),
@@ -1001,6 +1090,14 @@ def run_mlx_case(script_path: pathlib.Path, python: str, overlay_dir: str | None
         "processor_fallback": data.get("processor_fallback"),
         "processor_error": data.get("processor_error"),
         "prefill_step_size": data.get("prefill_step_size"),
+        "warmup_s": jnum(data.get("warmup_s")),
+        "warmup_prompt_len": data.get("warmup_prompt_len"),
+        "warmup_max_new": data.get("warmup_max_new"),
+        "warmup_tokens": data.get("warmup_tokens"),
+        "warmup_finish_reason": data.get("warmup_finish_reason"),
+        "warmup_error": data.get("warmup_error"),
+        "eos_stopping_disabled": data.get("eos_stopping_disabled"),
+        "original_eos_ids": data.get("original_eos_ids"),
         "scipy_shim_reason": data.get("scipy_shim_reason"),
         "mlx_peak_memory_after_load_bytes": data.get("mlx_peak_memory_after_load_bytes"),
         "total_gen_wall_s": jnum(data.get("total_gen_wall_s")),
@@ -1224,6 +1321,7 @@ CSV_FIELDS = [
     "runtime", "backend", "case", "case_kind", "mode", "draft_block_size",
     "prompt_len", "max_new", "max_seq", "repeat", "status", "error",
     "load_s", "weights_load_s", "mtp_load_s", "processor_build_s",
+    "warmup_s", "eos_stopping_disabled",
     "ttft_ms", "prefill_tok_s", "decode_tokens", "decode_gpu_tok_s",
     "decode_wall_tok_s", "decode_tok_s", "decode_ms_per_tok_wall",
     "max_rss_bytes", "mx_peak_memory_bytes", "mx_active_memory_bytes",
@@ -1282,6 +1380,7 @@ def write_summary_md(path: pathlib.Path, meta: dict, summary: dict, rows: list[d
     L.append(f"- MLX selected python: `{sel.get('python')}` (mlx `{sel.get('mlx_version')}`, mlx_lm `{sel.get('mlx_lm_version')}`, mlx_vlm `{sel.get('mlx_vlm_version')}`, python `{sel.get('python_version')}`)")
     L.append(f"- MLX capabilities: `{json.dumps(sel.get('capabilities', {}))}`; scipy/sklearn import shim used: `{sel.get('scipy_shim_used')}`")
     L.append(f"- MLX overlay mlx_lm: `{mlx_env.get('overlay_mlx_lm')}`")
+    L.append("- MLX benchmark overrides: untimed warmup per worker (min(128,P)-token prompt, max_new>=4, same stream_generate path); EOS stopping disabled with a never-stop callable so both engines emit exactly max_new greedy tokens (HF eos includes 248046, the prompt's first generated token; ours header eos=248044).")
     L.append(f"- Prompt ids: `{meta.get('prompt_formula')}` (identical ids to both engines); greedy temp=0")
     L.append("")
     L.append("## Prefill (pp512 / pp2048 / pp4096, max-new 8, max-seq 6144)")
@@ -1636,6 +1735,8 @@ def render_chart(summary: dict, rows: list[dict], out_path: pathlib.Path, meta: 
             verdict = "EXACT MATCH" if m["exact"] else f"prefix {m['prefix_match']}/{m['min_len']} (first diff {m['first_mismatch']})"
             lines.append(f"• {p['case']}/{p['mode']}: ours {p.get('ours_tokens')} vs mlx {p.get('mlx_tokens')} tokens — {verdict}")
     lines.append("• MLX MTP rows: fixed draft_block_size 2 (K=1) / 3 (K=2); ours Adaptive k∈{1,2}; best MLX block plotted.")
+    lines.append("• MLX untimed warmup per worker (min(128,P) tokens, max_new>=4, same path) absorbs Metal/JIT compile; ours shader compile is inside model load before TTFT.")
+    lines.append("• MLX EOS stopping disabled (never-stop) so both engines emit exactly max_new tokens; HF eos includes 248046 (prompt's first generated token), ours header eos=248044.")
     lines.append("• Ours TTFT = GPU command-buffer time (prefill + lm_head/argmax); MLX TTFT = synced wall incl first token; MLX prefill single-pass (prefill_step_size=None).")
     lines.append("• Ours MTP drafter prefill is inside TTFT; MLX yields first token before drafter prefill, so MLX MTP decode span includes that one-time cost.")
     lines.append("• Load times: ours 'Loaded ... in X s'; MLX weights load (load_processor=False) + optional MTP head; tokenizer/processor build reported separately.")
