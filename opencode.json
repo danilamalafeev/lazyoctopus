@@ -1,0 +1,32 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "permission": {
+    "bash": {
+      "*": "allow",
+      "build/bonsai2_llm*": "deny",
+      "./build/bonsai2_llm*": "deny",
+      "build/ternary_llm*": "deny",
+      "./build/ternary_llm*": "deny",
+      "build/ternary_bench*": "deny",
+      "./build/ternary_bench*": "deny",
+      "build/ternary_block_bench*": "deny",
+      "./build/ternary_block_bench*": "deny",
+      "./scripts/quiet_build.sh*": "allow",
+      "scripts/quiet_build.sh*": "allow",
+      "python3 scripts/bench_submit.py *": "allow",
+      "git *": "allow"
+    }
+  },
+  "mcp": {
+    "bench_manager": {
+      "type": "local",
+      "command": ["python3", "scripts/bench_mcp.py"],
+      "enabled": true
+    },
+    "sosumi": {
+      "type": "remote",
+      "url": "https://sosumi.ai/mcp",
+      "enabled": true
+    }
+  }
+}

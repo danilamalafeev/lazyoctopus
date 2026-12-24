@@ -6,3 +6,7 @@ __pycache__/
 *.metallib
 *.loct
 models/
+.bench_base/
+.worktrees/
+.research/
+/tmp/probe_*
