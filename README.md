@@ -10,7 +10,7 @@
 [![Verification](https://img.shields.io/badge/Tests-265%20%2B%2014%20PASS-16A34A.svg?style=flat-square)](#quick-start)
 [![Dependencies](https://img.shields.io/badge/Runtime-Zero%20External%20Deps-D97706.svg?style=flat-square)](#architecture)
 
-**`423 tok/s`** on `1B` · **`401 tok/s`** on `1.7B` · **`199 tok/s`** on `4B` · **`115 tok/s`** on `8B` · **`57.5–59.7 tok/s`** on **`27B + MTP v2`** · **`1.09–1.40×` vs MLX (every model)** · **`2.15×` vs `llama.cpp` `Q4_K_M`**
+**`423 tok/s`** on `1B` · **`401 tok/s`** on `1.7B` · **`324 tok/s`** on `BitNet-2B-4T` · **`199 tok/s`** on `4B` · **`115 tok/s`** on `8B` · **`57.5 tok/s`** on **`27B + MTP v2`** · **`1.09–1.40×` vs MLX (every model)** · **`2.15×` vs `llama.cpp` `Q4_K_M`**
 
 </div>
 
@@ -27,15 +27,15 @@
 | Model | Engine & Architecture | Active Weights + `lm_head` | Disk | Load | **Decode (GPU / Wall)** | Prefill (`pp128`) | FP32 Ref Parity |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
 | **`tiiuae/Falcon-E-1B-Instruct`** | `ternary_llm` · 24L Llama · `base243` + `q4` (`d=4`) | 1.14 + 0.03 GB | 1.86 GB | 1.97 s | **423.6 / 422.6 tok/s** | **5,641–6,649 tok/s** | `16430 (' Paris')` |
-| **`prism-ml/Ternary-Bonsai-1.7B`** | `ternary_llm` · 28L Qwen3 · `g128 NOSX` (`d=8`) | **0.37 + 0.08 GB** | 457 MB | **0.18 s** | **401.3 / 399.0 tok/s** | — | `12095 (' Paris')` |
-| **`microsoft/BitNet-b1.58-2B-4T`** | `ternary_llm` · 30L ReLU² + SubLN · `base243` + `q4` (`d=4`) | 1.49 + 0.16 GB | 2.60 GB | 3.06 s | **301.1 / 300.3 tok/s*** | `5,050 tok/s` (`pp1024`) | `2.314 vs 2.329` (0.6%) |
-| **`prism-ml/Ternary-Bonsai-4B`** | `ternary_llm` · 36L Qwen3 · `g128 NOSX` (`d=4`) | **0.97 + 0.10 GB** | 1.07 GB | **0.22 s** | **198.5 / 198.1 tok/s** | — | `12095 (' Paris')` |
-| **`prism-ml/Ternary-Bonsai-2-4B`** | `bonsai2_llm` · 24 GDN + 8 Attn · `had=512` (`d=4`) | 0.95 + 0.17 GB | 1.13 GB | **0.21 s** | **151.6 / 151.4 tok/s** | — | Top-5 exact (`11751: 13.281`) |
+| **`prism-ml/Ternary-Bonsai-1.7B`** | `ternary_llm` · 28L Qwen3 · `g128 NOSX` (`d=8`) | **0.37 + 0.08 GB** | 457 MB | **0.18 s** | **401.3 / 399.0 tok/s** | **6,293 tok/s** (`20.3 ms`) | `12095 (' Paris')` |
+| **`microsoft/BitNet-b1.58-2B-4T`** | `ternary_llm` · 30L ReLU² + SubLN · `base243` + `q4` (`d=4`) | 1.49 + 0.16 GB | 2.60 GB | 3.07 s | **324.2 / 323.5 tok/s*** | `5,050 tok/s` (`pp1024`) | `2.314 vs 2.329` (0.6%) |
+| **`prism-ml/Ternary-Bonsai-4B`** | `ternary_llm` · 36L Qwen3 · `g128 NOSX` (`d=4`) | **0.97 + 0.10 GB** | 1.07 GB | **0.22 s** | **198.5 / 198.1 tok/s** | **2,297 tok/s** (`55.7 ms`) | `12095 (' Paris')` |
+| **`prism-ml/Ternary-Bonsai-2-4B`** | `bonsai2_llm` · 24 GDN + 8 Attn · `had=512` (`d=4`) | 0.95 + 0.17 GB | 1.13 GB | **0.21 s** | **151.6 / 151.4 tok/s** | **1,952 tok/s** (`65.6 ms`) | Top-5 exact (`11751: 13.281`) |
 | **`prism-ml/Ternary-Bonsai-8B`** | `ternary_llm` · 36L Qwen3 · `g128 NOSX` (`d=4`) | **1.85 + 0.17 GB** | 2.18 GB | **0.43 s** | **114.8 / 114.7 tok/s** | **1,362 tok/s** (`94 ms`) | `12095 (' Paris')` |
 | **`prism-ml/Ternary-Bonsai-2.5-27B`** | `bonsai2_llm` · 48 GDN + 16 Attn · `had=1024` (`q35_mpp`) | 6.46 + 0.34 GB | 7.20 GB | **1.26 s** | **32.8 / 32.7 tok/s** | **383.5 tok/s** (`334 ms`) | `11751 (' Paris', 16.187)` |
-| **`Ternary-Bonsai-2.5-27B + MTP v2`** | + Q4 `g32` draft head (`adaptive K∈{1,2}`, zero-copy GDN) | +0.27 GB | +266 MB | 1.39 s | **51.5–57.5 / 50.4–56.3 tok/s** | `TTFT(34): 217.5 ms` | **12 / 12 EXACT** |
+| **`Ternary-Bonsai-2.5-27B + MTP v2`** | + Q4 `g32` draft head (`adaptive K∈{1,2}`, zero-copy GDN) | +0.27 GB | +266 MB | 1.39 s | **51.5–57.5 / 50.4–56.3 tok/s** | `TTFT(34): 217.5 ms` (+MTP) | **12 / 12 EXACT** |
 
-*\*`BitNet-2B-4T` pre-async peak was `328.1 GPU / 293.2 wall`; at `pos=1024` with Split-KV Flash-Decoding it sustains **`230.7 / 226.3 tok/s`**, and `Bonsai-8B` sustains **`102.1 / 101.8 tok/s`** (`+1.08 ms` for 1K context!).*
+*\*At `pos=1024` with Split-KV Flash-Decoding, `BitNet-2B-4T` sustains **`230.7 / 226.3 tok/s`** and `Bonsai-8B` sustains **`102.1 / 101.8 tok/s`** (`+1.08 ms` over `pos=0`).*
 
 > Every PrismML Bonsai checkpoint (`1.7B`, `4B`, `8B`, `2-4B`, `2.5-27B`) verified strictly symmetric ternary across all tensors (`max|bias + scale| = 0.000000`).
 
@@ -73,7 +73,7 @@ Same **Apple M5 Pro (48 GB)**, identical models, prompts, and greedy (`temp=0`) 
 | **Our `ternary_llm` (`base243` + `q4`, `d=4`)** | `1.14 + 0.03 GB` GPU | **423.6 / 422.6 tok/s** | **`2.16×` / `2.15×` vs `Q4_K_M`** · **`1.65×` / `1.64×` vs `Q2_K`** | **`5,641–6,649 tok/s`** (**`1.38–1.63×`**) |
 
 - **100% sweep across every model (`1B → 27B`):** We now beat official MLX on **decode throughput (GPU *and* wall-clock), load time, AND GPU memory footprint** across every single tested checkpoint (`1.7B`, `4B`, `8B`, `2-4B`, and `2.5-27B` Base + MTP), and beat `llama.cpp` Metal on both **decode (`1.64–2.15×`)** and **`pp128` prefill (`1.38–1.63×`)**.
-- **Prefill parity note:** On `2.5-27B`, on-the-fly Metal 4.1 MPP (`q35_mpp.metal`) pushed `TTFT(34)` from `442.6 → 205.4 ms` (`165.5 tok/s`, vs MLX `ChatCode` `173.8 tok/s`) and `pp128` to **`383.5 tok/s` (`333.8 ms`)** with zero duplicate Layout B memory.
+- **Prefill parity note:** On `2.5-27B`, on-the-fly Metal 4.1 MPP (`q35_mpp.metal`) pushed base `TTFT(34)` from `442.6 → 205.4 ms` (`165.5 tok/s`, vs MLX `ChatCode` `173.8 tok/s`; `217.5 ms` with MTP draft prefill) and `pp128` to **`383.5 tok/s` (`333.8 ms`)** with zero duplicate Layout B memory.
 
 ---
 
@@ -84,14 +84,14 @@ One repository powers **two clean, zero-allocation C++20 + Metal engines** built
 ```mermaid
 flowchart LR
     W["Logical Ternary Matrix W ∈ {-1, 0, +1}"]
-    W -->|"M < M* (Decode)"| A["Layout A: Base-243 (1.7 bpw) or SWAR 2-bit (2.1 bpw)"]
-    W -->|"M ≥ M* (Prefill)"| B["Layout B: Metal 4.1 MPP int4/int8 (31 TF/s – 60 TOP/s)"]
-    A --> E1["ternary_llm (LOCT v1 / v2)<br/>Llama · BitNet ReLU²+SubLN · Qwen3"]
-    B --> E1
-    A --> E2["bonsai2_llm (BQ350001 + BM2MTP01)<br/>Qwen3.5 GDN + FullAttn + FWHT + MTP v2"]
+    W -->|"LOCT v1 (dual-layout)"| A1["Layout A: Base-243 (1.7 bpw)<br/>Layout B: W4A8/W8A8 MPP (5.8 bpw)"]
+    W -->|"LOCT v2 / BQ35 (single-layout)"| A2["2bit_g128 (2.1 bpw) ONLY<br/>+ OTF threadgroup half → MPP"]
+    A1 --> E1["ternary_llm (LOCT v1)<br/>Falcon-E-1B · BitNet-2B-4T"]
+    A2 --> E2["ternary_llm (LOCT v2)<br/>Bonsai 1.7B / 4B / 8B"]
+    A2 --> E3["bonsai2_llm (BQ35 + BM2MTP)<br/>Bonsai 2-4B · 2.5-27B + MTP v2"]
 ```
 
-- **Dual-Layout Core (`DualTernaryLinear`):** Stores one matrix in both a memory-optimal decode layout and a Tensor-Op prefill layout (`ProductionMinimal`: **5.81–5.89 bpw**, **2.7× smaller than FP16**). A single branch on `M < m_crossover` routes between decode GEMV and Metal 4.1 `mpp::tensor_ops::matmul2d` prefill with **zero heap allocations** in the hot path.
+- **Dual- vs Single-Layout Core (`DualTernaryLinear`):** **LOCT v1** (`Falcon-E-1B`, `BitNet-2B-4T`) stores both `base243` (decode) and pre-swizzled `int4`/`int8` MPP tiles (prefill, `5.81–5.89 bpw` `ProductionMinimal`) for `53–60 TOP/s` W8A8 prefill. **LOCT v2 & BQ35** (`Bonsai 1.7B/4B/8B/2-4B/2.5-27B`) store **only** `2bit_g128` (`2.1 bpw`) and unpack on-the-fly into a `16 KB` `threadgroup` tensor for Metal 4.1 `mpp::tensor_ops::matmul2d` — **zero duplicate weights** and instant loading. A single branch on `M < m_crossover` dispatches decode vs prefill with zero heap allocations.
 - **Modular Transformer Block (`TernaryTransformerBlock`):** Encodes an entire layer (`RMSNorm → QKV → RoPE → KV append → GQA → optional SubLN → O → RMSNorm → Gate+Up → SwiGLU/ReLU² → Down`) inside a **single `MTLComputeCommandEncoder`**, with optional fused `rmsnorm_quantize_int8` and 2-layer fused residuals.
 - **Hybrid `prism_hadamard_qwen35` Engine (`bonsai2_llm`):** Native Metal implementation of **Gated DeltaNet** (causal `conv1d k=4` + L2-norm + FP32 delta state + `RMSNormGated`), **gated Full Attention** (`hd=256`, partial RoPE `64`, sigmoid gate), **signed block FWHT** (`B=512/1024`), and **MTP v2 speculative decoding** (`BM2MTP01` Q4 `g32` draft head).
 
@@ -99,15 +99,18 @@ flowchart LR
 
 ## `Ternary-Bonsai-2.5-27B` + MTP v2 Deep Dive
 
-Measured live on `models/bonsai-2.5-27b.bq35` (`7.20 GB`) + `models/bonsai-2.5-27b-mtp.bm2` (`265.5 MB`):
+Measured live on `models/bonsai-2.5-27b.bq35` (`7.20 GB`) + `models/bonsai-2.5-27b-mtp.bm2` (`265.5 MB`) — **Stage 7 (`q35_mpp` + Adaptive `K∈{1,2}`, `12 / 12 EXACT` greedy parity):**
 
-| Prompt | `TTFT` | Base `M=1` (GPU / Wall) | `K=1` (`M=2`, acc, tok/r) | `K=2` (`M=3`, acc, tok/r) | `K=3` (`M=4`, acc, tok/r) |
+| Prompt | `TTFT` (base / +MTP) | Base `M=1` (GPU / Wall) | `K=1` (`M=2`, acc) | `K=2` (`M=3`, acc) | **`Adaptive K∈{1,2}`** (`k1/k2`, acc) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **Factual** (64 tok) | `86.4 ms` (5 tok) | 32.7 / 32.1 tok/s | 50.2 / 49.0 tok/s (`80.0%`, `1.80`) | **55.6 / 54.4 tok/s** (`76.0%`, `2.52`) | 44.2 / 43.5 tok/s (`66.7%`, `3.00`) |
-| **Chat** (96 tok) | `344.0 ms` (28 tok) | 32.3 / 31.7 tok/s | **47.4 / 46.4 tok/s** (`72.7%`, `1.73`) | 45.2 / 44.3 tok/s (`53.3%`, `2.07`) | 35.1 / 34.5 tok/s (`45.8%`, `2.38`) |
-| **Code** (96 tok) | `283.3 ms` (23 tok) | 32.3 / 31.6 tok/s | 53.2 / 52.0 tok/s (`93.9%`, `1.94`) | **57.9 / 56.7 tok/s** (`81.9%`, `2.64`) | 48.5 / 47.7 tok/s (`78.2%`, `3.28`) |
+| **`Apollo` (64 tok, `P=12`)** | `113.5 / 117.7 ms` | 32.8 / 32.8 tok/s | 47.6 / 46.6 tok/s (`73.0%`) | **51.6 / 50.5 tok/s** (`68.5%`) | **51.5 / 50.4 tok/s** (`19/12`, `74.4%`) |
+| **`Chat` (96 tok, `P=23`)** | `118.2 / 126.2 ms` | 32.6 / 32.6 tok/s | 48.1 / 47.0 tok/s (`72.7%`) | 49.9 / 48.8 tok/s (`63.1%`) | **51.5 / 50.4 tok/s** (`21/24`, `72.5%`) |
+| **`ChatCode` (96 tok, `P=23`)** | `118.4 / 123.3 ms` | 32.6 / 32.6 tok/s | 52.8 / 51.7 tok/s (`90.0%`) | 55.2 / 54.0 tok/s (`75.0%`) | **57.5 / 56.3 tok/s** (`8/30`, `83.8%`) |
+| **`Chat` Sampling (`T=0.7, p=0.9`)** | `127.0 ms` (+MTP) | — | **48.3 / 46.7 tok/s** (`88.2%`, `1.85 tok/r`) | — | FP32 exact rejection sampling |
 
-### Key Stage 5 Kernel Optimizations
+*(Thresholds: `--adapt-thresh 2.0` for `Apollo`, `3.0` for `Chat` & `ChatCode`.)*
+
+### Key Stage 5 Kernel Ablations (Pre-`q35_mpp`)
 
 - **1-Barrier SIMD FWHT + Free `grp_sum_x` (`NOSX`):** Each 32-thread SIMD group owns exactly 128 elements (one `g128` group) at the end of `fwht_block_f16` and emits its exact sum via `simd_sum`. Downstream `gemv_2bit_g128_q35` and `lm_head` eliminate all `sx` accumulation — pushing the 248k `lm_head` (`338 MB`) to **`1.20 ms` (`281 GB/s` = `97.3%` of raw DRAM ceiling)**.
 - **Zero-Branch Specialized `gemv_2bit_g128_q35_m{1,2,3,4}`:** Splitting `M=1..4` into dedicated kernels with a single accumulator `half4 h[MT]` for `M ≥ 2` eliminated severe register spilling at `M=4`:
@@ -122,7 +125,7 @@ Measured live on `models/bonsai-2.5-27b.bq35` (`7.20 GB`) + `models/bonsai-2.5-2
 
 - **Zero-Copy `O(1)` GDN Rollback:** `gdn_conv_silu_q35` and `gdn_recurrent_norm_q35` operate on a slot-indexed `(K+2)`-slot state pool. Committing any accepted prefix `0..K` is a **single integer index swap** — zero bytes copied across the 151 MB FP32 SSM state.
 - **Single-Pass Multi-Token `lm_head` + `gemv_q4_g32_q35_m2`:** `lm_head_m{2,3,4}_argmax_q35` verifies all `M` tokens in one pass over the 338 MB vocabulary matrix, and `gemv_q4_g32_q35_m2` reuses the 265 MB MTP Q4 weights across `M=2` catch-up pairs.
-- **Honest MTP Parity Verification:** With dual-accumulator `m1..m4`, greedy parity was **9 / 9 EXACT bit-for-bit** across Factual, Chat, and Code (`K=1,2,3`). After unifying on single-accumulator `m1..m4`, parity is **7 / 9 EXACT**; the lone flip at `Chat@75` (`K=1,2`) is a **`0.001` FP16 logit tie**: `(466: 19.171) ' or'` vs `(303: 19.170) ' in'`.
+- **Exact Greedy Parity Verification:** **12 / 12 EXACT bit-for-bit** across `Apollo`, `Chat`, and `ChatCode` for `K=1`, `K=2`, and `Adaptive K∈{1,2}` (`thr=2.0` & `3.0`). *(Note: earlier Stage 5 `K=3` tests showed a single `0.001` FP16 logit tie flip at `Chat@75` between `(466: 19.171) ' or'` and `(303: 19.170) ' in'`.)*
 
 ---
 
@@ -152,27 +155,28 @@ cmake --build build -j
 # LOCT v1: BitNet-b1.58-2B-4T / Falcon-E-1B-Instruct
 python3 scripts/convert_bitnet.py   --model-dir <hf-snapshot> --out models/bitnet-2b-4t.loct
 python3 scripts/convert_falcon_e.py --model-dir <hf-snapshot> --out models/falcon-e-1b.loct
+./build/ternary_llm --model models/bitnet-2b-4t.loct --lm-head q4 --decode-mode base243 --async-depth 4 --prompt-ids "128000,791,6864,315,9822,374" --max-new 64
 python3 scripts/run_bitnet.py --model models/bitnet-2b-4t.loct --prompt "The capital of France is" --max-new 48
 
-# LOCT v2: Ternary-Bonsai 1.7B / 4B / 8B (Qwen3, group-128)
+# LOCT v2: Ternary-Bonsai 1.7B / 4B / 8B (Qwen3, group-128, OTF MPP)
 python3 scripts/convert_bonsai.py --model-dir <hf-snapshot> --out models/ternary-bonsai-8b.loct
 python3 scripts/run_bitnet.py --model models/ternary-bonsai-8b.loct --tokenizer-dir <hf-snapshot> --prompt "..." --chat --chat-format qwen
 
-# BQ35 + BM2: Ternary-Bonsai 2-4B & 2.5-27B (+ MTP v2 speculative decoding)
+# BQ35 + BM2: Ternary-Bonsai 2-4B & 2.5-27B (+ Adaptive MTP v2, --draft-k 0 = K∈{1,2})
 python3 scripts/convert_bonsai2.py     --model-dir <hf-snapshot> --out models/bonsai-2.5-27b.bq35
 python3 scripts/convert_bonsai2_mtp.py --mtp-file <hf-snapshot>/mtp/mtp-v2-head.safetensors --out models/bonsai-2.5-27b-mtp.bm2
-./build/bonsai2_llm --model models/bonsai-2.5-27b.bq35 --mtp models/bonsai-2.5-27b-mtp.bm2 --draft-k 2 --prompt-ids "760,6511,314,9338,369" --max-new 64
+./build/bonsai2_llm --model models/bonsai-2.5-27b.bq35 --mtp models/bonsai-2.5-27b-mtp.bm2 --draft-k 0 --adapt-thresh 2.0 --prompt-ids "760,6511,314,9338,369" --max-new 64
 ```
 
 <details>
 <summary><b>Sample Outputs</b></summary>
 
-**`BitNet-b1.58-2B-4T` (`328.1 tok/s GPU`, `--lm-head q4 --decode-mode base243`):**
+**`BitNet-b1.58-2B-4T` (`324.2 GPU / 323.5 wall tok/s`, `--lm-head q4 --decode-mode base243 --async-depth 4`):**
 ```text
 > The capital of France is Paris. Paris is a city in France, and it is known for its beautiful architecture, delicious food, and rich history. It is also a popular destination for tourists from all over the world.
 ```
 
-**`Ternary-Bonsai-2.5-27B` (`55.6–57.9 tok/s GPU` with MTP v2 `K=2`):**
+**`Ternary-Bonsai-2.5-27B` (`51.5–57.5 GPU tok/s` with Adaptive MTP v2 `K∈{1,2}`):**
 ```text
 > In 1969, Apollo 11 astronauts landed on the Moon. In 1970, Apollo 13 was a "successful failure" that returned safely. In 1971, Apollo 15 was the first lunar landing with a lunar rover. In 1972, Apollo 16 and 17 were the...
 ```

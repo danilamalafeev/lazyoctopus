@@ -36,8 +36,8 @@ def main() -> None:
         "Ternary-Bonsai-1.7B\n(Qwen3, g128)",
         "Falcon-E-1B-Instruct\n(Llama, base243)",
     ]
-    gpu_tps = np.array([32.8, 57.5, 114.8, 151.6, 198.5, 301.1, 401.3, 423.6])
-    wall_tps = np.array([32.7, 56.3, 114.7, 151.4, 198.1, 300.3, 399.0, 422.6])
+    gpu_tps = np.array([32.8, 57.5, 114.8, 151.6, 198.5, 324.2, 401.3, 423.6])
+    wall_tps = np.array([32.7, 56.3, 114.7, 151.4, 198.1, 323.5, 399.0, 422.6])
 
     y = np.arange(len(models))
     h = 0.36
