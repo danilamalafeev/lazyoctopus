@@ -182,10 +182,11 @@ static void enc_fwht(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MTLBu
 }
 
 static void enc_q2(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MTLBuffer> x, id<MTLBuffer> gs,
-                   id<MTLBuffer> xq, id<MTLBuffer> sx, const Q2Proj& pr, id<MTLBuffer> y, uint32_t M) {
+                   id<MTLBuffer> xq, id<MTLBuffer> sx, const Q2Proj& pr, id<MTLBuffer> y, uint32_t M,
+                   bool prefill_fp16 = false) {
     const uint32_t ng = pr.K >> 7;
     if (M >= 8u && ps.q2_mpp32 != nil) {
-        if (ps.q2_int8_mpp != nil && ps.q2_quant != nil && (ng & 1u) == 0u && pr.sma != nil) {
+        if (!prefill_fp16 && ps.q2_int8_mpp != nil && ps.q2_quant != nil && (ng & 1u) == 0u && pr.sma != nil) {
             uint32_t qp[4] = {M, pr.K, ng, 0u};
             [e setComputePipelineState:ps.q2_quant];
             [e setBuffer:x offset:0 atIndex:0];
@@ -881,10 +882,10 @@ int main(int argc, char** argv) { @autoreleasepool {
         std::string model_path = "models/bonsai-2-4b.bq35";
         std::string mtp_path;
         std::string prompt_csv = "760,6511,314,9338,369";
-        std::string save_prefix_path, load_prefix_path;
+        std::string save_prefix_path, load_prefix_path, dump_logits_path;
         int max_new = 64; uint32_t max_seq = 1024, draft_k = 1;
         float temp = 0.0f, top_p = 0.9f, adapt_thresh = 2.0f; uint32_t seed = 42;
-        bool profile = false, top5 = false;
+        bool profile = false, top5 = false, prefill_fp16 = false;
         int async_depth = 4;
         int serve_port = 0;
         int prefill_chunk = 512;  // T19: auto-chunk prefill M > 512 (0 disables; --prefill-chunk overrides)
@@ -908,7 +909,20 @@ int main(int argc, char** argv) { @autoreleasepool {
             else if (a == "--load-prefix" && i + 1 < argc) load_prefix_path = argv[++i];
             else if (a == "--serve" && i + 1 < argc) serve_port = std::atoi(argv[++i]);
             else if (a == "--prefill-chunk" && i + 1 < argc) prefill_chunk = std::max(0, std::atoi(argv[++i]));
+            else if (a == "--prefill-fp16") prefill_fp16 = true;  // audit: force FP16 OTF MPP prefill (skip T21 INT8)
+            else if (a == "--dump-logits") {
+                if (i + 1 >= argc) throw std::runtime_error("--dump-logits requires a file path");
+                dump_logits_path = argv[++i];
+            }
             else if (a == "--bind" && i + 1 < argc) bind_addr = argv[++i];
+        }
+        if (!dump_logits_path.empty()) {
+            if (!mtp_path.empty())
+                throw std::runtime_error("--dump-logits is not supported together with --mtp");
+            if (serve_port > 0)
+                throw std::runtime_error("--dump-logits cannot be combined with --serve");
+            if (!save_prefix_path.empty())
+                throw std::runtime_error("--dump-logits cannot be combined with --save-prefix");
         }
         if (!save_prefix_path.empty() && !load_prefix_path.empty())
             throw std::runtime_error("Use either --save-prefix or --load-prefix, not both");
@@ -1100,8 +1114,8 @@ int main(int argc, char** argv) { @autoreleasepool {
                 enc_norm(e, ps, x_buf, (i == 0 || mode != 0) ? nil : proj_out, ly.in_norm, norm_buf, M, D, hdr.eps);
                 if (ly.is_linear) {
                     enc_fwht(e, ps, norm_buf, ly.gdn_signs, rot_buf, gs_buf, M, D, hdr.had_block, 0u);
-                    enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.in_qkv, qkv_buf, M);
-                    enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.in_z, z_buf, M);
+                    enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.in_qkv, qkv_buf, M, prefill_fp16);
+                    enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.in_z, z_buf, M, prefill_fp16);
                     Q35LinearParams lp_ab{M, hdr.nv, D, 0};
                     [e setComputePipelineState:ps.dense_mv];
                     [e setBuffer:norm_buf offset:0 atIndex:0]; [e setBuffer:ly.in_a offset:0 atIndex:1];
@@ -1131,24 +1145,24 @@ int main(int argc, char** argv) { @autoreleasepool {
                     [e setBytes:so length:sizeof(so) atIndex:10];
                     [e dispatchThreadgroups:MTLSizeMake(hdr.nv, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     enc_fwht(e, ps, attn_out, ly.out_signs, rot_buf, gs_buf, M, vd, hdr.had_block, 0u);
-                    enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.out_proj, proj_out, M);
+                    enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.out_proj, proj_out, M, prefill_fp16);
                 } else {
                     enc_fwht(e, ps, norm_buf, ly.qkv_signs, rot_buf, gs_buf, M, D, hdr.had_block, 0u);
-                    enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.qkv_proj, qkv_buf, M);
+                    enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.qkv_proj, qkv_buf, M, prefill_fp16);
                     enc_q35_attn(e, ps, hdr, ly, qkv_buf, attn_out, M, pos, max_seq, attn_qrot, attn_part);
                     enc_fwht(e, ps, attn_out, ly.o_signs, rot_buf, gs_buf, M, hdr.nh * hdr.hd, hdr.had_block, 0u);
-                    enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.o_proj, proj_out, M);
+                    enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.o_proj, proj_out, M, prefill_fp16);
                 }
                 enc_norm(e, ps, x_buf, proj_out, ly.post_norm, norm_buf, M, D, hdr.eps);
                 enc_fwht(e, ps, norm_buf, ly.gu_signs, rot_buf, gs_buf, M, D, hdr.had_block, 0u);
-                enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.gu_proj, gu_buf, M);
+                enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.gu_proj, gu_buf, M, prefill_fp16);
                 uint32_t sp[2] = {M, Dff};
                 [e setComputePipelineState:ps.swiglu];
                 [e setBuffer:gu_buf offset:0 atIndex:0]; [e setBuffer:act_buf offset:0 atIndex:1];
                 [e setBytes:sp length:sizeof(sp) atIndex:2];
                 [e dispatchThreadgroups:MTLSizeMake((Dff + 15u) / 16u, M, 1) threadsPerThreadgroup:MTLSizeMake(16, 1, 1)];
                 enc_fwht(e, ps, act_buf, ly.down_signs, rot_buf, gs_buf, M, Dff, hdr.had_block, 0u);
-                enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.down_proj, proj_out, M);
+                enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.down_proj, proj_out, M, prefill_fp16);
             }
         };
 
@@ -2071,7 +2085,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                 prefix_file_mb = pi.file_mb;
                 std::memcpy(tok_buf.contents, prompt.data() + pi.prefix_len, std::size_t(prefill_M) * 4u);
             }
-            bool want_l = (temp > 0.0f) || top5;
+            bool want_l = (temp > 0.0f) || top5 || !dump_logits_path.empty();
             if (!save_prefix_path.empty()) {
                 double pf_ms = 0.0;
                 run_step(P, 0u, pf_ms, false);
@@ -2098,7 +2112,22 @@ int main(int argc, char** argv) { @autoreleasepool {
                     for (int k = 0; k < 5; ++k) std::fprintf(stderr, " (%u: %.3f)", ord[k], lp[ord[k]]);
                     std::fprintf(stderr, "\n");
                     next_tok = ord[0];
-                } else next_tok = sample_dist(build_top_p_dist(lp, V, temp, top_p), rng);
+                } else if (temp > 0.0f) next_tok = sample_dist(build_top_p_dist(lp, V, temp, top_p), rng);
+                if (!dump_logits_path.empty()) {
+                    // Audit-only: dump final-token logits as raw native float32 [V]; greedy argmax
+                    // (lowest id on ties) feeds the normal decode path when temp<=0 and !top5.
+                    uint32_t am = 0u; float best = lp[0];
+                    for (uint32_t i = 1u; i < V; ++i)
+                        if (lp[i] > best || (lp[i] == best && i < am)) { best = lp[i]; am = i; }
+                    std::ofstream ofs(dump_logits_path, std::ios::binary | std::ios::trunc);
+                    if (!ofs) throw std::runtime_error("Cannot open --dump-logits file for write: " + dump_logits_path);
+                    ofs.write(reinterpret_cast<const char*>(lp), std::streamsize(std::size_t(V) * sizeof(float)));
+                    ofs.flush();
+                    if (!ofs) throw std::runtime_error("Failed writing --dump-logits file: " + dump_logits_path);
+                    if (!top5 && temp <= 0.0f) next_tok = am;
+                    std::fprintf(stderr, "LOGITS dumped V=%u float32 (%.2f MB) -> %s | greedy_argmax=%u (%.4f)\n",
+                                 V, double(std::size_t(V) * sizeof(float)) / 1e6, dump_logits_path.c_str(), am, best);
+                }
             }
             gen.push_back(next_tok);
             if (temp <= 0.0f && async_depth >= 2 && next_tok != hdr.eos_token_id && max_new > 1) {
