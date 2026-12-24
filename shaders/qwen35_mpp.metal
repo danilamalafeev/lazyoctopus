@@ -383,13 +383,15 @@ kernel void q35_int8row_mpp_bm128_bn64(device const int8_t* Xq[[buffer(0)]], dev
 // FP32 online softmax with causal mask (t <= pos+m, t < t_limit), P rounded to half in TG.
 // PV: P [32,64] (threadgroup) x V_cache [64,256] (device strided) -> persistent fp32 O acc,
 // rescaled by per-row alpha each tile. Epilogue: O/l * sigmoid(gate) -> half.
-// Grid = (ceil(M/32), nh, 1), tg = (128,1,1).
+// W2 H7: BQ=16 / BK=128, 8 lanes/query row, contiguous 16-col lanes (vectorized
+// float4 score loads + half4 P stores). TG arrays 8704+4352 B = 13.0 KB (26 KB doubled).
+// Grid = (ceil(M/16), nh, 1), tg = (128,1,1).
 // -----------------------------------------------------------------------------
 struct Q35AttnMppParams { uint M, nh, nkv, hd, rotary_dim, pos, max_seq, pad; float eps, theta, scale, pad2; };
 
-#define Q35_MPPA_BQ 32
-#define Q35_MPPA_BK 64
-#define Q35_MPPA_STRIDE 68   // BK + 4 pad for score TG staging
+#define Q35_MPPA_BQ 16
+#define Q35_MPPA_BK 128
+#define Q35_MPPA_STRIDE 136  // row stride for score (float) and P (half) TG staging
 
 kernel void qwen35_attn_prefill_mpp(
     device const half*     QKV     [[buffer(0)]], // gate source [M, nh*512 + 2*nkv*256]
@@ -413,7 +415,7 @@ kernel void qwen35_attn_prefill_mpp(
     const uint t_limit = min(p.pos + m0 + jn, p.max_seq);
 
     threadgroup float s_tg[BQ * Q35_MPPA_STRIDE]; // 8.7 KB
-    threadgroup half  p_tg[BQ * BK];              // 4 KB
+    threadgroup half  p_tg[BQ * Q35_MPPA_STRIDE]; // 4.3 KB (stride padded for bank spread)
     threadgroup float alpha_tg[BQ];
     threadgroup float invl_tg[BQ];
 
@@ -429,7 +431,7 @@ kernel void qwen35_attn_prefill_mpp(
         dextents<int32_t, 2>(256, BQ),
         metal::array<int32_t, 2>{1, int(p.nh * 256u)});
     auto tP = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(
-        p_tg, dextents<int32_t, 2>(BK, BQ), metal::array<int32_t, 2>{1, BK});
+        p_tg, dextents<int32_t, 2>(BK, BQ), metal::array<int32_t, 2>{1, int(Q35_MPPA_STRIDE)});
 
     device half* kbase = const_cast<device half*>(K_cache) + ulong(kv_h) * 256u;
     device half* vbase = const_cast<device half*>(V_cache) + ulong(kv_h) * 256u;
@@ -444,8 +446,9 @@ kernel void qwen35_attn_prefill_mpp(
     for (uint16_t i = 0; i < o_acc.get_capacity(); ++i)
         if (o_acc.is_valid_element(i)) o_acc[i] = 0.0f;
 
-    const uint row = tid >> 2;  // 0..31 softmax row owned by this thread group of 4 lanes
-    const uint sub = tid & 3u;  // 0..3 lane within row group
+    const uint row = tid >> 3;  // 0..15 softmax row owned by this group of 8 lanes
+    const uint sub = tid & 7u;  // 0..7 lane within row group
+    const uint col0 = sub * 16u;
     const bool row_valid = (row < jn);
     const uint qpos = p.pos + m0 + row;
     float m_run = -INFINITY, l_run = 0.0f;
@@ -468,33 +471,48 @@ kernel void qwen35_attn_prefill_mpp(
 
         float sc[16];
         float lmax = -INFINITY;
+        const uint sbase = row * uint(Q35_MPPA_STRIDE) + col0;
         #pragma clang loop unroll(full)
-        for (uint j = 0u; j < 16u; ++j) {
-            const uint col = sub + 4u * j;
-            const uint t = tb + col;
-            const bool valid = row_valid && (t < t_limit) && (t <= qpos);
-            const float v = s_tg[row * uint(Q35_MPPA_STRIDE) + col] * scale_log2e;
-            sc[j] = valid ? v : -INFINITY;
-            lmax = max(lmax, sc[j]);
+        for (uint k = 0u; k < 4u; ++k) {
+            const float4 v4 = *reinterpret_cast<threadgroup const float4*>(&s_tg[sbase + 4u * k]);
+            const float vv[4] = {v4.x, v4.y, v4.z, v4.w};
+            #pragma clang loop unroll(full)
+            for (uint q = 0u; q < 4u; ++q) {
+                const uint j = 4u * k + q;
+                const uint t = tb + col0 + j;
+                const bool valid = row_valid && (t < t_limit) && (t <= qpos);
+                const float v = vv[q] * scale_log2e;
+                sc[j] = valid ? v : -INFINITY;
+                lmax = max(lmax, sc[j]);
+            }
         }
         lmax = max(lmax, simd_shuffle_xor(lmax, 1u));
         lmax = max(lmax, simd_shuffle_xor(lmax, 2u));
+        lmax = max(lmax, simd_shuffle_xor(lmax, 4u));
         const float new_m = max(m_run, lmax);
         const bool any_valid = (new_m > -INFINITY);
         const float alpha = (any_valid && m_run > -INFINITY) ? exp2(m_run - new_m) : 0.0f;
         float lsum = 0.0f;
+        half hv[16];
         #pragma clang loop unroll(full)
         for (uint j = 0u; j < 16u; ++j) {
             const float pj = (any_valid && sc[j] > -INFINITY) ? exp2(sc[j] - new_m) : 0.0f;
             lsum += pj;
-            const uint col = sub + 4u * j;
-            p_tg[row * uint(BK) + col] = half(pj);
+            hv[j] = half(pj);
         }
         lsum += simd_shuffle_xor(lsum, 1u);
         lsum += simd_shuffle_xor(lsum, 2u);
+        lsum += simd_shuffle_xor(lsum, 4u);
         l_run = l_run * alpha + lsum;
         m_run = new_m;
         if (sub == 0u) alpha_tg[row] = alpha;
+        {
+            threadgroup half4* pd = reinterpret_cast<threadgroup half4*>(&p_tg[sbase]);
+            pd[0] = half4(hv[0], hv[1], hv[2], hv[3]);
+            pd[1] = half4(hv[4], hv[5], hv[6], hv[7]);
+            pd[2] = half4(hv[8], hv[9], hv[10], hv[11]);
+            pd[3] = half4(hv[12], hv[13], hv[14], hv[15]);
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         #pragma clang loop unroll(full)
@@ -504,7 +522,6 @@ kernel void qwen35_attn_prefill_mpp(
                 o_acc[i] *= alpha_tg[uint(idx[1])];
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
         auto tV = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
             vbase + ulong(tb) * kv_dim, dextents<int32_t, 2>(256, BK),
             metal::array<int32_t, 2>{1, int(kv_dim)});

@@ -828,6 +828,62 @@ kernel void gdn_conv_silu_q35(
     }
 }
 
+// 8b. W2 H7: M-parallel causal conv1d k=4 + SiLU for prefill (snap_mode == 0, M >= 8).
+// The conv state carry is a pure 4-tap FIR over qkv rows (m-3..m), so outputs are
+// independent across m: grid = (ceil(conv_dim/256), ceil(M/4)), 256 threads, each thread
+// computes 4 consecutive tokens for one channel (7 input loads, 1 weight load) with the
+// exact same float expression order `s0*w0 + s1*w1 + s2*w2 + x*w3` and `y/(1+exp(-y))`
+// as gdn_conv_silu_q35 -> bitwise identical outputs + carryover pool. The last block
+// writes the carryover pool rows (get_x(M-3..M-1)) bitwise identical to the serial kernel.
+kernel void gdn_conv_silu_par_q35(
+    device const half*  qkv       [[buffer(0)]], // [M, conv_dim]
+    device const float* conv_w    [[buffer(1)]], // [conv_dim, 4]
+    device half*        conv_pool [[buffer(2)]], // [n_slots, 3, conv_dim]
+    device half*        out       [[buffer(3)]], // [M, conv_dim]
+    constant uint4&     p         [[buffer(4)]], // .x=M, .y=conv_dim, .z=snap, .w=s_in
+    constant uint4&     s_out     [[buffer(5)]], // output slot for carryover (snap==0)
+    uint2               tgid      [[threadgroup_position_in_grid]],
+    uint                tid       [[thread_index_in_threadgroup]]
+) {
+    const uint M = p.x, C = p.y;
+    const uint c = tgid.x * 256u + tid;
+    const uint m0 = tgid.y * 4u;
+    if (c >= C || m0 >= M) return;
+    const ulong slot_stride = 3ul * ulong(C);
+    device const half* ci = conv_pool + ulong(p.w) * slot_stride;
+    const float w0 = conv_w[ulong(c) * 4u + 0u];
+    const float w1 = conv_w[ulong(c) * 4u + 1u];
+    const float w2 = conv_w[ulong(c) * 4u + 2u];
+    const float w3 = conv_w[ulong(c) * 4u + 3u];
+    // x for rows m0-3 .. m0+3 (rows < 0 come from pool slot rows 0..2; rows >= M unused)
+    half xh[7];
+    #pragma clang loop unroll(full)
+    for (int k = 0; k < 7; ++k) {
+        const int mi = int(m0) - 3 + k;
+        if (mi < 0) xh[k] = ci[uint(3 + mi) * C + c];
+        else if (uint(mi) < M) xh[k] = qkv[ulong(mi) * C + c];
+        else xh[k] = half(0.0h);
+    }
+    #pragma clang loop unroll(full)
+    for (uint j = 0u; j < 4u; ++j) {
+        if (m0 + j >= M) break;
+        const float s0 = float(xh[j]), s1 = float(xh[j + 1u]), s2 = float(xh[j + 2u]), x = float(xh[j + 3u]);
+        const float y = s0 * w0 + s1 * w1 + s2 * w2 + x * w3;
+        out[ulong(m0 + j) * C + c] = half(y / (1.0f + exp(-y)));
+    }
+    if (m0 + 4u >= M) {
+        device half* co = conv_pool + ulong(s_out[0]) * slot_stride;
+        #pragma clang loop unroll(full)
+        for (int k = 0; k < 3; ++k) {
+            const int idx = int(M) - 3 + k;
+            half v;
+            if (idx < 0) v = ci[uint(3 + idx) * C + c];
+            else v = qkv[ulong(idx) * C + c];
+            co[uint(k) * C + c] = v;
+        }
+    }
+}
+
 // 9. Fused Gated DeltaNet recurrent step + L2 normalize_qk + RMSNormGated(y, z)
 //    grid = (nv, 1, 1), tg = (256, 1, 1) (8 SG x 32 lanes; lane holds float4 of dk=128)
 kernel void gdn_recurrent_norm_q35(

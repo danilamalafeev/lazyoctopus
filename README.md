@@ -99,7 +99,7 @@ python3 scripts/convert_bonsai2_mtp.py --mtp-file <hf-snapshot>/mtp/mtp-v2-head.
 ### Key CLI Flags
 
 ```bash
-# Chunked prefill: default auto C=512 for M>512 multiples of 256; --prefill-chunk 0 disables
+# Chunked prefill: default auto C=1024 for M>1024 multiples of 256; --prefill-chunk 0 disables
 ./build/bonsai2_llm --model models/bonsai-2.5-27b.bq35 --prompt-ids "760,6511,314,9338,369" --max-new 64 --prefill-chunk 512
 
 # Force FP16 OTF MPP prefill (verification / fallback; default is OTF W8A8)
@@ -144,7 +144,7 @@ flowchart LR
 ```
 
 - **Single-layout OTF W8A8 / FP16 MPP:** LOCT v2 and BQ35 store only `2bit_g128` (`2.1 bpw`) and unpack on-the-fly into a `16 KB` `threadgroup` tile (`<= 32 KB` cap) for Metal 4.x `mpp::tensor_ops::matmul2d` — zero duplicate weights. W8A8 is default for `M ≥ 8` (per-row W INT8 scale + dynamic per-row X INT8 quantization); `--prefill-fp16` selects FP16 half tiles. Prefill: **`pp512 671.30`**, **`pp2048 646.37`**, **`pp4096 605.58`**, **`pp8192 536.98 tok/s`**.
-- **`C=512` chunked prefill (`--prefill-chunk C`):** global position offset, seamless GDN conv/SSM carryover, per-chunk final norm (`C=512` default for `M>512` multiples of 256; `0` disables). Scratchpad buffers shrink **`1001 → 125 MB`**; `pp4096` **`321.6 → 441.6 tok/s`** before W8A8 (`1.37×`); `pp8192` **`15.27 s / 536.7 tok/s`**; peak RSS **`7.09 GB` Base / `7.94 GB` MTP at 8K**; exact parity.
+- **`C=512` chunked prefill (`--prefill-chunk C`):** global position offset, seamless GDN conv/SSM carryover, per-chunk final norm (`C=1024` default for `M>1024` multiples of 256; `0` disables). Scratchpad buffers shrink **`1001 → 125 MB`**; `pp4096` **`321.6 → 441.6 tok/s`** before W8A8 (`1.37×`); `pp8192` **`15.27 s / 536.7 tok/s`**; peak RSS **`7.09 GB` Base / `7.94 GB` MTP at 8K**; exact parity.
 - **16-way batched Split-KV Flash-Decoding `M=1..4`:** shared K/V rows, causal offset, `part [M, nh, 16, 260]`, for long-context decode and Adaptive MTP at `pos ≥ 256` (`long_mtp 53.1 → 59.0 tok/s`, `1.111×`; `2.78–3.95×` attention at `pos=1024` in `ternary_llm`).
 - **1-barrier FWHT+NOSX & zero-copy GDN rollback:** each 32-thread SIMD group owns one 128-element `g128` group and emits its exact sum via `simd_sum` — the 248k `lm_head` (`338 MB`) hits **`1.20 ms` (`281 GB/s` = `97.3%` of DRAM ceiling)**. GDN conv/SSM state lives in a slot-indexed `(K+2)` pool; committing any accepted prefix `0..K` is one integer index swap over the 151 MB FP32 SSM state (zero bytes copied).
 - **Tail-only MTP prefill:** one `qwen35_attn_kv_prolog` for all K/V rows + tail-pair attention / `o_proj` / FFN, removing the first-verify launch stall: `pos4096` MTP Wall **`49.7 → 53.3 tok/s`** (`+7.2%`, `1.072×`), TTFT **`−1.33 s`** (`14.38 → 13.05 s`), GPU flat, exact parity.
