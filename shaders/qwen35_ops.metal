@@ -2096,7 +2096,139 @@ kernel void qwen35_split_kv_stage1_b4(
     q35_split_kv_stage1_batched_impl<4>(q_rot, K_cache, V_cache, part, p, tgid, lane, sgid, sg_m, sg_l, sg_acc);
 }
 
-kernel void qwen35_split_kv_reduce(
+// 17b. H8: head-group Split-KV stage1 — one TG per (kv_h, split) with kv_group warps;
+//      each warp owns one query head and scans the SAME token range, so the nkv-grouped
+//      heads share K/V rows through the core's L1 (6x less L2/DRAM traffic on 27B).
+//      Each warp writes its own partial[s] directly (no intra-TG combine): reduce over nsplits.
+template <uint MT>
+static void q35_split_kv_stage1_mh_impl(
+    device const half*      q_rot,
+    device const half*      K_cache,
+    device const half*      V_cache,
+    device float*           part,
+    constant Q35AttnParams& p,
+    uint nsplits,
+    uint3 tgid, uint lane, uint sgid
+) {
+    const uint kv_h = tgid.x, split_id = tgid.y;
+    const uint kv_group = p.nh / p.nkv;
+    if (kv_h >= p.nkv || p.hd != 256u || p.M != MT || kv_group != 6u || split_id >= nsplits) return;
+    const uint h = kv_h * 6u + sgid;
+    uint seqm[MT];
+    #pragma clang loop unroll(full)
+    for (uint mm = 0u; mm < MT; ++mm)
+        seqm[mm] = (p.max_seq > 0u) ? min(p.pos + mm + 1u, p.max_seq) : 0u;
+    const uint seq_max = seqm[MT - 1u];
+    const uint chunk = (seq_max + nsplits - 1u) / nsplits;
+    const uint t_start = split_id * chunk;
+    const uint t_end = min(seq_max, t_start + chunk);
+    if (t_start >= t_end) {
+        if (lane == 0u) {
+            #pragma clang loop unroll(full)
+            for (uint mm = 0u; mm < MT; ++mm) {
+                device float* op = part + ((ulong(mm) * p.nh + ulong(h)) * ulong(nsplits) + ulong(split_id)) * 260u;
+                op[256u] = -INFINITY; op[257u] = 0.0f;
+            }
+        }
+        return;
+    }
+    const uint kv_dim = p.nkv * 256u;
+    const float scale_log2e = p.scale * 1.4426950408889634f;
+    float4 q0[MT], q1[MT];
+    #pragma clang loop unroll(full)
+    for (uint mm = 0u; mm < MT; ++mm) {
+        device const half4* qr4 = reinterpret_cast<device const half4*>(
+            q_rot + (ulong(mm) * p.nh + ulong(h)) * 256u);
+        q0[mm] = float4(qr4[lane]) * scale_log2e;
+        q1[mm] = float4(qr4[32u + lane]) * scale_log2e;
+    }
+    device const half* kb = K_cache + ulong(kv_h) * 256u;
+    device const half* vb = V_cache + ulong(kv_h) * 256u;
+    float4 a0[MT], a1[MT];
+    float mi[MT], li[MT];
+    #pragma clang loop unroll(full)
+    for (uint mm = 0u; mm < MT; ++mm) {
+        a0[mm] = 0.0f; a1[mm] = 0.0f; mi[mm] = -INFINITY; li[mm] = 0.0f;
+    }
+    for (uint t = t_start; t < t_end; ++t) {
+        device const half4* k4 = reinterpret_cast<device const half4*>(kb + ulong(t) * kv_dim);
+        device const half4* v4 = reinterpret_cast<device const half4*>(vb + ulong(t) * kv_dim);
+        const float4 k0 = float4(k4[lane]), k1 = float4(k4[32u + lane]);
+        const float4 v0 = float4(v4[lane]), v1 = float4(v4[32u + lane]);
+        #pragma clang loop unroll(full)
+        for (uint mm = 0u; mm < MT; ++mm) {
+            if (t < seqm[mm]) {
+                const float score = simd_sum(dot(q0[mm], k0) + dot(q1[mm], k1));
+                const float mn = max(mi[mm], score);
+                const float al = (li[mm] == 0.0f) ? 0.0f : exp2(mi[mm] - mn);
+                const float pv = exp2(score - mn);
+                li[mm] = li[mm] * al + pv; mi[mm] = mn;
+                a0[mm] = a0[mm] * al + pv * v0; a1[mm] = a1[mm] * al + pv * v1;
+            }
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (uint mm = 0u; mm < MT; ++mm) {
+        device float* out_p = part + ((ulong(mm) * p.nh + ulong(h)) * ulong(nsplits) + ulong(split_id)) * 260u;
+        device float4* op4 = reinterpret_cast<device float4*>(out_p);
+        op4[lane] = a0[mm];
+        op4[32u + lane] = a1[mm];
+        if (lane == 0u) { out_p[256u] = mi[mm]; out_p[257u] = li[mm]; }
+    }
+}
+
+#define Q35_DEF_SPLIT_MH(MT, NAME) \
+kernel void NAME( \
+    device const half* q_rot [[buffer(0)]], device const half* K_cache [[buffer(1)]], \
+    device const half* V_cache [[buffer(2)]], device float* part [[buffer(3)]], \
+    constant Q35AttnParams& p [[buffer(4)]], constant uint& nsplits [[buffer(5)]], \
+    uint3 tgid [[threadgroup_position_in_grid]], \
+    uint lane [[thread_index_in_simdgroup]], uint sgid [[simdgroup_index_in_threadgroup]] \
+) { \
+    q35_split_kv_stage1_mh_impl<MT>(q_rot, K_cache, V_cache, part, p, nsplits, tgid, lane, sgid); \
+}
+
+Q35_DEF_SPLIT_MH(1, qwen35_split_kv_stage1_mh1)
+Q35_DEF_SPLIT_MH(2, qwen35_split_kv_stage1_mh2)
+Q35_DEF_SPLIT_MH(3, qwen35_split_kv_stage1_mh3)
+Q35_DEF_SPLIT_MH(4, qwen35_split_kv_stage1_mh4)
+
+// Static-S variant (S=32) fully unrolled: issues all split header/partial loads with ILP
+// so the 24-warp reduce kernel is not serialized by global-load latency.
+template <uint S>
+static void q35_split_kv_reduce_static_impl(
+    device const float* part,
+    device const half*  QKV,
+    device half*        O,
+    constant uint& nh, constant uint& M, constant uint& stride,
+    uint2 tgid, uint lane
+) {
+    const uint h = tgid.x, mq = tgid.y;
+    if (h >= nh || mq >= M) return;
+    device const float* p_h = part + (ulong(mq) * nh + ulong(h)) * (S * 260u);
+    float sm[S], sl[S], gm = -INFINITY;
+    #pragma clang loop unroll(full)
+    for (uint s = 0u; s < S; ++s) {
+        sm[s] = p_h[s * 260u + 256u]; sl[s] = p_h[s * 260u + 257u]; gm = max(gm, sm[s]);
+    }
+    float gl = 0.0f; float4 o0 = 0.0f, o1 = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint s = 0u; s < S; ++s) {
+        const float ws = (sl[s] > 0.0f) ? exp2(sm[s] - gm) : 0.0f;
+        if (ws > 0.0f) {
+            gl += ws * sl[s];
+            device const float4* sp4 = reinterpret_cast<device const float4*>(p_h + s * 260u);
+            o0 += ws * sp4[lane]; o1 += ws * sp4[32u + lane];
+        }
+    }
+    const float il = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
+    device const half4* g4 = reinterpret_cast<device const half4*>(QKV + ulong(mq) * stride + ulong(h) * 512u + 256u);
+    device half4* oh = reinterpret_cast<device half4*>(O + (ulong(mq) * nh + ulong(h)) * 256u);
+    oh[lane]       = half4((o0 * il) / (1.0f + exp(-float4(g4[lane]))));
+    oh[32u + lane] = half4((o1 * il) / (1.0f + exp(-float4(g4[32u + lane]))));
+}
+
+kernel void qwen35_split_kv_reduce_s32(
     device const float* part [[buffer(0)]],
     device const half*  QKV  [[buffer(1)]],
     device half*        O    [[buffer(2)]],
@@ -2105,20 +2237,30 @@ kernel void qwen35_split_kv_reduce(
     constant uint&      stride [[buffer(5)]],
     uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]
 ) {
+    q35_split_kv_reduce_static_impl<32>(part, QKV, O, nh, M, stride, tgid, lane);
+}
+
+kernel void qwen35_split_kv_reduce(
+    device const float* part [[buffer(0)]],
+    device const half*  QKV  [[buffer(1)]],
+    device half*        O    [[buffer(2)]],
+    constant uint&      nh   [[buffer(3)]],
+    constant uint&      M    [[buffer(4)]],
+    constant uint&      stride [[buffer(5)]],
+    constant uint&      nsplits [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]
+) {
     const uint h = tgid.x, mq = tgid.y;
-    if (h >= nh || mq >= M) return;
-    device const float* p_h = part + (ulong(mq) * nh + ulong(h)) * (16u * 260u);
-    float sm[16], sl[16], gm = -INFINITY;
-    #pragma clang loop unroll(full)
-    for (uint s = 0u; s < 16u; ++s) {
-        sm[s] = p_h[s * 260u + 256u]; sl[s] = p_h[s * 260u + 257u]; gm = max(gm, sm[s]);
-    }
+    if (h >= nh || mq >= M || nsplits == 0u) return;
+    device const float* p_h = part + (ulong(mq) * nh + ulong(h)) * (ulong(nsplits) * 260u);
+    float gm = -INFINITY;
+    for (uint s = 0u; s < nsplits; ++s) gm = max(gm, p_h[s * 260u + 256u]);
     float gl = 0.0f; float4 o0 = 0.0f, o1 = 0.0f;
-    #pragma clang loop unroll(full)
-    for (uint s = 0u; s < 16u; ++s) {
-        const float ws = (sl[s] > 0.0f) ? exp2(sm[s] - gm) : 0.0f;
+    for (uint s = 0u; s < nsplits; ++s) {
+        const float sm = p_h[s * 260u + 256u], sl = p_h[s * 260u + 257u];
+        const float ws = (sl > 0.0f) ? exp2(sm - gm) : 0.0f;
         if (ws > 0.0f) {
-            gl += ws * sl[s];
+            gl += ws * sl;
             device const float4* sp4 = reinterpret_cast<device const float4*>(p_h + s * 260u);
             o0 += ws * sp4[lane]; o1 += ws * sp4[32u + lane];
         }

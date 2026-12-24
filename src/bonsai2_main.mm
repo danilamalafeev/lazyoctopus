@@ -159,6 +159,7 @@ struct Q35Psos {
     id<MTLComputePipelineState> lm, lm_arg, arg_red, lm_top2, top2_red, lm2, lm3, lm4, arg_red_mt, q4, q4_m2, cat2;
     id<MTLComputePipelineState> gdn_conv, gdn_conv_par, gdn_rec, full_attn, attn_kv, attn_prefill, attn_prefill16;
     id<MTLComputePipelineState> attn_prep, split_stage1, split_stage1_b2, split_stage1_b3, split_stage1_b4, split_reduce;
+    id<MTLComputePipelineState> split_mh1, split_mh2, split_mh3, split_mh4, split_reduce32;
     id<MTLComputePipelineState> q2_mpp32, q2_mpp64, q2_mpp128, q2_mpp128_256, q2_mpp256_256, q2_mpp256;
     id<MTLComputePipelineState> q2_quant, q2_int8_mpp;
     id<MTLComputePipelineState> attn_qrot_pre, attn_prefill_mpp;
@@ -355,6 +356,9 @@ static void enc_norm(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MTLBu
     enc_norm_off(e, ps, y, 0, r, 0, w, out, 0, M, D, eps);
 }
 
+// H8: split count for head-group Split-KV stage1 (adaptive by context length).
+static inline uint32_t q35_split_n(uint32_t pos) { (void)pos; return 32u; }
+
 static void enc_q35_attn(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, const Bq35Header& hdr,
                          const Q35Layer& ly, id<MTLBuffer> qkv, id<MTLBuffer> attn_out,
                          uint32_t M, uint32_t pos, uint32_t max_seq,
@@ -409,23 +413,40 @@ static void enc_q35_attn(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, cons
         [e setBytes:&ap length:sizeof(ap) atIndex:6];
         [e dispatchThreadgroups:MTLSizeMake(hdr.nh, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-        [e setComputePipelineState:(M == 1u) ? ps.split_stage1
-                              : (M == 2u) ? ps.split_stage1_b2
-                              : (M == 3u) ? ps.split_stage1_b3 : ps.split_stage1_b4];
-        [e setBuffer:q_rot offset:0 atIndex:0];
-        [e setBuffer:ly.k_cache offset:0 atIndex:1]; [e setBuffer:ly.v_cache offset:0 atIndex:2];
-        [e setBuffer:part offset:0 atIndex:3];
-        [e setBytes:&ap length:sizeof(ap) atIndex:4];
-        [e dispatchThreadgroups:MTLSizeMake(hdr.nh, 16, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        const bool use_mh = (hdr.nh == 6u * hdr.nkv && ps.split_mh1 != nil);
+        const uint32_t nsplits = use_mh ? q35_split_n(pos) : 16u;
+        if (use_mh) {
+            [e setComputePipelineState:(M == 1u) ? ps.split_mh1
+                                  : (M == 2u) ? ps.split_mh2
+                                  : (M == 3u) ? ps.split_mh3 : ps.split_mh4];
+            [e setBuffer:q_rot offset:0 atIndex:0];
+            [e setBuffer:ly.k_cache offset:0 atIndex:1]; [e setBuffer:ly.v_cache offset:0 atIndex:2];
+            [e setBuffer:part offset:0 atIndex:3];
+            [e setBytes:&ap length:sizeof(ap) atIndex:4];
+            const uint32_t ns = nsplits;
+            [e setBytes:&ns length:sizeof(ns) atIndex:5];
+            [e dispatchThreadgroups:MTLSizeMake(hdr.nkv, nsplits, 1) threadsPerThreadgroup:MTLSizeMake(192, 1, 1)];
+        } else {
+            [e setComputePipelineState:(M == 1u) ? ps.split_stage1
+                                  : (M == 2u) ? ps.split_stage1_b2
+                                  : (M == 3u) ? ps.split_stage1_b3 : ps.split_stage1_b4];
+            [e setBuffer:q_rot offset:0 atIndex:0];
+            [e setBuffer:ly.k_cache offset:0 atIndex:1]; [e setBuffer:ly.v_cache offset:0 atIndex:2];
+            [e setBuffer:part offset:0 atIndex:3];
+            [e setBytes:&ap length:sizeof(ap) atIndex:4];
+            [e dispatchThreadgroups:MTLSizeMake(hdr.nh, 16, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
 
-        [e setComputePipelineState:ps.split_reduce];
+        const bool red32 = (nsplits == 32u && ps.split_reduce32 != nil);
+        [e setComputePipelineState:red32 ? ps.split_reduce32 : ps.split_reduce];
         [e setBuffer:part offset:0 atIndex:0];
         [e setBuffer:qkv offset:0 atIndex:1];
         [e setBuffer:attn_out offset:0 atIndex:2];
-        const uint32_t nh = hdr.nh, mv = M, stride = qkv_stride;
+        const uint32_t nh = hdr.nh, mv = M, stride = qkv_stride, ns_r = nsplits;
         [e setBytes:&nh length:sizeof(nh) atIndex:3];
         [e setBytes:&mv length:sizeof(mv) atIndex:4];
         [e setBytes:&stride length:sizeof(stride) atIndex:5];
+        if (!red32) [e setBytes:&ns_r length:sizeof(ns_r) atIndex:6];
         [e dispatchThreadgroups:MTLSizeMake(hdr.nh, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         return;
     }
@@ -1080,6 +1101,11 @@ int main(int argc, char** argv) { @autoreleasepool {
             make_pso(dev, lib, "qwen35_split_kv_stage1_b3"),
             make_pso(dev, lib, "qwen35_split_kv_stage1_b4"),
             make_pso(dev, lib, "qwen35_split_kv_reduce"),
+            make_pso(dev, lib, "qwen35_split_kv_stage1_mh1"),
+            make_pso(dev, lib, "qwen35_split_kv_stage1_mh2"),
+            make_pso(dev, lib, "qwen35_split_kv_stage1_mh3"),
+            make_pso(dev, lib, "qwen35_split_kv_stage1_mh4"),
+            make_pso(dev, lib, "qwen35_split_kv_reduce_s32"),
             nil, nil, nil, nil, nil, nil, nil, nil,
             make_pso(dev, lib, "qwen35_attn_qrot_prefill"), nil,
             make_pso(dev, lib, "gemv_2bit_g128_q35_xs_m4"),
@@ -1220,7 +1246,7 @@ int main(int argc, char** argv) { @autoreleasepool {
         id<MTLBuffer> gu_buf = mk(std::size_t(work_m) * 2u * Dff * 2), act_buf = mk(std::size_t(work_m) * Dff * 2);
         id<MTLBuffer> logits = mk(std::size_t(V) * 4), out_tok = mk(32);
         id<MTLBuffer> attn_qrot = mk(std::size_t(std::max<uint32_t>(work_m + 32u, 4u)) * hdr.nh * hdr.hd * 2);
-        id<MTLBuffer> attn_part = mk(std::size_t(4u) * hdr.nh * 16u * 260u * 4);
+        id<MTLBuffer> attn_part = mk(std::size_t(4u) * hdr.nh * 32u * 260u * 4);
         const uint32_t lm_tgs = (V + 7u) / 8u;
         const uint32_t lm_mt_mult = mtp_path.empty() ? 1u : (max_k + 1u);
         id<MTLBuffer> tg_v = mk(std::size_t(lm_mt_mult) * lm_tgs * 4);
@@ -1774,25 +1800,42 @@ int main(int argc, char** argv) { @autoreleasepool {
                         [e setBytes:&ap length:sizeof(ap) atIndex:6];
                         [e dispatchThreadgroups:MTLSizeMake(hdr.nh, M_p, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     });
-                    id<MTLComputePipelineState> sp = (M_p == 1u) ? ps.split_stage1
-                        : (M_p == 2u) ? ps.split_stage1_b2 : (M_p == 3u) ? ps.split_stage1_b3 : ps.split_stage1_b4;
+                    const bool use_mh = (hdr.nh == 6u * hdr.nkv && ps.split_mh1 != nil);
+                    const uint32_t nsplits = use_mh ? q35_split_n(pos_p) : 16u;
                     prof.op("Attn.splitkv_s1_m" + std::to_string(M_p), 0u, attn_fl, [&](id<MTLComputeCommandEncoder> e) {
-                        [e setComputePipelineState:sp];
-                        [e setBuffer:attn_qrot offset:0 atIndex:0];
-                        [e setBuffer:ly.k_cache offset:0 atIndex:1]; [e setBuffer:ly.v_cache offset:0 atIndex:2];
-                        [e setBuffer:attn_part offset:0 atIndex:3];
-                        [e setBytes:&ap length:sizeof(ap) atIndex:4];
-                        [e dispatchThreadgroups:MTLSizeMake(hdr.nh, 16, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        if (use_mh) {
+                            id<MTLComputePipelineState> sp = (M_p == 1u) ? ps.split_mh1
+                                : (M_p == 2u) ? ps.split_mh2 : (M_p == 3u) ? ps.split_mh3 : ps.split_mh4;
+                            [e setComputePipelineState:sp];
+                            [e setBuffer:attn_qrot offset:0 atIndex:0];
+                            [e setBuffer:ly.k_cache offset:0 atIndex:1]; [e setBuffer:ly.v_cache offset:0 atIndex:2];
+                            [e setBuffer:attn_part offset:0 atIndex:3];
+                            [e setBytes:&ap length:sizeof(ap) atIndex:4];
+                            const uint32_t ns = nsplits;
+                            [e setBytes:&ns length:sizeof(ns) atIndex:5];
+                            [e dispatchThreadgroups:MTLSizeMake(hdr.nkv, nsplits, 1) threadsPerThreadgroup:MTLSizeMake(192, 1, 1)];
+                        } else {
+                            id<MTLComputePipelineState> sp = (M_p == 1u) ? ps.split_stage1
+                                : (M_p == 2u) ? ps.split_stage1_b2 : (M_p == 3u) ? ps.split_stage1_b3 : ps.split_stage1_b4;
+                            [e setComputePipelineState:sp];
+                            [e setBuffer:attn_qrot offset:0 atIndex:0];
+                            [e setBuffer:ly.k_cache offset:0 atIndex:1]; [e setBuffer:ly.v_cache offset:0 atIndex:2];
+                            [e setBuffer:attn_part offset:0 atIndex:3];
+                            [e setBytes:&ap length:sizeof(ap) atIndex:4];
+                            [e dispatchThreadgroups:MTLSizeMake(hdr.nh, 16, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        }
                     });
                     prof.op("Attn.splitkv_reduce", 0u, 0u, [&](id<MTLComputeCommandEncoder> e) {
-                        [e setComputePipelineState:ps.split_reduce];
+                        const bool red32 = (nsplits == 32u && ps.split_reduce32 != nil);
+                        [e setComputePipelineState:red32 ? ps.split_reduce32 : ps.split_reduce];
                         [e setBuffer:attn_part offset:0 atIndex:0];
                         [e setBuffer:qkv_buf offset:0 atIndex:1];
                         [e setBuffer:attn_out offset:0 atIndex:2];
-                        const uint32_t nh = hdr.nh, mv = M_p, stride = qkv_stride;
+                        const uint32_t nh = hdr.nh, mv = M_p, stride = qkv_stride, ns_r = nsplits;
                         [e setBytes:&nh length:sizeof(nh) atIndex:3];
                         [e setBytes:&mv length:sizeof(mv) atIndex:4];
                         [e setBytes:&stride length:sizeof(stride) atIndex:5];
+                        if (!red32) [e setBytes:&ns_r length:sizeof(ns_r) atIndex:6];
                         [e dispatchThreadgroups:MTLSizeMake(hdr.nh, M_p, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
                     });
                     return;
