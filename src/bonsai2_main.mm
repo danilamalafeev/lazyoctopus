@@ -133,6 +133,7 @@ struct Q35Psos {
     id<MTLComputePipelineState> fwht, rms, fused_add_rms, dense_mv, swiglu, embed, q2_m1, q2_m2, q2_m3, q2_m4;
     id<MTLComputePipelineState> lm, lm_arg, arg_red, lm_top2, top2_red, lm2, lm3, lm4, arg_red_mt, q4, q4_m2, cat2;
     id<MTLComputePipelineState> gdn_conv, gdn_rec, full_attn, attn_kv, attn_prefill;
+    id<MTLComputePipelineState> attn_prep, split_stage1, split_reduce;
     id<MTLComputePipelineState> q2_mpp32, q2_mpp64, q2_mpp128;
 };
 
@@ -211,8 +212,8 @@ static void enc_norm(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MTLBu
 
 static void enc_q35_attn(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, const Bq35Header& hdr,
                          const Q35Layer& ly, id<MTLBuffer> qkv, id<MTLBuffer> attn_out,
-                         uint32_t M, uint32_t pos, uint32_t max_seq) {
-    [e setComputePipelineState:ps.full_attn];
+                         uint32_t M, uint32_t pos, uint32_t max_seq,
+                         id<MTLBuffer> q_rot, id<MTLBuffer> part) {
     const uint32_t qkv_stride = hdr.nh * 512u + 2u * hdr.nkv * 256u;
     const uint32_t o_stride   = hdr.nh * 256u;
     if (M >= 8u) {
@@ -233,6 +234,34 @@ static void enc_q35_attn(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, cons
         [e dispatchThreadgroups:MTLSizeMake(hdr.nh, (M + 3u) / 4u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         return;
     }
+    if (M == 1u && hdr.hd == 256u && hdr.nkv > 0u && pos >= 256u) {
+        Q35AttnParams ap{1u, hdr.nh, hdr.nkv, hdr.hd, hdr.rotary_dim, pos, max_seq, 0u,
+                         hdr.eps, hdr.rope_theta, 1.0f / std::sqrt(float(hdr.hd)), 0.0f};
+        [e setComputePipelineState:ps.attn_prep];
+        [e setBuffer:qkv offset:0 atIndex:0];
+        [e setBuffer:ly.k_cache offset:0 atIndex:1]; [e setBuffer:ly.v_cache offset:0 atIndex:2];
+        [e setBuffer:q_rot offset:0 atIndex:3];
+        [e setBuffer:ly.q_norm offset:0 atIndex:4]; [e setBuffer:ly.k_norm offset:0 atIndex:5];
+        [e setBytes:&ap length:sizeof(ap) atIndex:6];
+        [e dispatchThreadgroups:MTLSizeMake(hdr.nh, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        [e setComputePipelineState:ps.split_stage1];
+        [e setBuffer:q_rot offset:0 atIndex:0];
+        [e setBuffer:ly.k_cache offset:0 atIndex:1]; [e setBuffer:ly.v_cache offset:0 atIndex:2];
+        [e setBuffer:part offset:0 atIndex:3];
+        [e setBytes:&ap length:sizeof(ap) atIndex:4];
+        [e dispatchThreadgroups:MTLSizeMake(hdr.nh, 16, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        [e setComputePipelineState:ps.split_reduce];
+        [e setBuffer:part offset:0 atIndex:0];
+        [e setBuffer:qkv offset:0 atIndex:1];
+        [e setBuffer:attn_out offset:0 atIndex:2];
+        const uint32_t nh = hdr.nh;
+        [e setBytes:&nh length:sizeof(nh) atIndex:3];
+        [e dispatchThreadgroups:MTLSizeMake(hdr.nh, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        return;
+    }
+    [e setComputePipelineState:ps.full_attn];
     for (uint32_t m = 0; m < M; ++m) {
         Q35AttnParams ap{1u, hdr.nh, hdr.nkv, hdr.hd, hdr.rotary_dim, pos + m, max_seq, 0u,
                          hdr.eps, hdr.rope_theta, 1.0f / std::sqrt(float(hdr.hd)), 0.0f};
@@ -301,6 +330,9 @@ int main(int argc, char** argv) { @autoreleasepool {
             make_pso(dev, lib, "gdn_conv_silu_q35"), make_pso(dev, lib, "gdn_recurrent_norm_q35"),
             make_pso(dev, lib, "qwen35_full_attn"),
             make_pso(dev, lib, "qwen35_attn_kv_prolog"), make_pso(dev, lib, "qwen35_full_attn_prefill"),
+            make_pso(dev, lib, "qwen35_attn_prep_m1"),
+            make_pso(dev, lib, "qwen35_split_kv_stage1"),
+            make_pso(dev, lib, "qwen35_split_kv_reduce"),
             nil, nil, nil,
         };
         {
@@ -384,6 +416,8 @@ int main(int argc, char** argv) { @autoreleasepool {
         id<MTLBuffer> attn_out = mk(std::size_t(max_m) * std::max(vd, hdr.nh * hdr.hd) * 2), proj_out = mk(std::size_t(max_m) * D * 2);
         id<MTLBuffer> gu_buf = mk(std::size_t(max_m) * 2u * Dff * 2), act_buf = mk(std::size_t(max_m) * Dff * 2);
         id<MTLBuffer> logits = mk(std::size_t(V) * 4), out_tok = mk(32);
+        id<MTLBuffer> attn_qrot = mk(std::size_t(hdr.nh) * hdr.hd * 2);
+        id<MTLBuffer> attn_part = mk(std::size_t(hdr.nh) * 16u * 260u * 4);
         const uint32_t lm_tgs = (V + 7u) / 8u;
         const uint32_t lm_mt_mult = mtp_path.empty() ? 1u : (max_k + 1u);
         id<MTLBuffer> tg_v = mk(std::size_t(lm_mt_mult) * lm_tgs * 4);
@@ -446,7 +480,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                 } else {
                     enc_fwht(e, ps, norm_buf, ly.qkv_signs, rot_buf, gs_buf, M, D, hdr.had_block, 0u);
                     enc_q2(e, ps, rot_buf, gs_buf, ly.qkv_proj, qkv_buf, M);
-                    enc_q35_attn(e, ps, hdr, ly, qkv_buf, attn_out, M, pos, max_seq);
+                    enc_q35_attn(e, ps, hdr, ly, qkv_buf, attn_out, M, pos, max_seq, attn_qrot, attn_part);
                     enc_fwht(e, ps, attn_out, ly.o_signs, rot_buf, gs_buf, M, hdr.nh * hdr.hd, hdr.had_block, 0u);
                     enc_q2(e, ps, rot_buf, gs_buf, ly.o_proj, proj_out, M);
                 }
