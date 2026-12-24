@@ -146,6 +146,7 @@ struct Q35Psos {
     id<MTLComputePipelineState> gdn_conv, gdn_rec, full_attn, attn_kv, attn_prefill;
     id<MTLComputePipelineState> attn_prep, split_stage1, split_reduce;
     id<MTLComputePipelineState> q2_mpp32, q2_mpp64, q2_mpp128;
+    id<MTLComputePipelineState> q2_mpp128_256, q2_mpp256_256;
 };
 
 static id<MTLComputePipelineState> make_pso(id<MTLDevice> dev, id<MTLLibrary> lib, const char* nm) {
@@ -175,6 +176,15 @@ static void enc_q2(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MTLBuff
         const bool use128 = use64 && (M > 96u) && ps.q2_mpp128 != nil;
         const uint32_t bm = use128 ? 128u : (use64 ? 64u : 32u);
         id<MTLComputePipelineState> mpp_ps = use128 ? ps.q2_mpp128 : (use64 ? ps.q2_mpp64 : ps.q2_mpp32);
+        if ((ng & 1u) == 0u && use128 && ps.q2_mpp256_256 != nil && (M % 256u) == 0u) {
+            Q35LinearParams lp256{M, pr.N, pr.K, ng};
+            [e setComputePipelineState:ps.q2_mpp256_256];
+            [e setBuffer:x offset:0 atIndex:0]; [e setBuffer:pr.w offset:0 atIndex:1];
+            [e setBuffer:pr.s offset:0 atIndex:2]; [e setBuffer:y offset:0 atIndex:3];
+            [e setBytes:&lp256 length:sizeof(lp256) atIndex:4];
+            [e dispatchThreadgroups:MTLSizeMake((pr.N + 31u) / 32u, (M + 255u) / 256u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            return;
+        }
         Q35LinearParams lp{M, pr.N, pr.K, ng};
         [e setComputePipelineState:mpp_ps];
         [e setBuffer:x offset:0 atIndex:0]; [e setBuffer:pr.w offset:0 atIndex:1];
@@ -794,6 +804,8 @@ int main(int argc, char** argv) { @autoreleasepool {
                     ps.q2_mpp32 = make_pso(dev, mlib, "q35_g128_mpp_bm32");
                     ps.q2_mpp64 = make_pso(dev, mlib, "q35_g128_mpp_bm64");
                     ps.q2_mpp128 = make_pso(dev, mlib, "q35_g128_mpp_bm128");
+                    ps.q2_mpp128_256 = make_pso(dev, mlib, "q35_g128_mpp_bm128_bk256");
+                    ps.q2_mpp256_256 = make_pso(dev, mlib, "q35_g128_mpp_bm256_bk256");
                 }
             }
         }
