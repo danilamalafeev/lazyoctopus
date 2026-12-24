@@ -614,6 +614,22 @@ kernel void embed_lookup_2bit_g128_q35(
 
 
 // 6. Group-128 symmetric ternary 2-bit GEMV (specialized zero-branch m1..m4, NOSX + ONEW)
+// W4 exact-parity fix: shared group term helper with reassociation/contraction disabled.
+// Under mathMode fast the MT=1 and MT>1 code paths compiled the group reduction with
+// different half-pair-add / float-reassociation choices, producing 1-ULP differences on
+// rare rows (e.g. gu_proj row 8897 at M=2) that flipped near-tie greedy tokens in MTP
+// verify vs M=1 Base decode. Forcing identical strict-fp arithmetic in one helper makes
+// every M>1 GEMV row bit-identical to the M=1 kernel (verified across all 27B shapes and
+// in-model row0/row1 hidden parity), with no measurable speed loss.
+inline float gemv_g128_group_term(half4 h, float gs, float sg) {
+#pragma clang fp reassociate(off) contract(off)
+    const half sxy = h.x + h.y;
+    const half szw = h.z + h.w;
+    const float raw = float(sxy) + float(szw);
+    const float dotf = raw - gs;
+    return dotf * sg;
+}
+
 template <uint MT>
 inline void gemv_2bit_g128_q35_impl(
     device const half*        X,
@@ -651,7 +667,7 @@ inline void gemv_2bit_g128_q35_impl(
                         }
                     }
                 }
-                acc[0] += ((float(h.x + h.y) + float(h.z + h.w)) - GS[ulong(m_base) * num_g + g]) * sg;
+                acc[0] += gemv_g128_group_term(h, GS[ulong(m_base) * num_g + g], sg);
             } else {
                 half4 h[MT];
                 #pragma clang loop unroll(full)
@@ -676,8 +692,7 @@ inline void gemv_2bit_g128_q35_impl(
                 }
                 #pragma clang loop unroll(full)
                 for (uint m = 0u; m < MT; ++m) {
-                    const half4 qd = h[m];
-                    acc[m] += ((float(qd.x + qd.y) + float(qd.z + qd.w)) - GS[ulong(m_base + m) * num_g + g]) * sg;
+                    acc[m] += gemv_g128_group_term(h[m], GS[ulong(m_base + m) * num_g + g], sg);
                 }
             }
         }
@@ -781,8 +796,7 @@ inline void gemv_2bit_g128_q35_xs_impl(
                     }
                     #pragma clang loop unroll(full)
                     for (uint m = 0u; m < MT; ++m) {
-                        const half4 qd = h[m];
-                        acc[m] += ((float(qd.x + qd.y) + float(qd.z + qd.w)) - GS[m * num_g + g]) * sg;
+                        acc[m] += gemv_g128_group_term(h[m], GS[m * num_g + g], sg);
                     }
                 }
             }
