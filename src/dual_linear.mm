@@ -59,6 +59,8 @@ const char* kernel_kind_name(KernelKind kind) noexcept {
         case KernelKind::GemmInt4Mpp:      return "gemm_int4_mpp";
         case KernelKind::GemmInt8Mpp:      return "gemm_int8_mpp";
         case KernelKind::GemmInt4MppPerCh: return "gemm_int4_mpp_perch";
+        case KernelKind::GemmW8A8MppPerCh: return "gemm_w8a8_mpp_perch";
+        case KernelKind::GemmW4A8MppPerCh: return "gemm_w4a8_mpp_perch";
     }
     return "unknown";
 }
@@ -319,6 +321,9 @@ DualTernaryLinear::DualTernaryLinear(
     w_int4_mpp_buf_    = ctx.allocate_buffer(packed.w_int4_mpp.size(), packed.w_int4_mpp.data());
     w_int8_mpp_buf_    = ctx.allocate_buffer(packed.w_int8_mpp.size(), packed.w_int8_mpp.data());
     scales_prefill_buf_= ctx.allocate_buffer(packed.scales_prefill.size() * sizeof(uint16_t), packed.scales_prefill.data());
+    // Pre-allocate reusable INT8 activation quantization scratch for up to M=1024 (zero hot-path alloc)
+    x_q_buf_           = ctx.allocate_buffer(1024ULL * K_ * sizeof(int8_t));
+    x_scale_buf_       = ctx.allocate_buffer(1024ULL * sizeof(uint16_t));
 }
 
 void DualTernaryLinear::init_fp16_reference(const int8_t* W_trits, const uint16_t* scales_fp16) {
@@ -351,9 +356,11 @@ std::size_t DualTernaryLinear::active_weight_bytes(KernelKind kind, std::size_t 
         case KernelKind::GemvBase243Lut:
         case KernelKind::GemvBase243Tmac:  return (N_ * K_padded_) / 5 + scale_bytes;
         case KernelKind::GemmInt4Mpp:      return (N_ * K_padded_) / 2 + scale_bytes;
-        case KernelKind::GemmInt4MppPerCh: return (N_ * K_padded_) / 2 + N_ * sizeof(uint16_t);
+        case KernelKind::GemmInt4MppPerCh:
+        case KernelKind::GemmW4A8MppPerCh: return (N_ * K_padded_) / 2 + N_ * sizeof(uint16_t);
         case KernelKind::GemmInt8Tiled:
         case KernelKind::GemmInt8Mpp:      return (N_ * K_padded_) + scale_bytes;
+        case KernelKind::GemmW8A8MppPerCh: return (N_ * K_padded_) + N_ * sizeof(uint16_t);
         case KernelKind::GemmFp16Ref:
         case KernelKind::MpsFp16Ref:       return (N_ * K_padded_) * sizeof(uint16_t);
         case KernelKind::AutoRoute:        break;
@@ -440,6 +447,48 @@ void DualTernaryLinear::encode(
             grid   = MTLSizeMake((N_ + 63) / 64, (M + 63) / 64, 1);
             tg     = MTLSizeMake(128, 1, 1);
             break;
+        case KernelKind::GemmW8A8MppPerCh:
+        case KernelKind::GemmW4A8MppPerCh: {
+            const std::size_t need_xq = M * K_;
+            const std::size_t need_xs = M * sizeof(uint16_t);
+            if (x_q_buf_.size_bytes() < need_xq) {
+                x_q_buf_ = ctx_->allocate_buffer(need_xq);
+            }
+            if (x_scale_buf_.size_bytes() < need_xs) {
+                x_scale_buf_ = ctx_->allocate_buffer(need_xs);
+            }
+            LinearParamsGPU qp{
+                static_cast<uint32_t>(M),
+                static_cast<uint32_t>(N_),
+                static_cast<uint32_t>(K_),
+                static_cast<uint32_t>(N_padded_),
+                static_cast<uint32_t>(K_padded_),
+                static_cast<uint32_t>(num_k_blocks_),
+                static_cast<uint32_t>(w2bit_row_u32_),
+                0u
+            };
+            id<MTLComputePipelineState> q_pso = ctx_->impl()->pipeline("quantize_x_per_row_int8");
+            [enc setComputePipelineState:q_pso];
+            [enc setBuffer:(__bridge id<MTLBuffer>)X.mtl_buffer offset:X.offset atIndex:0];
+            [enc setBuffer:(__bridge id<MTLBuffer>)x_q_buf_.view().mtl_buffer offset:0 atIndex:1];
+            [enc setBuffer:(__bridge id<MTLBuffer>)x_scale_buf_.view().mtl_buffer offset:0 atIndex:2];
+            [enc setBytes:&qp length:sizeof(qp) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            const bool is_w8 = (kind == KernelKind::GemmW8A8MppPerCh);
+            BufferView w_v = is_w8 ? w_int8_mpp_buf_.view() : w_int4_mpp_buf_.view();
+            const std::size_t bn = is_w8 ? 128 : 64;
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:(__bridge id<MTLBuffer>)x_q_buf_.view().mtl_buffer offset:0 atIndex:0];
+            [enc setBuffer:(__bridge id<MTLBuffer>)w_v.mtl_buffer offset:w_v.offset atIndex:1];
+            [enc setBuffer:(__bridge id<MTLBuffer>)scales_prefill_buf_.view().mtl_buffer offset:0 atIndex:2];
+            [enc setBuffer:(__bridge id<MTLBuffer>)x_scale_buf_.view().mtl_buffer offset:0 atIndex:3];
+            [enc setBuffer:(__bridge id<MTLBuffer>)Y.mtl_buffer offset:Y.offset atIndex:4];
+            [enc setBytes:&qp length:sizeof(qp) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake((N_ + bn - 1) / bn, (M + 63) / 64, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            return;
+        }
         case KernelKind::MpsFp16Ref:
             throw std::runtime_error("MpsFp16Ref requires encode_mps_fp16() / forward(), not compute encoder");
         case KernelKind::AutoRoute:

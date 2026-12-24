@@ -28,6 +28,8 @@ enum class KernelKind : uint8_t {
     GemmInt4Mpp     = 9,
     GemmInt8Mpp     = 10,
     GemmInt4MppPerCh= 11,
+    GemmW8A8MppPerCh= 12,
+    GemmW4A8MppPerCh= 13,
 };
 
 const char* kernel_kind_name(KernelKind kind) noexcept;
@@ -165,6 +167,8 @@ private:
     MetalBuffer w_int8_mpp_buf_;
     MetalBuffer scales_prefill_buf_;
     MetalBuffer w_fp16_ref_buf_;
+    mutable MetalBuffer x_q_buf_;
+    mutable MetalBuffer x_scale_buf_;
 };
 
 // Batched GPU timer: dispatches `batch_count` encodings cycling across `layers` ring (busting SLC)

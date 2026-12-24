@@ -73,9 +73,17 @@ inline half4 load_x4_safe(device const half* X_row, uint k_idx, uint K) {
 }
 
 // -----------------------------------------------------------------------------
-// 2. Baseline 2-bit GEMV (SWAR unpack, M_TILE=1/2/4/8 specialized, ILP unroll=2)
+// 2. Baseline 2-bit GEMV (uint4 coalesced loads, SWAR unpack, aligned half4 X,
+//    hoisted scale, MT=1/2/4/8 specialized, software-pipelined prefetch for MT<=2)
 // -----------------------------------------------------------------------------
-template <uint MT>
+inline void unpack_2bit_u32(uint u, thread half4& w0, thread half4& w1, thread half4& w2, thread half4& w3) {
+    w0 = half4(as_type<uchar4>((u >> 0) & 0x03030303u)) - 1.0h;
+    w1 = half4(as_type<uchar4>((u >> 2) & 0x03030303u)) - 1.0h;
+    w2 = half4(as_type<uchar4>((u >> 4) & 0x03030303u)) - 1.0h;
+    w3 = half4(as_type<uchar4>((u >> 6) & 0x03030303u)) - 1.0h;
+}
+
+template <uint MT, bool PIPE>
 inline void gemv_2bit_impl(
     device const half*    X,
     device const uint*    W_row,
@@ -88,49 +96,82 @@ inline void gemv_2bit_impl(
     uint                  m_count
 ) {
     const uint total_u32 = p.num_k_blocks * 10u;
+    const uint full_u4   = min(total_u32 >> 2, p.K >> 6);
+    const bool fast_k    = ((p.K & 3u) == 0u) && ((p.w2bit_row_u32_stride & 3u) == 0u);
     float acc[MT];
     #pragma clang loop unroll(full)
     for (uint m = 0u; m < MT; ++m) acc[m] = 0.0f;
 
     if (row < p.N) {
-        for (uint u_base = 0u; u_base < total_u32; u_base += 8u) {
-            const uint u_idx = u_base + sub_lane;
-            if (u_idx < total_u32) {
-                const uint  u     = W_row[u_idx];
-                const uint  blk   = (u_idx * 52429u) >> 19; // exact u_idx / 10
-                const float scale = float(S_row[blk]);
-                const uint  k0    = u_idx * 16u;
+        if (fast_k) {
+            device const uint4* Wr4 = reinterpret_cast<device const uint4*>(W_row);
+            uint vi = sub_lane;
+            if (vi < full_u4) {
+                uint4 raw = Wr4[vi];
+                for (;;) {
+                    const uint  vi_n  = vi + 8u;
+                    const uint4 raw_n = (PIPE && vi_n < full_u4) ? Wr4[vi_n] : uint4(0u);
+                    const uint  u0    = vi * 4u;
+                    const uint  blk0  = (u0 * 52429u) >> 19; // exact u0 / 10
+                    const uint  k0    = vi * 64u;
+                    const bool  same  = (u0 + 3u) < (blk0 + 1u) * 10u;
+                    const float s0    = float(S_row[blk0]);
+                    const float s1    = same ? s0 : float(S_row[blk0 + 1u]);
+                    const uint  split = (blk0 + 1u) * 10u - u0;
 
-                const half4 w0 = half4(as_type<uchar4>((u >> 0) & 0x03030303u)) - half4(1.0h);
-                const half4 w1 = half4(as_type<uchar4>((u >> 2) & 0x03030303u)) - half4(1.0h);
-                const half4 w2 = half4(as_type<uchar4>((u >> 4) & 0x03030303u)) - half4(1.0h);
-                const half4 w3 = half4(as_type<uchar4>((u >> 6) & 0x03030303u)) - half4(1.0h);
-
-                if (k0 + 16u <= p.K) {
+                    float p0[MT], p1[MT];
                     #pragma clang loop unroll(full)
-                    for (uint m = 0u; m < MT; ++m) {
-                        if (MT == 1u || MT == 2u || m < m_count) {
-                            device const half* xp = X + (m_base + m) * p.K + k0;
-                            const float partial =
-                                float(dot(w0, load_x4_fast(xp + 0u)))  +
-                                float(dot(w1, load_x4_fast(xp + 4u)))  +
-                                float(dot(w2, load_x4_fast(xp + 8u)))  +
-                                float(dot(w3, load_x4_fast(xp + 12u)));
-                            acc[m] += scale * partial;
+                    for (uint m = 0u; m < MT; ++m) { p0[m] = 0.0f; p1[m] = 0.0f; }
+
+                    #pragma clang loop unroll(full)
+                    for (uint c = 0u; c < 4u; ++c) {
+                        half4 w0, w1, w2, w3;
+                        unpack_2bit_u32(raw[c], w0, w1, w2, w3);
+                        #pragma clang loop unroll(full)
+                        for (uint m = 0u; m < MT; ++m) {
+                            if (MT == 1u || MT == 2u || m < m_count) {
+                                device const half4* xp = reinterpret_cast<device const half4*>(
+                                    X + (m_base + m) * p.K + k0 + c * 16u
+                                );
+                                const float d = float(dot(w0, xp[0])) + float(dot(w1, xp[1])) +
+                                                float(dot(w2, xp[2])) + float(dot(w3, xp[3]));
+                                if (same || c < split) p0[m] += d;
+                                else                   p1[m] += d;
+                            }
                         }
                     }
-                } else if (k0 < p.K) {
                     #pragma clang loop unroll(full)
                     for (uint m = 0u; m < MT; ++m) {
                         if (MT == 1u || MT == 2u || m < m_count) {
-                            device const half* Xm = X + (m_base + m) * p.K;
-                            const float partial =
-                                float(dot(w0, load_x4_safe(Xm, k0 + 0u,  p.K))) +
-                                float(dot(w1, load_x4_safe(Xm, k0 + 4u,  p.K))) +
-                                float(dot(w2, load_x4_safe(Xm, k0 + 8u,  p.K))) +
-                                float(dot(w3, load_x4_safe(Xm, k0 + 12u, p.K)));
-                            acc[m] += scale * partial;
+                            acc[m] += s0 * p0[m] + (same ? 0.0f : s1 * p1[m]);
                         }
+                    }
+                    if (vi_n >= full_u4) break;
+                    vi  = vi_n;
+                    raw = PIPE ? raw_n : Wr4[vi];
+                }
+            }
+        }
+        const uint start_u = fast_k ? (full_u4 * 4u) : 0u;
+        for (uint u_base = start_u; u_base < total_u32; u_base += 8u) {
+            const uint u_idx = u_base + sub_lane;
+            if (u_idx < total_u32 && u_idx * 16u < p.K) {
+                const uint  u     = W_row[u_idx];
+                const uint  blk   = (u_idx * 52429u) >> 19;
+                const float scale = float(S_row[blk]);
+                const uint  k0    = u_idx * 16u;
+                half4 w0, w1, w2, w3;
+                unpack_2bit_u32(u, w0, w1, w2, w3);
+                #pragma clang loop unroll(full)
+                for (uint m = 0u; m < MT; ++m) {
+                    if (MT == 1u || MT == 2u || m < m_count) {
+                        device const half* Xm = X + (m_base + m) * p.K;
+                        const float partial =
+                            float(dot(w0, load_x4_safe(Xm, k0 + 0u,  p.K))) +
+                            float(dot(w1, load_x4_safe(Xm, k0 + 4u,  p.K))) +
+                            float(dot(w2, load_x4_safe(Xm, k0 + 8u,  p.K))) +
+                            float(dot(w3, load_x4_safe(Xm, k0 + 12u, p.K)));
+                        acc[m] += scale * partial;
                     }
                 }
             }
@@ -172,13 +213,13 @@ kernel void gemv_2bit(
     device const half* S_row = scales + row * p.num_k_blocks;
 
     if (m_count == 1u) {
-        gemv_2bit_impl<1u>(X, W_row, S_row, Y, p, row, sub_lane, m_base, 1u);
+        gemv_2bit_impl<1u, true>(X, W_row, S_row, Y, p, row, sub_lane, m_base, 1u);
     } else if (m_count == 2u) {
-        gemv_2bit_impl<2u>(X, W_row, S_row, Y, p, row, sub_lane, m_base, 2u);
+        gemv_2bit_impl<2u, true>(X, W_row, S_row, Y, p, row, sub_lane, m_base, 2u);
     } else if (m_count <= 4u) {
-        gemv_2bit_impl<4u>(X, W_row, S_row, Y, p, row, sub_lane, m_base, m_count);
+        gemv_2bit_impl<4u, false>(X, W_row, S_row, Y, p, row, sub_lane, m_base, m_count);
     } else {
-        gemv_2bit_impl<8u>(X, W_row, S_row, Y, p, row, sub_lane, m_base, m_count);
+        gemv_2bit_impl<8u, false>(X, W_row, S_row, Y, p, row, sub_lane, m_base, m_count);
     }
 }
 
@@ -230,106 +271,14 @@ inline void unpack_base243_u32_mulshift(
     w4 = half4(d1.w, d2.w, d3.w, d4.w);
 }
 
-// -----------------------------------------------------------------------------
-// 3. Base-243 GEMV: uint4 coalesced loads + division-free ushort4 mulshift unpack
-//    (weight unpacking hoisted across M=1..8)
-// -----------------------------------------------------------------------------
-kernel void gemv_base243_mulshift(
-    device const half*    X      [[buffer(0)]],
-    device const uint4*   W      [[buffer(1)]],
-    device const half*    scales [[buffer(2)]],
-    device half*          Y      [[buffer(3)]],
-    constant LinearParams& p     [[buffer(4)]],
-    uint                  sg_id  [[simdgroup_index_in_threadgroup]],
-    uint                  lane   [[thread_index_in_simdgroup]],
-    uint2                 tg_pos [[threadgroup_position_in_grid]]
+// Helper: aligned half4 dot of 20 trits (requires (K & 3u) == 0u and kc + 20u <= K)
+inline float dot20_act_aligned_f(
+    half4 w0, half4 w1, half4 w2, half4 w3, half4 w4,
+    device const half* xp_raw
 ) {
-    const uint row_in_sg  = lane >> 3;
-    const uint sub_lane   = lane & 7u;
-    const uint row        = tg_pos.x * 16u + sg_id * 4u + row_in_sg;
-    const uint m_base     = tg_pos.y * 8u;
-    if (m_base >= p.M) return;
-    const uint m_count    = min(8u, p.M - m_base);
-
-    const uint total_vec4 = p.num_k_blocks * 2u; // 2 uint4 (32 bytes = 160 trits) per block
-    device const uint4* W_row = W + row * total_vec4;
-    device const half*  S_row = scales + row * p.num_k_blocks;
-
-    if (m_count == 1u) {
-        device const half* X0 = X + m_base * p.K;
-        float acc0 = 0.0f;
-        if (row < p.N) {
-            for (uint v_base = 0u; v_base < total_vec4; v_base += 8u) {
-                const uint v_idx = v_base + sub_lane;
-                if (v_idx < total_vec4) {
-                    const uint4 raw      = W_row[v_idx];
-                    const float scale    = float(S_row[v_idx >> 1]);
-                    const uint  k0       = v_idx * 80u;
-                    const uint  words[4] = {raw.x, raw.y, raw.z, raw.w};
-                    float partial = 0.0f;
-                    #pragma clang loop unroll(full)
-                    for (uint c = 0u; c < 4u; ++c) {
-                        half4 w0, w1, w2, w3, w4;
-                        unpack_base243_u32_mulshift(words[c], w0, w1, w2, w3, w4);
-                        partial += dot20_act(w0, w1, w2, w3, w4, X0, k0 + c * 20u, p.K);
-                    }
-                    acc0 += scale * partial;
-                }
-            }
-        }
-        acc0 += simd_shuffle_xor(acc0, 4u);
-        acc0 += simd_shuffle_xor(acc0, 2u);
-        acc0 += simd_shuffle_xor(acc0, 1u);
-        if (sub_lane == 0u && row < p.N) {
-            Y[m_base * p.N + row] = half(acc0);
-        }
-        return;
-    }
-
-    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-    if (row < p.N) {
-        for (uint v_base = 0u; v_base < total_vec4; v_base += 8u) {
-            const uint v_idx = v_base + sub_lane;
-            if (v_idx < total_vec4) {
-                const uint4 raw      = W_row[v_idx];
-                const float scale    = float(S_row[v_idx >> 1]);
-                const uint  k0       = v_idx * 80u;
-                const uint  words[4] = {raw.x, raw.y, raw.z, raw.w};
-                float partial[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-                #pragma clang loop unroll(full)
-                for (uint c = 0u; c < 4u; ++c) {
-                    half4 w0, w1, w2, w3, w4;
-                    unpack_base243_u32_mulshift(words[c], w0, w1, w2, w3, w4);
-                    const uint kc = k0 + c * 20u;
-                    #pragma clang loop unroll(full)
-                    for (uint m = 0u; m < 8u; ++m) {
-                        if (m < m_count) {
-                            partial[m] += dot20_act(w0, w1, w2, w3, w4, X + (m_base + m) * p.K, kc, p.K);
-                        }
-                    }
-                }
-                #pragma clang loop unroll(full)
-                for (uint m = 0u; m < 8u; ++m) {
-                    if (m < m_count) {
-                        acc[m] += scale * partial[m];
-                    }
-                }
-            }
-        }
-    }
-
-    #pragma clang loop unroll(full)
-    for (uint m = 0u; m < 8u; ++m) {
-        if (m < m_count) {
-            float v = acc[m];
-            v += simd_shuffle_xor(v, 4u);
-            v += simd_shuffle_xor(v, 2u);
-            v += simd_shuffle_xor(v, 1u);
-            if (sub_lane == 0u && row < p.N) {
-                Y[(m_base + m) * p.N + row] = half(v);
-            }
-        }
-    }
+    device const half4* xp = reinterpret_cast<device const half4*>(xp_raw);
+    return float(dot(w0, xp[0])) + float(dot(w1, xp[1])) + float(dot(w2, xp[2])) +
+           float(dot(w3, xp[3])) + float(dot(w4, xp[4]));
 }
 
 inline void unpack_base243_u32_lut(
@@ -351,8 +300,8 @@ inline void unpack_base243_u32_lut(
     w4 = half4(lo3.y, lo3.z, lo3.w, hi3);
 }
 
-template <uint MT>
-inline void gemv_base243_lut_impl(
+template <uint MT, bool USE_MUL, bool PIPE>
+inline void gemv_base243_impl(
     device const half*       X,
     device const uint4*      W_row,
     device const half*       S_row,
@@ -365,28 +314,101 @@ inline void gemv_base243_lut_impl(
     uint                     m_base,
     uint                     m_count
 ) {
-    const uint total_vec4 = p.num_k_blocks * 2u;
+    const uint total_v4 = p.num_k_blocks * 2u;
+    const uint full_v4  = min(total_v4, p.K / 80u);
+    const bool fast_k   = ((p.K & 3u) == 0u);
     float acc[MT];
     #pragma clang loop unroll(full)
     for (uint m = 0u; m < MT; ++m) acc[m] = 0.0f;
 
     if (row < p.N) {
-        for (uint v_base = 0u; v_base < total_vec4; v_base += 8u) {
+        if (fast_k) {
+            if (!PIPE) {
+                for (uint vi = sub_lane; vi < full_v4; vi += 8u) {
+                    const uint4 raw   = W_row[vi];
+                    const float scale = float(S_row[vi >> 1]);
+                    const uint  k0    = vi * 80u;
+                    float partial[MT];
+                    #pragma clang loop unroll(full)
+                    for (uint m = 0u; m < MT; ++m) partial[m] = 0.0f;
+
+                    #pragma clang loop unroll(full)
+                    for (uint c = 0u; c < 4u; ++c) {
+                        half4 w0, w1, w2, w3, w4;
+                        if (USE_MUL) unpack_base243_u32_mulshift(raw[c], w0, w1, w2, w3, w4);
+                        else         unpack_base243_u32_lut(raw[c], w_lut_lo, w_lut_hi, w0, w1, w2, w3, w4);
+                        const uint kc = k0 + c * 20u;
+                        #pragma clang loop unroll(full)
+                        for (uint m = 0u; m < MT; ++m) {
+                            if (MT == 1u || MT == 2u || m < m_count) {
+                                partial[m] += dot20_act_aligned_f(w0, w1, w2, w3, w4, X + (m_base + m) * p.K + kc);
+                            }
+                        }
+                    }
+                    #pragma clang loop unroll(full)
+                    for (uint m = 0u; m < MT; ++m) {
+                        if (MT == 1u || MT == 2u || m < m_count) {
+                            acc[m] += scale * partial[m];
+                        }
+                    }
+                }
+            } else {
+                uint vi = sub_lane;
+                if (vi < full_v4) {
+                    uint4 raw   = W_row[vi];
+                    float scale = float(S_row[vi >> 1]);
+                    for (;;) {
+                        const uint  vi_n    = vi + 8u;
+                        const uint4 raw_n   = (vi_n < full_v4) ? W_row[vi_n] : uint4(0u);
+                        const float scale_n = (vi_n < full_v4) ? float(S_row[vi_n >> 1]) : 0.0f;
+                        const uint  k0      = vi * 80u;
+                        float partial[MT];
+                        #pragma clang loop unroll(full)
+                        for (uint m = 0u; m < MT; ++m) partial[m] = 0.0f;
+
+                        #pragma clang loop unroll(full)
+                        for (uint c = 0u; c < 4u; ++c) {
+                            half4 w0, w1, w2, w3, w4;
+                            if (USE_MUL) unpack_base243_u32_mulshift(raw[c], w0, w1, w2, w3, w4);
+                            else         unpack_base243_u32_lut(raw[c], w_lut_lo, w_lut_hi, w0, w1, w2, w3, w4);
+                            const uint kc = k0 + c * 20u;
+                            #pragma clang loop unroll(full)
+                            for (uint m = 0u; m < MT; ++m) {
+                                if (MT == 1u || MT == 2u || m < m_count) {
+                                    partial[m] += dot20_act_aligned_f(w0, w1, w2, w3, w4, X + (m_base + m) * p.K + kc);
+                                }
+                            }
+                        }
+                        #pragma clang loop unroll(full)
+                        for (uint m = 0u; m < MT; ++m) {
+                            if (MT == 1u || MT == 2u || m < m_count) {
+                                acc[m] += scale * partial[m];
+                            }
+                        }
+                        if (vi_n >= full_v4) break;
+                        vi = vi_n; raw = raw_n; scale = scale_n;
+                    }
+                }
+            }
+        }
+        const uint start_v = fast_k ? full_v4 : 0u;
+        for (uint v_base = start_v; v_base < total_v4; v_base += 8u) {
             const uint v_idx = v_base + sub_lane;
-            if (v_idx < total_vec4) {
-                const uint4 raw      = W_row[v_idx];
-                const float scale    = float(S_row[v_idx >> 1]);
-                const uint  k0       = v_idx * 80u;
-                const uint  words[4] = {raw.x, raw.y, raw.z, raw.w};
+            if (v_idx < total_v4) {
+                const uint4 raw   = W_row[v_idx];
+                const float scale = float(S_row[v_idx >> 1]);
+                const uint  k0    = v_idx * 80u;
                 float partial[MT];
                 #pragma clang loop unroll(full)
                 for (uint m = 0u; m < MT; ++m) partial[m] = 0.0f;
 
                 #pragma clang loop unroll(full)
                 for (uint c = 0u; c < 4u; ++c) {
-                    half4 w0, w1, w2, w3, w4;
-                    unpack_base243_u32_lut(words[c], w_lut_lo, w_lut_hi, w0, w1, w2, w3, w4);
                     const uint kc = k0 + c * 20u;
+                    if (kc >= p.K) continue;
+                    half4 w0, w1, w2, w3, w4;
+                    if (USE_MUL) unpack_base243_u32_mulshift(raw[c], w0, w1, w2, w3, w4);
+                    else         unpack_base243_u32_lut(raw[c], w_lut_lo, w_lut_hi, w0, w1, w2, w3, w4);
                     #pragma clang loop unroll(full)
                     for (uint m = 0u; m < MT; ++m) {
                         if (MT == 1u || MT == 2u || m < m_count) {
@@ -419,7 +441,47 @@ inline void gemv_base243_lut_impl(
 }
 
 // -----------------------------------------------------------------------------
-// 4. Base-243 GEMV: uint4 loads + 243x5 threadgroup LUT (M_TILE=1/2/4/8)
+// 3. Base-243 GEMV: uint4 coalesced loads + division-free ushort4 mulshift unpack
+//    (aligned half4 X, FP32 partial accum, MT=1/2/4/8 specialized, PIPE for MT==2)
+// -----------------------------------------------------------------------------
+kernel void gemv_base243_mulshift(
+    device const half*    X      [[buffer(0)]],
+    device const uint4*   W      [[buffer(1)]],
+    device const half*    scales [[buffer(2)]],
+    device half*          Y      [[buffer(3)]],
+    constant LinearParams& p     [[buffer(4)]],
+    uint                  sg_id  [[simdgroup_index_in_threadgroup]],
+    uint                  lane   [[thread_index_in_simdgroup]],
+    uint2                 tg_pos [[threadgroup_position_in_grid]]
+) {
+    const uint m_base = tg_pos.y * 8u;
+    if (m_base >= p.M) return;
+
+    const uint row_in_sg  = lane >> 3;
+    const uint sub_lane   = lane & 7u;
+    const uint row        = tg_pos.x * 16u + sg_id * 4u + row_in_sg;
+    const uint m_count    = min(8u, p.M - m_base);
+    const uint total_vec4 = p.num_k_blocks * 2u;
+
+    device const uint4* W_row = W + row * total_vec4;
+    device const half*  S_row = scales + row * p.num_k_blocks;
+    threadgroup char4 dummy_lo[1];
+    threadgroup char  dummy_hi[1];
+
+    if (m_count == 1u) {
+        gemv_base243_impl<1u, true, false>(X, W_row, S_row, Y, dummy_lo, dummy_hi, p, row, sub_lane, m_base, 1u);
+    } else if (m_count == 2u) {
+        gemv_base243_impl<2u, true, true>(X, W_row, S_row, Y, dummy_lo, dummy_hi, p, row, sub_lane, m_base, 2u);
+    } else if (m_count <= 4u) {
+        gemv_base243_impl<4u, true, false>(X, W_row, S_row, Y, dummy_lo, dummy_hi, p, row, sub_lane, m_base, m_count);
+    } else {
+        gemv_base243_impl<8u, true, false>(X, W_row, S_row, Y, dummy_lo, dummy_hi, p, row, sub_lane, m_base, m_count);
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 4. Base-243 GEMV: uint4 loads + 243x5 threadgroup LUT + aligned half4 X
+//    (FP32 partial accum, MT=1/2/4/8 specialized)
 // -----------------------------------------------------------------------------
 kernel void gemv_base243_lut(
     device const half*    X      [[buffer(0)]],
@@ -459,13 +521,13 @@ kernel void gemv_base243_lut(
     device const half*  S_row = scales + row * p.num_k_blocks;
 
     if (m_count == 1u) {
-        gemv_base243_lut_impl<1u>(X, W_row, S_row, Y, w_lut_lo, w_lut_hi, p, row, sub_lane, m_base, 1u);
+        gemv_base243_impl<1u, false, false>(X, W_row, S_row, Y, w_lut_lo, w_lut_hi, p, row, sub_lane, m_base, 1u);
     } else if (m_count == 2u) {
-        gemv_base243_lut_impl<2u>(X, W_row, S_row, Y, w_lut_lo, w_lut_hi, p, row, sub_lane, m_base, 2u);
+        gemv_base243_impl<2u, false, false>(X, W_row, S_row, Y, w_lut_lo, w_lut_hi, p, row, sub_lane, m_base, 2u);
     } else if (m_count <= 4u) {
-        gemv_base243_lut_impl<4u>(X, W_row, S_row, Y, w_lut_lo, w_lut_hi, p, row, sub_lane, m_base, m_count);
+        gemv_base243_impl<4u, false, false>(X, W_row, S_row, Y, w_lut_lo, w_lut_hi, p, row, sub_lane, m_base, m_count);
     } else {
-        gemv_base243_lut_impl<8u>(X, W_row, S_row, Y, w_lut_lo, w_lut_hi, p, row, sub_lane, m_base, m_count);
+        gemv_base243_impl<8u, false, false>(X, W_row, S_row, Y, w_lut_lo, w_lut_hi, p, row, sub_lane, m_base, m_count);
     }
 }
 

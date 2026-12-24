@@ -125,6 +125,8 @@ void run_full_sweep(ternary::MetalContext& ctx, double bw_ceiling_gbps) {
         bench_kernels.push_back(KernelKind::GemmInt4Mpp);
         bench_kernels.push_back(KernelKind::GemmInt8Mpp);
         bench_kernels.push_back(KernelKind::GemmInt4MppPerCh);
+        bench_kernels.push_back(KernelKind::GemmW4A8MppPerCh);
+        bench_kernels.push_back(KernelKind::GemmW8A8MppPerCh);
     }
     bench_kernels.push_back(KernelKind::AutoRoute);
 
@@ -176,8 +178,8 @@ void run_full_sweep(ternary::MetalContext& ctx, double bw_ceiling_gbps) {
 
                 if (k == KernelKind::Gemv2Bit || k == KernelKind::GemvBase243Lut ||
                     k == KernelKind::Gemm2BitTiled || k == KernelKind::GemmInt4Mpp ||
-                    k == KernelKind::GemmInt4MppPerCh || k == KernelKind::MpsFp16Ref ||
-                    k == KernelKind::AutoRoute) {
+                    k == KernelKind::GemmW4A8MppPerCh || k == KernelKind::GemmW8A8MppPerCh ||
+                    k == KernelKind::MpsFp16Ref || k == KernelKind::AutoRoute) {
                     std::printf("  M=%-4zu | %-22s | %8.2f us | %6.1f GB/s | %6.2f TF/s | %4.2fx\n",
                                 M, kernel_kind_name(k), us, gbps, tflops, sp);
                 }
