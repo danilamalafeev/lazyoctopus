@@ -61,6 +61,10 @@ const char* kernel_kind_name(KernelKind kind) noexcept {
         case KernelKind::GemmInt4MppPerCh: return "gemm_int4_mpp_perch";
         case KernelKind::GemmW8A8MppPerCh: return "gemm_w8a8_mpp_perch";
         case KernelKind::GemmW4A8MppPerCh: return "gemm_w4a8_mpp_perch";
+        case KernelKind::GemvBase243SwarPerCh: return "gemv_base243_swar_perch";
+        case KernelKind::Gemv2BitPerCh:        return "gemv_2bit_perch";
+        case KernelKind::Gemv2BitG128:         return "gemv_2bit_g128";
+        case KernelKind::GemmInt4MppG128:      return "gemm_int4_mpp_g128";
     }
     return "unknown";
 }
@@ -150,7 +154,15 @@ struct MetalContext::Impl {
             throw std::runtime_error(std::string("Metal function not found in library: ") + name);
         }
         NSError* err = nil;
-        id<MTLComputePipelineState> pso = [device newComputePipelineStateWithFunction:fn error:&err];
+        id<MTLComputePipelineState> pso = nil;
+        MTLComputePipelineDescriptor* desc = [[MTLComputePipelineDescriptor alloc] init];
+        desc.computeFunction = fn;
+        desc.supportIndirectCommandBuffers = YES;
+        pso = [device newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionNone reflection:nil error:&err];
+        if (!pso) {
+            err = nil;
+            pso = [device newComputePipelineStateWithFunction:fn error:&err];
+        }
         if (!pso) {
             std::string msg = err ? [[err localizedDescription] UTF8String] : "unknown error";
             throw std::runtime_error(std::string("Failed creating pipeline for ") + name + ": " + msg);
@@ -376,16 +388,20 @@ DualTernaryLinear::DualTernaryLinear(
       prefill_layout_(prefill_layout),
       decode_kernel_(decode_kernel) {
     const bool bench_all = (layout_mode == LayoutMode::BenchmarkAll);
-    const bool need_b243 = bench_all || decode_kernel != KernelKind::Gemv2Bit;
-    const bool need_2b_d = bench_all || decode_kernel == KernelKind::Gemv2Bit;
-    const bool need_2b_p = bench_all || prefill_layout == PrefillLayout::TwoBit;
-    const bool need_i8_p = bench_all || prefill_layout == PrefillLayout::Int8;
-    const bool need_i4_m = bench_all || prefill_layout == PrefillLayout::Int4Mpp || prefill_layout == PrefillLayout::W4A8Mpp;
-    const bool need_i8_m = bench_all || prefill_layout == PrefillLayout::W8A8Mpp;
+    const bool is_b243_pc  = (decode_kernel == KernelKind::GemvBase243SwarPerCh);
+    const bool is_2bit_pc  = (decode_kernel == KernelKind::Gemv2BitPerCh);
+    const bool is_perch_pf = (prefill_layout == PrefillLayout::W4A8Mpp || prefill_layout == PrefillLayout::W8A8Mpp);
+    const bool need_b243   = bench_all || (!is_2bit_pc && decode_kernel != KernelKind::Gemv2Bit);
+    const bool need_2b_d   = bench_all || decode_kernel == KernelKind::Gemv2Bit || is_2bit_pc;
+    const bool need_sc_d   = bench_all || !((is_b243_pc || is_2bit_pc) && is_perch_pf);
+    const bool need_2b_p   = bench_all || prefill_layout == PrefillLayout::TwoBit;
+    const bool need_i8_p   = bench_all || prefill_layout == PrefillLayout::Int8;
+    const bool need_i4_m   = bench_all || prefill_layout == PrefillLayout::Int4Mpp || prefill_layout == PrefillLayout::W4A8Mpp;
+    const bool need_i8_m   = bench_all || prefill_layout == PrefillLayout::W8A8Mpp;
 
-    if (need_b243) w_base243_buf_      = ctx.allocate_buffer(packed.w_base243.size(), packed.w_base243.data());
-    if (need_2b_d) w_2bit_decode_buf_  = ctx.allocate_buffer(packed.w_2bit_decode.size() * sizeof(uint32_t), packed.w_2bit_decode.data());
-    scales_decode_buf_                 = ctx.allocate_buffer(packed.scales_decode.size() * sizeof(uint16_t), packed.scales_decode.data());
+    if (need_b243) w_base243_buf_     = ctx.allocate_buffer(packed.w_base243.size(), packed.w_base243.data());
+    if (need_2b_d) w_2bit_decode_buf_ = ctx.allocate_buffer(packed.w_2bit_decode.size() * sizeof(uint32_t), packed.w_2bit_decode.data());
+    if (need_sc_d) scales_decode_buf_ = ctx.allocate_buffer(packed.scales_decode.size() * sizeof(uint16_t), packed.scales_decode.data());
     if (need_2b_p) w_2bit_prefill_buf_ = ctx.allocate_buffer(packed.w_2bit_prefill.size() * sizeof(uint32_t), packed.w_2bit_prefill.data());
     if (need_i8_p) w_int8_prefill_buf_ = ctx.allocate_buffer(packed.w_int8_prefill.size(), packed.w_int8_prefill.data());
     if (need_i4_m) w_int4_mpp_buf_     = ctx.allocate_buffer(packed.w_int4_mpp.size(), packed.w_int4_mpp.data());
@@ -394,6 +410,68 @@ DualTernaryLinear::DualTernaryLinear(
     if (bench_all || prefill_layout == PrefillLayout::W4A8Mpp || prefill_layout == PrefillLayout::W8A8Mpp) {
         x_q_buf_     = ctx.allocate_buffer(1024ULL * K_ * sizeof(int8_t));
         x_scale_buf_ = ctx.allocate_buffer(1024ULL * sizeof(uint16_t));
+    }
+    pso_decode_  = (__bridge void*)ctx.impl()->pipeline(kernel_kind_name(decode_kernel_));
+    const char* pf_name = (prefill_layout_ == PrefillLayout::TwoBit)  ? "gemm_2bit_tiled"
+                        : (prefill_layout_ == PrefillLayout::Int8)    ? "gemm_int8_tiled"
+                        : (prefill_layout_ == PrefillLayout::Int4Mpp) ? "gemm_int4_mpp"
+                        : (prefill_layout_ == PrefillLayout::W4A8Mpp) ? "gemm_w4a8_mpp_perch"
+                                                                      : "gemm_w8a8_mpp_perch";
+    if (ctx.has_mpp_tensor_ops() || prefill_layout_ == PrefillLayout::TwoBit || prefill_layout_ == PrefillLayout::Int8) {
+        pso_prefill_ = (__bridge void*)ctx.impl()->pipeline(pf_name);
+    }
+    pso_b243_m1_subln_ = (__bridge void*)ctx.impl()->pipeline("gemv_base243_swar_perch_m1_subln");
+    pso_2b_m1_nosx_    = (__bridge void*)ctx.impl()->pipeline("gemv_2bit_perch_m1_nosx");
+    pso_2b_m1_subln_   = (__bridge void*)ctx.impl()->pipeline("gemv_2bit_perch_m1_subln");
+}
+
+DualTernaryLinear::DualTernaryLinear(
+    MetalContext&   ctx,
+    std::size_t     N,
+    std::size_t     K,
+    const uint32_t* w_2bit_swar,
+    const uint16_t* scales_row_major,
+    std::size_t     m_crossover
+)
+    : ctx_(&ctx),
+      N_(N),
+      K_(K),
+      N_padded_(align_up(N, 64)),
+      K_padded_(K),
+      num_k_blocks_(K / 128),
+      w2bit_row_u32_(K / 16),
+      m_crossover_(m_crossover),
+      prefill_layout_(PrefillLayout::Int4MppG128),
+      decode_kernel_(KernelKind::Gemv2BitG128) {
+    if ((K & 127u) != 0u) throw std::runtime_error("DualTernaryLinear g128 requires K % 128 == 0");
+    const std::size_t num_g = K_ / 128;
+    w_2bit_decode_buf_ = ctx.allocate_buffer(N_ * w2bit_row_u32_ * sizeof(uint32_t), w_2bit_swar);
+    scales_decode_buf_ = ctx.allocate_buffer(N_ * num_g * sizeof(uint16_t), scales_row_major);
+
+    // Zero duplicate Layout B! Prefill M >= M* uses on-the-fly 2bit_g128 -> threadgroup half -> Metal 4.1 MPP.
+    if (ctx.has_mpp_tensor_ops()) {
+        pso_prefill_ = (__bridge void*)ctx.impl()->pipeline("gemm_2bit_g128_mpp_otf_bm32");
+    }
+    pso_decode_       = (__bridge void*)ctx.impl()->pipeline("gemv_2bit_g128");
+    pso_g128_m1_nosx_ = (__bridge void*)ctx.impl()->pipeline("gemv_2bit_g128_m1_nosx");
+}
+
+void DualTernaryLinear::set_decode_kernel(KernelKind k) noexcept {
+    decode_kernel_ = k;
+    if (ctx_) pso_decode_ = (__bridge void*)ctx_->impl()->pipeline(kernel_kind_name(decode_kernel_));
+}
+
+void DualTernaryLinear::set_prefill_layout(PrefillLayout l) noexcept {
+    prefill_layout_ = l;
+    if (ctx_) {
+        const char* pf_name = (l == PrefillLayout::TwoBit)  ? "gemm_2bit_tiled"
+                            : (l == PrefillLayout::Int8)    ? "gemm_int8_tiled"
+                            : (l == PrefillLayout::Int4Mpp) ? "gemm_int4_mpp"
+                            : (l == PrefillLayout::W4A8Mpp) ? "gemm_w4a8_mpp_perch"
+                                                            : "gemm_w8a8_mpp_perch";
+        if (ctx_->has_mpp_tensor_ops() || l == PrefillLayout::TwoBit || l == PrefillLayout::Int8) {
+            pso_prefill_ = (__bridge void*)ctx_->impl()->pipeline(pf_name);
+        }
     }
 }
 
@@ -424,7 +502,8 @@ inline KernelKind resolve_prefill_kind(PrefillLayout l) noexcept {
         case PrefillLayout::Int8:    return KernelKind::GemmInt8Tiled;
         case PrefillLayout::Int4Mpp: return KernelKind::GemmInt4Mpp;
         case PrefillLayout::W4A8Mpp: return KernelKind::GemmW4A8MppPerCh;
-        case PrefillLayout::W8A8Mpp: return KernelKind::GemmW8A8MppPerCh;
+        case PrefillLayout::W8A8Mpp:     return KernelKind::GemmW8A8MppPerCh;
+        case PrefillLayout::Int4MppG128: return KernelKind::GemmInt4MppG128;
     }
     return KernelKind::Gemm2BitTiled;
 }
@@ -436,17 +515,21 @@ std::size_t DualTernaryLinear::active_weight_bytes(KernelKind kind, std::size_t 
     }
     const std::size_t scale_bytes = N_ * num_k_blocks_ * sizeof(uint16_t);
     switch (kind) {
-        case KernelKind::Gemv2Bit:         return (N_ * w2bit_row_u32_ * sizeof(uint32_t)) + scale_bytes;
+        case KernelKind::Gemv2Bit:             return (N_ * w2bit_row_u32_ * sizeof(uint32_t)) + scale_bytes;
+        case KernelKind::Gemv2BitPerCh:        return (N_ * w2bit_row_u32_ * sizeof(uint32_t)) + N_ * sizeof(uint16_t);
         case KernelKind::Gemm2BitTiled:    return (N_ * K_padded_) / 4 + scale_bytes;
         case KernelKind::GemvBase243Mul:
         case KernelKind::GemvBase243Lut:
-        case KernelKind::GemvBase243Tmac:  return (N_ * K_padded_) / 5 + scale_bytes;
+        case KernelKind::GemvBase243Tmac:     return (N_ * K_padded_) / 5 + scale_bytes;
+        case KernelKind::GemvBase243SwarPerCh: return (N_ * K_padded_) / 5 + N_ * sizeof(uint16_t);
         case KernelKind::GemmInt4Mpp:      return (N_ * K_padded_) / 2 + scale_bytes;
         case KernelKind::GemmInt4MppPerCh:
         case KernelKind::GemmW4A8MppPerCh: return (N_ * K_padded_) / 2 + N_ * sizeof(uint16_t);
         case KernelKind::GemmInt8Tiled:
         case KernelKind::GemmInt8Mpp:      return (N_ * K_padded_) + scale_bytes;
         case KernelKind::GemmW8A8MppPerCh: return (N_ * K_padded_) + N_ * sizeof(uint16_t);
+        case KernelKind::Gemv2BitG128:
+        case KernelKind::GemmInt4MppG128:  return (N_ * w2bit_row_u32_ * sizeof(uint32_t)) + N_ * (K_ / 128) * sizeof(uint16_t);
         case KernelKind::GemmFp16Ref:
         case KernelKind::MpsFp16Ref:       return (N_ * K_padded_) * sizeof(uint16_t);
         case KernelKind::AutoRoute:        break;
@@ -462,12 +545,21 @@ void DualTernaryLinear::encode(
     KernelKind        override_kind
 ) const {
     KernelKind kind = override_kind;
+    id<MTLComputePipelineState> pso = nil;
     if (kind == KernelKind::AutoRoute) {
-        kind = (M < m_crossover_) ? decode_kernel_ : resolve_prefill_kind(prefill_layout_);
+        if (M < m_crossover_) {
+            kind = decode_kernel_;
+            pso  = (__bridge id<MTLComputePipelineState>)pso_decode_;
+        } else {
+            kind = resolve_prefill_kind(prefill_layout_);
+            pso  = (__bridge id<MTLComputePipelineState>)pso_prefill_;
+        }
     }
 
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)compute_encoder;
-    id<MTLComputePipelineState> pso  = ctx_->impl()->pipeline(kernel_kind_name(kind));
+    if (!pso) {
+        pso = ctx_->impl()->pipeline(kernel_kind_name(kind));
+    }
 
     BufferView W_view;
     BufferView S_view = scales_decode_buf_.view();
@@ -479,10 +571,35 @@ void DualTernaryLinear::encode(
             W_view = w_2bit_decode_buf_.view();
             grid   = MTLSizeMake((N_padded_ + 15) / 16, (M + 7) / 8, 1);
             break;
+        case KernelKind::Gemv2BitPerCh:
+            W_view = w_2bit_decode_buf_.view();
+            S_view = scales_prefill_buf_.view();
+            grid   = MTLSizeMake((N_padded_ + 15) / 16, (M + 7) / 8, 1);
+            break;
+        case KernelKind::Gemv2BitG128:
+            W_view = w_2bit_decode_buf_.view();
+            S_view = scales_decode_buf_.view();
+            grid   = MTLSizeMake((N_padded_ + 15) / 16, (M + 7) / 8, 1);
+            break;
+        case KernelKind::GemmInt4MppG128: {
+            const bool use_bm64 = (M > 48);
+            pso    = ctx_->impl()->pipeline(use_bm64 ? "gemm_2bit_g128_mpp_otf_bm64" : "gemm_2bit_g128_mpp_otf_bm32");
+            W_view = w_2bit_decode_buf_.view();
+            S_view = scales_decode_buf_.view();
+            grid   = MTLSizeMake((N_ + 63) / 64, (M + (use_bm64 ? 63 : 31)) / (use_bm64 ? 64 : 32), 1);
+            tg     = MTLSizeMake(128, 1, 1);
+            break;
+        }
         case KernelKind::GemvBase243Mul:
         case KernelKind::GemvBase243Lut:
             W_view = w_base243_buf_.view();
             grid   = MTLSizeMake((N_padded_ + 15) / 16, (M + 7) / 8, 1);
+            break;
+        case KernelKind::GemvBase243SwarPerCh:
+            W_view = w_base243_buf_.view();
+            S_view = scales_prefill_buf_.view();
+            grid   = MTLSizeMake((N_padded_ + 7) / 8, (M + 7) / 8, 1);
+            tg     = MTLSizeMake(64, 1, 1);
             break;
         case KernelKind::GemvBase243Tmac:
             W_view = w_base243_buf_.view();
@@ -622,6 +739,179 @@ void DualTernaryLinear::encode_prequantized_i8(
     [enc setBytes:&qp length:sizeof(qp) atIndex:5];
     [enc dispatchThreadgroups:MTLSizeMake((N_ + bn - 1) / bn, (M + 63) / 64, 1)
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+bool DualTernaryLinear::supports_m1_fast(std::size_t n_heads_subln, KernelKind override_kind) const noexcept {
+    const KernelKind k = (override_kind == KernelKind::AutoRoute) ? decode_kernel_ : override_kind;
+    if (n_heads_subln > 31) return false;
+    if (k == KernelKind::GemvBase243SwarPerCh) return (n_heads_subln == 0) || ((K_ % 80u) == 0u);
+    if (k == KernelKind::Gemv2BitPerCh)        return ((K_ & 63u) == 0u) && ((w2bit_row_u32_ & 3u) == 0u);
+    return false;
+}
+
+bool DualTernaryLinear::encode_m1_fast(
+    void*             compute_encoder,
+    const BufferView& X,
+    const BufferView& Y,
+    const BufferView& aux,
+    std::size_t       n_heads_subln,
+    std::size_t       head_dim,
+    float             eps,
+    KernelKind        override_kind
+) const {
+    const KernelKind k = (override_kind == KernelKind::AutoRoute) ? decode_kernel_ : override_kind;
+    if (n_heads_subln > 31) return false;
+    const bool is_b243 = (k == KernelKind::GemvBase243SwarPerCh);
+    const bool is_2b   = (k == KernelKind::Gemv2BitPerCh);
+    if (!is_b243 && !is_2b) return false;
+    if (is_2b && ((K_ & 63u) != 0u || (w2bit_row_u32_ & 3u) != 0u)) return false;
+    if (is_b243 && n_heads_subln == 0) {
+        // Base-243 signed half4 LUT already doesn't need x_sum; standard cached encode is optimal!
+        encode(compute_encoder, X, Y, 1, k);
+        return true;
+    }
+    if (is_b243 && (K_ % 80u != 0u)) return false;
+
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)compute_encoder;
+    LinearParamsGPU params{
+        1u, static_cast<uint32_t>(N_), static_cast<uint32_t>(K_),
+        static_cast<uint32_t>(N_padded_), static_cast<uint32_t>(K_padded_),
+        static_cast<uint32_t>(num_k_blocks_), static_cast<uint32_t>(w2bit_row_u32_), 0u
+    };
+    if (is_b243) {
+        struct alignas(16) SublnP { uint32_t n_heads, head_dim; float eps; uint32_t pad; } sp{
+            static_cast<uint32_t>(n_heads_subln), static_cast<uint32_t>(head_dim), eps, 0u};
+        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)pso_b243_m1_subln_];
+        [enc setBuffer:(__bridge id<MTLBuffer>)X.mtl_buffer offset:X.offset atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)w_base243_buf_.view().mtl_buffer offset:0 atIndex:1];
+        [enc setBuffer:(__bridge id<MTLBuffer>)scales_prefill_buf_.view().mtl_buffer offset:0 atIndex:2];
+        [enc setBuffer:(__bridge id<MTLBuffer>)Y.mtl_buffer offset:Y.offset atIndex:3];
+        [enc setBuffer:(__bridge id<MTLBuffer>)aux.mtl_buffer offset:aux.offset atIndex:4];
+        [enc setBytes:&params length:sizeof(params) atIndex:5];
+        [enc setBytes:&sp length:sizeof(sp) atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake((N_padded_ + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        return true;
+    }
+
+    // 2-bit zero-sx or subln fast path (2 SGs x 4 rows x 8 lanes = 8 rows/TG, tg=64)
+    void* pso = (n_heads_subln > 0) ? pso_2b_m1_subln_ : pso_2b_m1_nosx_;
+    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)pso];
+    [enc setBuffer:(__bridge id<MTLBuffer>)X.mtl_buffer offset:X.offset atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)w_2bit_decode_buf_.view().mtl_buffer offset:0 atIndex:1];
+    [enc setBuffer:(__bridge id<MTLBuffer>)scales_prefill_buf_.view().mtl_buffer offset:0 atIndex:2];
+    [enc setBuffer:(__bridge id<MTLBuffer>)Y.mtl_buffer offset:Y.offset atIndex:3];
+    [enc setBuffer:(__bridge id<MTLBuffer>)aux.mtl_buffer offset:aux.offset atIndex:4];
+    [enc setBytes:&params length:sizeof(params) atIndex:5];
+    if (n_heads_subln > 0) {
+        struct alignas(16) SublnP { uint32_t n_heads, head_dim; float eps; uint32_t pad; } sp{
+            static_cast<uint32_t>(n_heads_subln), static_cast<uint32_t>(head_dim), eps, 0u};
+        [enc setBytes:&sp length:sizeof(sp) atIndex:6];
+    }
+    [enc dispatchThreadgroups:MTLSizeMake((N_padded_ + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    return true;
+}
+
+void DualTernaryLinear::encode_g128_m1_nosx(
+    void*             compute_encoder,
+    const BufferView& X,
+    const BufferView& Y,
+    const BufferView& grp_sum
+) const {
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)compute_encoder;
+    LinearParamsGPU params{
+        1u, static_cast<uint32_t>(N_), static_cast<uint32_t>(K_),
+        static_cast<uint32_t>(N_padded_), static_cast<uint32_t>(K_padded_),
+        static_cast<uint32_t>(num_k_blocks_), static_cast<uint32_t>(w2bit_row_u32_), 0u
+    };
+    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)pso_g128_m1_nosx_];
+    [enc setBuffer:(__bridge id<MTLBuffer>)X.mtl_buffer offset:X.offset atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)w_2bit_decode_buf_.view().mtl_buffer offset:0 atIndex:1];
+    [enc setBuffer:(__bridge id<MTLBuffer>)scales_decode_buf_.view().mtl_buffer offset:0 atIndex:2];
+    [enc setBuffer:(__bridge id<MTLBuffer>)Y.mtl_buffer offset:Y.offset atIndex:3];
+    [enc setBuffer:(__bridge id<MTLBuffer>)grp_sum.mtl_buffer offset:grp_sum.offset atIndex:4];
+    [enc setBytes:&params length:sizeof(params) atIndex:5];
+    [enc dispatchThreadgroups:MTLSizeMake((N_ + 15u) / 16u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+}
+
+void DualTernaryLinear::record_m1_icb(
+    IcbCmdRecorder&   rec,
+    const BufferView& X,
+    const BufferView& Y,
+    const BufferView& aux,
+    std::size_t       n_heads_subln,
+    std::size_t       head_dim,
+    float             eps
+) const {
+    LinearParamsGPU params{
+        1u, static_cast<uint32_t>(N_), static_cast<uint32_t>(K_),
+        static_cast<uint32_t>(N_padded_), static_cast<uint32_t>(K_padded_),
+        static_cast<uint32_t>(num_k_blocks_), static_cast<uint32_t>(w2bit_row_u32_), 0u
+    };
+    const BufferView pv = rec.push_params(&params, sizeof(params));
+    struct alignas(16) SublnP { uint32_t n_heads, head_dim; float eps; uint32_t pad; } sp{
+        static_cast<uint32_t>(n_heads_subln), static_cast<uint32_t>(head_dim), eps, 0u};
+
+    if (decode_kernel_ == KernelKind::GemvBase243SwarPerCh && n_heads_subln > 0) {
+        const BufferView sv = rec.push_params(&sp, sizeof(sp));
+        const BufferView bufs[7] = {X, w_base243_buf_.view(), scales_prefill_buf_.view(), Y, aux, pv, sv};
+        rec.dispatch(pso_b243_m1_subln_, bufs, 7, static_cast<uint32_t>((N_padded_ + 7) / 8), 1, 64, 1);
+    } else if (decode_kernel_ == KernelKind::GemvBase243SwarPerCh) {
+        const BufferView bufs[5] = {X, w_base243_buf_.view(), scales_prefill_buf_.view(), Y, pv};
+        rec.dispatch(pso_decode_, bufs, 5, static_cast<uint32_t>((N_padded_ + 7) / 8), 1, 64, 1);
+    } else if (decode_kernel_ == KernelKind::Gemv2BitPerCh && n_heads_subln > 0) {
+        const BufferView sv = rec.push_params(&sp, sizeof(sp));
+        const BufferView bufs[7] = {X, w_2bit_decode_buf_.view(), scales_prefill_buf_.view(), Y, aux, pv, sv};
+        rec.dispatch(pso_2b_m1_subln_, bufs, 7, static_cast<uint32_t>((N_padded_ + 7) / 8), 1, 64, 1);
+    } else if (decode_kernel_ == KernelKind::Gemv2BitPerCh) {
+        const BufferView bufs[6] = {X, w_2bit_decode_buf_.view(), scales_prefill_buf_.view(), Y, aux, pv};
+        rec.dispatch(pso_2b_m1_nosx_, bufs, 6, static_cast<uint32_t>((N_padded_ + 7) / 8), 1, 64, 1);
+    } else if (decode_kernel_ == KernelKind::Gemv2BitG128) {
+        const BufferView bufs[5] = {X, w_2bit_decode_buf_.view(), scales_decode_buf_.view(), Y, pv};
+        rec.dispatch(pso_decode_, bufs, 5, static_cast<uint32_t>((N_padded_ + 15) / 16), 1, 128, 1);
+    } else {
+        throw std::runtime_error("record_m1_icb unsupported decode_kernel_");
+    }
+}
+
+BufferView IcbCmdRecorder::push_params(const void* data, std::size_t nbytes) {
+    const std::size_t aligned = (nbytes + 255ULL) & ~255ULL;
+    if (params_off + aligned > params_cap) throw std::runtime_error("ICB params arena overflow");
+    std::memcpy(params_ptr + params_off, data, nbytes);
+    BufferView v;
+    v.mtl_buffer = params_buf;
+    v.offset     = params_off;
+    v.size_bytes = nbytes;
+    params_off  += aligned;
+    return v;
+}
+
+void IcbCmdRecorder::track_resource(void* mtl_buf) {
+    if (!mtl_buf) return;
+    if (std::find(resources.begin(), resources.end(), mtl_buf) == resources.end()) {
+        resources.push_back(mtl_buf);
+    }
+}
+
+void IcbCmdRecorder::dispatch(
+    void*             pso,
+    const BufferView* bufs,
+    uint32_t          num_bufs,
+    uint32_t          gx,
+    uint32_t          gy,
+    uint32_t          tx,
+    uint32_t          ty
+) {
+    if (cmd_idx >= cmd_cap) throw std::runtime_error("ICB command buffer overflow");
+    id<MTLIndirectCommandBuffer> icb_obj = (__bridge id<MTLIndirectCommandBuffer>)icb;
+    id<MTLIndirectComputeCommand> cmd = [icb_obj indirectComputeCommandAtIndex:cmd_idx];
+    if (cmd_idx > 0) [cmd setBarrier];
+    [cmd setComputePipelineState:(__bridge id<MTLComputePipelineState>)pso];
+    for (uint32_t i = 0; i < num_bufs; ++i) {
+        [cmd setKernelBuffer:(__bridge id<MTLBuffer>)bufs[i].mtl_buffer offset:bufs[i].offset atIndex:i];
+        track_resource(bufs[i].mtl_buffer);
+    }
+    [cmd concurrentDispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(tx, ty, 1)];
+    ++cmd_idx;
 }
 
 void DualTernaryLinear::encode_mps_fp16(

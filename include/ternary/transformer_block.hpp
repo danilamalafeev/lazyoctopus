@@ -25,6 +25,8 @@ struct TransformerBlockConfig {
     float         rope_theta        = 500000.0f;
     FFNActivation ffn_act           = FFNActivation::ReLU2;
     bool          has_subln         = true;     // BitNet b1.58-2B-4T SubLN before O and Down
+    bool          has_qk_norm       = false;    // Qwen3 / Ternary-Bonsai per-head QK RMSNorm
+    float         attn_mscale       = 1.0f;     // YaRN attention mscale (multiplies Q/K via cos/sin -> scale *= mscale^2)
 
     constexpr std::size_t q_dim() const noexcept { return num_heads * head_dim; }
     constexpr std::size_t kv_dim() const noexcept { return num_kv_heads * head_dim; }
@@ -43,6 +45,20 @@ struct BlockWeights {
     std::vector<uint16_t> ffn_norm;      // [D] FP16
     std::vector<uint16_t> attn_sub_norm; // [num_heads*head_dim] FP16 (when has_subln)
     std::vector<uint16_t> ffn_sub_norm;  // [D_ff] FP16 (when has_subln)
+};
+
+struct G128ProjData {
+    std::size_t           N = 0;
+    std::size_t           K = 0;
+    std::vector<uint32_t> w_2bit_swar; // [N, K/16]
+    std::vector<uint16_t> scales;      // [N, K/128] FP16
+};
+
+struct G128BlockWeights {
+    G128ProjData          w_qkv, w_o, w_gate_up, w_down;
+    std::vector<uint16_t> attn_norm, ffn_norm;
+    std::vector<uint16_t> q_norm, k_norm;
+    std::vector<float>    rope_inv_freq; // [head_dim / 2]
 };
 
 BlockWeights generate_synthetic_block_weights(
@@ -66,6 +82,8 @@ struct BlockWorkspace {
     MetalBuffer q_split;      // [max_m, q_dim] FP16 (split from fused QKV for M > 1)
     MetalBuffer k_split;      // [max_m, kv_dim] FP16
     MetalBuffer v_split;      // [max_m, kv_dim] FP16
+    MetalBuffer aux_buf;      // [256] FP32 (aux[0]=x_sum, [1..32]=head_ss, [33..63]=head_xsum)
+    MetalBuffer split_kv_buf; // [32 * 8 * 130] FP32 (Split-KV Flash-Decoding partials)
 
     static BlockWorkspace allocate(MetalContext& ctx, const TransformerBlockConfig& cfg);
 };
@@ -82,6 +100,14 @@ public:
         LayoutMode                    layout_mode    = LayoutMode::ProductionMinimal
     );
 
+    // Group-128 Qwen3 / Ternary-Bonsai constructor (with QK-norm + custom rope_inv_freq)
+    TernaryTransformerBlock(
+        MetalContext&                 ctx,
+        const TransformerBlockConfig& cfg,
+        const G128BlockWeights&       weights,
+        std::size_t                   m_crossover = 16
+    );
+
     const TransformerBlockConfig& config() const noexcept { return cfg_; }
     std::size_t                   allocated_weight_bytes() const noexcept;
 
@@ -92,9 +118,20 @@ public:
         BlockWorkspace&   ws,
         std::size_t       M,
         std::size_t       pos_offset,
-        bool              fused_norm_quant = false,
-        KernelKind        decode_override  = KernelKind::AutoRoute,
-        KernelKind        prefill_override = KernelKind::AutoRoute
+        bool              fused_norm_quant    = false,
+        KernelKind        decode_override     = KernelKind::AutoRoute,
+        KernelKind        prefill_override    = KernelKind::AutoRoute,
+        bool              skip_final_residual = false,
+        const BufferView* pending_residual    = nullptr
+    ) const;
+
+    // Record M==1 greedy decode commands into a reusable Metal ICB (reads pos from state_buf[1])
+    void record_decode_icb(
+        IcbCmdRecorder&   rec,
+        const BufferView& Y,
+        BlockWorkspace&   ws,
+        const BufferView& state_buf,
+        bool              has_pending_residual
     ) const;
 
     void forward(
@@ -121,6 +158,27 @@ private:
     MetalBuffer ffn_norm_buf_;
     MetalBuffer attn_sub_norm_buf_;
     MetalBuffer ffn_sub_norm_buf_;
+    MetalBuffer q_norm_buf_;
+    MetalBuffer k_norm_buf_;
+    MetalBuffer rope_inv_freq_buf_;
+
+    // Cached Metal compute pipeline pointers (avoids hash lookups per layer per token)
+    void* pso_copy_          = nullptr;
+    void* pso_rmsnorm_       = nullptr;
+    void* pso_rmsnorm_m1_    = nullptr;
+    void* pso_fused_add_     = nullptr;
+    void* pso_fused_add_m1_  = nullptr;
+    void* pso_split_qkv_     = nullptr;
+    void* pso_rope_kv_       = nullptr;
+    void* pso_rope_gqa1_     = nullptr;
+    void* pso_rope_gqa_sub1_ = nullptr;
+    void* pso_qknorm_rope_   = nullptr;
+    void* pso_qknorm_gqa1_   = nullptr;
+    void* pso_attn_          = nullptr;
+    void* pso_ffn_sub_       = nullptr;
+    void* pso_ffn_sub_m1_    = nullptr;
+    void* pso_ffn_act_       = nullptr;
+    void* pso_res_add_       = nullptr;
 };
 
 // Exact CPU FP32 reference forward with in/out FP32 KV cache ([max_seq_len, kv_dim])
@@ -147,6 +205,21 @@ double benchmark_block_ring_us(
     int                                          warmup,
     int                                          timed,
     bool                                         fused_norm_quant = false
+);
+
+// Helper to test fused 2-layer decode (skip_final_residual + pending_residual) from pure C++
+void forward_two_blocks_fused(
+    MetalContext&                  ctx,
+    const TernaryTransformerBlock& b0,
+    const TernaryTransformerBlock& b1,
+    const BufferView&              X,
+    const BufferView&              Y,
+    BlockWorkspace&                ws,
+    MetalBuffer&                   k0,
+    MetalBuffer&                   v0,
+    MetalBuffer&                   k1,
+    MetalBuffer&                   v1,
+    std::size_t                    pos_offset
 );
 
 } // namespace ternary

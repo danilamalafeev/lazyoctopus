@@ -345,3 +345,148 @@ kernel void gemm_w4a8_mpp_perch(
 ) {
     gemm_wa8_mpp_perch_impl<metal::int4b_format, uchar, 64, 64, 4>(X_q, W, w_scale, x_scale, Y, p, tgid);
 }
+
+
+// -----------------------------------------------------------------------------
+// 14. Metal 4.1 MPP int4b_format group-128 GEMM (Ternary-Bonsai / Qwen3 mode)
+//     scales layout: [num_g128, N_padded] half (coalesced per block).
+// -----------------------------------------------------------------------------
+kernel void gemm_int4_mpp_g128(
+    device half*           X      [[buffer(0)]],
+    device uchar*          W      [[buffer(1)]],
+    device half*           scales [[buffer(2)]],
+    device half*           Y      [[buffer(3)]],
+    constant LinearParams& p      [[buffer(4)]],
+    uint2                  tgid   [[threadgroup_position_in_grid]]
+) {
+    const int m0 = int(tgid.y * 32u);
+    const int n0 = int(tgid.x * 64u);
+    if (m0 >= int(p.M) || n0 >= int(p.N)) return;
+
+    auto tA = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+        X, dextents<int32_t, 2>(int(p.K), int(p.M)));
+    auto tB = tensor<device metal::int4b_format, dextents<int32_t, 2>, tensor_inline>(
+        W, dextents<int32_t, 2>(int(p.K), int(p.N)), metal::array<int32_t, 2>{1, int(p.K_padded)});
+    auto tY = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+        Y, dextents<int32_t, 2>(int(p.N), int(p.M)));
+
+    constexpr auto desc = matmul2d_descriptor(
+        32, 64, 128, false, true, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<4>> op;
+
+    auto mA0 = tA.slice(0, m0);
+    auto mB0 = tB.slice(0, n0);
+    auto mY  = tY.slice(n0, m0);
+
+    auto acc = op.get_destination_cooperative_tensor<decltype(mA0), decltype(mB0), float>();
+    auto tmp = op.get_destination_cooperative_tensor<decltype(mA0), decltype(mB0), float>();
+
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) acc[i] = 0.0f;
+    }
+
+    const int full_blocks = int(p.K >> 7);
+    for (int blk = 0; blk < full_blocks; ++blk) {
+        auto mA = tA.slice(blk * 128, m0);
+        auto mB = tB.slice(blk * 128, n0);
+        op.run(mA, mB, tmp);
+        device const half* sb = scales + blk * int(p.N_padded) + n0;
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+            if (acc.is_valid_element(i)) {
+                auto idx = acc.get_multidimensional_index(i);
+                acc[i] = fma(tmp[i], float(sb[idx[0]]), acc[i]);
+            }
+        }
+    }
+
+    auto out_h = op.get_destination_cooperative_tensor<decltype(mA0), decltype(mB0), half>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) out_h[i] = half(acc[i]);
+    }
+    out_h.store(mY);
+}
+
+// -----------------------------------------------------------------------------
+// 15. Stage 7: On-the-fly 2bit_g128 -> threadgroup half -> Metal 4.1 MPP
+//     Zero duplicate Layout B! Reads packed 2bit_g128 + scales directly,
+//     multiplies by scale on unpack, and runs mode::multiply_accumulate (no tmp).
+// -----------------------------------------------------------------------------
+template <int BM, int BN, int BK>
+inline void gemm_2b_g128_otf_impl(
+    device half* X, device const uint4* W, device const half* S, device half* Y,
+    constant LinearParams& p, threadgroup half* B_tg, uint tid, uint2 tgid
+) {
+    const int m0 = int(tgid.y * uint(BM));
+    const int n0 = int(tgid.x * uint(BN));
+    if (m0 >= int(p.M) || n0 >= int(p.N)) return;
+    auto tA = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+        X, dextents<int32_t, 2>(int(p.K), int(p.M)));
+    auto tB = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(
+        B_tg, dextents<int32_t, 2>(BK, BN));
+    auto tY = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+        Y, dextents<int32_t, 2>(int(p.N), int(p.M)));
+
+    constexpr auto desc = matmul2d_descriptor(
+        BM, BN, BK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto mA0 = tA.slice(0, m0);
+    auto mY  = tY.slice(n0, m0);
+    auto acc = op.template get_destination_cooperative_tensor<decltype(mA0), decltype(tB), float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i)
+        if (acc.is_valid_element(i)) acc[i] = 0.0f;
+
+    const uint ng = p.K >> 7;
+    const uint row = tid >> 1, hi = tid & 1u, g_row = uint(n0) + row;
+    const bool valid_row = (g_row < p.N);
+    threadgroup half4* dst4 = reinterpret_cast<threadgroup half4*>(B_tg + row * uint(BK) + hi * 64u);
+    for (uint g = 0u; g < ng; ++g) {
+        if (valid_row) {
+            const uint4 raw = W[ulong(g_row) * (ng * 2u) + g * 2u + hi];
+            const half  sc  = S[ulong(g_row) * ng + g];
+            #pragma clang loop unroll(full)
+            for (uint c = 0u; c < 4u; ++c) {
+                const uint u = raw[c];
+                dst4[c * 4u + 0u] = (half4(as_type<uchar4>((u >> 0u) & 0x03030303u)) - 1.0h) * sc;
+                dst4[c * 4u + 1u] = (half4(as_type<uchar4>((u >> 2u) & 0x03030303u)) - 1.0h) * sc;
+                dst4[c * 4u + 2u] = (half4(as_type<uchar4>((u >> 4u) & 0x03030303u)) - 1.0h) * sc;
+                dst4[c * 4u + 3u] = (half4(as_type<uchar4>((u >> 6u) & 0x03030303u)) - 1.0h) * sc;
+            }
+        } else {
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 16u; ++j) dst4[j] = half4(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto mA = tA.slice(int(g * 128u), m0);
+        op.run(mA, tB, acc);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    auto out_h = op.template get_destination_cooperative_tensor<decltype(mA0), decltype(tB), half>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i)
+        if (acc.is_valid_element(i)) out_h[i] = half(acc[i]);
+    out_h.store(mY);
+}
+
+kernel void gemm_2bit_g128_mpp_otf_bm32(
+    device half* X [[buffer(0)]], device const uint4* W [[buffer(1)]],
+    device const half* S [[buffer(2)]], device half* Y [[buffer(3)]],
+    constant LinearParams& p [[buffer(4)]],
+    uint tid [[thread_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]
+) {
+    threadgroup half B_tg[64 * 128];
+    gemm_2b_g128_otf_impl<32, 64, 128>(X, W, S, Y, p, B_tg, tid, tg);
+}
+
+kernel void gemm_2bit_g128_mpp_otf_bm64(
+    device half* X [[buffer(0)]], device const uint4* W [[buffer(1)]],
+    device const half* S [[buffer(2)]], device half* Y [[buffer(3)]],
+    constant LinearParams& p [[buffer(4)]],
+    uint tid [[thread_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]
+) {
+    threadgroup half B_tg[64 * 128];
+    gemm_2b_g128_otf_impl<64, 64, 128>(X, W, S, Y, p, B_tg, tid, tg);
+}

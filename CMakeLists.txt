@@ -98,6 +98,19 @@ add_executable(ternary_block_bench
 
 target_link_libraries(ternary_block_bench PRIVATE ternary_metal)
 
+add_executable(bonsai2_llm
+    src/bonsai2_main.mm
+)
+
+set_source_files_properties(src/bonsai2_main.mm PROPERTIES
+    COMPILE_FLAGS "-fobjc-arc"
+)
+
+target_link_libraries(bonsai2_llm PRIVATE
+    "-framework Metal"
+    "-framework Foundation"
+)
+
 add_executable(ternary_llm
     src/llm_main.mm
 )

@@ -24,14 +24,16 @@ def main() -> None:
     ap.add_argument("--top-p", type=float, default=0.9)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--chat", action="store_true")
+    ap.add_argument("--chat-format", choices=["bitnet", "qwen"], default="bitnet")
     args = ap.parse_args()
 
     tok = Tokenizer.from_file(str(pathlib.Path(args.tokenizer_dir) / "tokenizer.json"))
-    text = (
-        f"<|begin_of_text|>User: {args.prompt}<|eot_id|>Assistant: "
-        if args.chat
-        else args.prompt
-    )
+    if args.chat and args.chat_format == "qwen":
+        text = f"<|im_start|>user\n{args.prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    elif args.chat:
+        text = f"<|begin_of_text|>User: {args.prompt}<|eot_id|>Assistant: "
+    else:
+        text = args.prompt
     enc = tok.encode(text)
     ids_csv = ",".join(str(i) for i in enc.ids)
     print(f"Prompt ({len(enc.ids)} tok): {args.prompt!r}")

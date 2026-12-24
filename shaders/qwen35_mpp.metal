@@ -1,0 +1,78 @@
+#include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+using namespace mpp::tensor_ops;
+
+struct Q35LinearParams { uint M, N, K, num_g; };
+
+template <int BM, int BN, int BK>
+inline void q35_g128_otf_impl(
+    device half* X, device const uint4* W, device const half* S, device half* Y,
+    constant Q35LinearParams& p, threadgroup half* B_tg, uint tid, uint2 tgid
+) {
+    const int m0 = int(tgid.y * uint(BM));
+    const int n0 = int(tgid.x * uint(BN));
+    if (m0 >= int(p.M) || n0 >= int(p.N)) return;
+    auto tA = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+        X, dextents<int32_t, 2>(int(p.K), int(p.M)));
+    auto tB = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(
+        B_tg, dextents<int32_t, 2>(BK, BN));
+    auto tY = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+        Y, dextents<int32_t, 2>(int(p.N), int(p.M)));
+
+    constexpr auto desc = matmul2d_descriptor(
+        BM, BN, BK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto mA0 = tA.slice(0, m0);
+    auto mY  = tY.slice(n0, m0);
+    auto acc = op.template get_destination_cooperative_tensor<decltype(mA0), decltype(tB), float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i)
+        if (acc.is_valid_element(i)) acc[i] = 0.0f;
+
+    const uint ng = p.num_g;
+    const uint row = tid >> 1, hi = tid & 1u, g_row = uint(n0) + row;
+    const bool valid_row = (g_row < p.N);
+    threadgroup half4* dst4 = reinterpret_cast<threadgroup half4*>(B_tg + row * uint(BK) + hi * 64u);
+    for (uint g = 0u; g < ng; ++g) {
+        if (valid_row) {
+            const uint4 raw = W[ulong(g_row) * (ng * 2u) + g * 2u + hi];
+            const half  sc  = S[ulong(g_row) * ng + g];
+            #pragma clang loop unroll(full)
+            for (uint c = 0u; c < 4u; ++c) {
+                const uint u = raw[c];
+                dst4[c * 4u + 0u] = (half4(as_type<uchar4>((u >> 0u) & 0x03030303u)) - 1.0h) * sc;
+                dst4[c * 4u + 1u] = (half4(as_type<uchar4>((u >> 2u) & 0x03030303u)) - 1.0h) * sc;
+                dst4[c * 4u + 2u] = (half4(as_type<uchar4>((u >> 4u) & 0x03030303u)) - 1.0h) * sc;
+                dst4[c * 4u + 3u] = (half4(as_type<uchar4>((u >> 6u) & 0x03030303u)) - 1.0h) * sc;
+            }
+        } else {
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 16u; ++j) dst4[j] = half4(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto mA = tA.slice(int(g * 128u), m0);
+        op.run(mA, tB, acc);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    auto out_h = op.template get_destination_cooperative_tensor<decltype(mA0), decltype(tB), half>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i)
+        if (acc.is_valid_element(i)) out_h[i] = half(acc[i]);
+    out_h.store(mY);
+}
+
+kernel void q35_g128_mpp_bm32(device half* X[[buffer(0)]], device const uint4* W[[buffer(1)]],
+    device const half* S[[buffer(2)]], device half* Y[[buffer(3)]], constant Q35LinearParams& p[[buffer(4)]],
+    uint tid[[thread_index_in_threadgroup]], uint2 tg[[threadgroup_position_in_grid]]) {
+    threadgroup half B_tg[64 * 128];
+    q35_g128_otf_impl<32, 64, 128>(X, W, S, Y, p, B_tg, tid, tg);
+}
+
+kernel void q35_g128_mpp_bm64(device half* X[[buffer(0)]], device const uint4* W[[buffer(1)]],
+    device const half* S[[buffer(2)]], device half* Y[[buffer(3)]], constant Q35LinearParams& p[[buffer(4)]],
+    uint tid[[thread_index_in_threadgroup]], uint2 tg[[threadgroup_position_in_grid]]) {
+    threadgroup half B_tg[64 * 128];
+    q35_g128_otf_impl<64, 64, 128>(X, W, S, Y, p, B_tg, tid, tg);
+}

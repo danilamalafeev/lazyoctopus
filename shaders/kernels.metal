@@ -944,3 +944,622 @@ kernel void gemm_fp16_ref(
 
     store_y_tile_64x64_8sg(Y, &Cs[sg_id][0], acc, m_base, n_base, sg_m, sg_n, lane, p.M, p.N);
 }
+
+// -----------------------------------------------------------------------------
+// 9. Per-channel Base-243 1-LUT threadgroup half4 GEMV (2 KB SRAM, signed
+//    {-1,0,+1}, branchless 5th trit, half4 FMA, 4 SG x 4 rows x 8 lanes = 16 rows/TG).
+// -----------------------------------------------------------------------------
+struct SublnParams {
+    uint  n_heads;
+    uint  head_dim;
+    float eps;
+    uint  pad;
+};
+
+template <uint MT, bool PIPE>
+inline void gemv_base243_perch_impl(
+    device const half*       X,
+    device const uint4*      W_row,
+    device const half*       scales,
+    device half*             Y,
+    const threadgroup half4* w_lut_lo,
+    constant LinearParams&   p,
+    uint                     row,
+    uint                     sub_lane,
+    uint                     m_base,
+    uint                     m_count,
+    float                    extra_scale = 1.0f
+) {
+    const uint total_v4 = p.num_k_blocks * 2u;
+    const uint full_v4  = min(total_v4, p.K / 80u);
+    const bool fast_k   = ((p.K & 3u) == 0u);
+    float acc[MT];
+    #pragma clang loop unroll(full)
+    for (uint m = 0u; m < MT; ++m) acc[m] = 0.0f;
+
+    if (row < p.N) {
+        if (fast_k && MT == 1u) {
+            uint vi = sub_lane;
+            if (vi < full_v4) {
+                uint4 raw = W_row[vi];
+                device const half4* X4 = reinterpret_cast<device const half4*>(X + m_base * p.K);
+                for (;;) {
+                    const uint  vi_n  = vi + 8u;
+                    const uint4 raw_n = (PIPE && vi_n < full_v4) ? W_row[vi_n] : uint4(0u);
+                    device const half4* xp = X4 + vi * 20u;
+                    half4 ha = half4(0.0h);
+                    #pragma clang loop unroll(full)
+                    for (uint c = 0u; c < 4u; ++c) {
+                        const uchar4 b = as_type<uchar4>(raw[c]);
+                        const half4 l0 = w_lut_lo[b.x]; const half h0 = half(int(b.x >= 162u) - int(b.x < 81u));
+                        const half4 l1 = w_lut_lo[b.y]; const half h1 = half(int(b.y >= 162u) - int(b.y < 81u));
+                        const half4 l2 = w_lut_lo[b.z]; const half h2 = half(int(b.z >= 162u) - int(b.z < 81u));
+                        const half4 l3 = w_lut_lo[b.w]; const half h3 = half(int(b.w >= 162u) - int(b.w < 81u));
+                        device const half4* x = xp + c * 5u;
+                        ha = fma(l0, x[0], ha);
+                        ha = fma(half4(h0, l1.x, l1.y, l1.z), x[1], ha);
+                        ha = fma(half4(l1.w, h1, l2.x, l2.y), x[2], ha);
+                        ha = fma(half4(l2.z, l2.w, h2, l3.x), x[3], ha);
+                        ha = fma(half4(l3.y, l3.z, l3.w, h3), x[4], ha);
+                    }
+                    acc[0] += float(ha.x + ha.y) + float(ha.z + ha.w);
+                    if (vi_n >= full_v4) break;
+                    vi = vi_n;
+                    raw = PIPE ? raw_n : W_row[vi];
+                }
+            }
+        } else if (fast_k) {
+            for (uint vi = sub_lane; vi < full_v4; vi += 8u) {
+                const uint4 raw = W_row[vi];
+                const uint  k0  = vi * 80u;
+                #pragma clang loop unroll(full)
+                for (uint c = 0u; c < 4u; ++c) {
+                    const uchar4 b = as_type<uchar4>(raw[c]);
+                    const half4 l0 = w_lut_lo[b.x]; const half h0 = half(int(b.x >= 162u) - int(b.x < 81u));
+                    const half4 l1 = w_lut_lo[b.y]; const half h1 = half(int(b.y >= 162u) - int(b.y < 81u));
+                    const half4 l2 = w_lut_lo[b.z]; const half h2 = half(int(b.z >= 162u) - int(b.z < 81u));
+                    const half4 l3 = w_lut_lo[b.w]; const half h3 = half(int(b.w >= 162u) - int(b.w < 81u));
+                    const half4 w1 = half4(h0, l1.x, l1.y, l1.z);
+                    const half4 w2 = half4(l1.w, h1, l2.x, l2.y);
+                    const half4 w3 = half4(l2.z, l2.w, h2, l3.x);
+                    const half4 w4 = half4(l3.y, l3.z, l3.w, h3);
+                    const uint kc = k0 + c * 20u;
+                    #pragma clang loop unroll(full)
+                    for (uint m = 0u; m < MT; ++m) {
+                        if (MT == 2u || m < m_count) {
+                            acc[m] += dot20_act_aligned_f(l0, w1, w2, w3, w4, X + (m_base + m) * p.K + kc);
+                        }
+                    }
+                }
+            }
+        }
+        const uint start_v = fast_k ? full_v4 : 0u;
+        for (uint v_base = start_v; v_base < total_v4; v_base += 8u) {
+            const uint v_idx = v_base + sub_lane;
+            if (v_idx < total_v4) {
+                const uint4 raw = W_row[v_idx];
+                const uint  k0  = v_idx * 80u;
+                #pragma clang loop unroll(full)
+                for (uint c = 0u; c < 4u; ++c) {
+                    const uint kc = k0 + c * 20u;
+                    if (kc >= p.K) continue;
+                    const uchar4 b = as_type<uchar4>(raw[c]);
+                    const half4 l0 = w_lut_lo[b.x]; const half h0 = half(int(b.x >= 162u) - int(b.x < 81u));
+                    const half4 l1 = w_lut_lo[b.y]; const half h1 = half(int(b.y >= 162u) - int(b.y < 81u));
+                    const half4 l2 = w_lut_lo[b.z]; const half h2 = half(int(b.z >= 162u) - int(b.z < 81u));
+                    const half4 l3 = w_lut_lo[b.w]; const half h3 = half(int(b.w >= 162u) - int(b.w < 81u));
+                    const half4 w1 = half4(h0, l1.x, l1.y, l1.z);
+                    const half4 w2 = half4(l1.w, h1, l2.x, l2.y);
+                    const half4 w3 = half4(l2.z, l2.w, h2, l3.x);
+                    const half4 w4 = half4(l3.y, l3.z, l3.w, h3);
+                    #pragma clang loop unroll(full)
+                    for (uint m = 0u; m < MT; ++m) {
+                        if (MT == 1u || MT == 2u || m < m_count) {
+                            acc[m] += dot20_act(l0, w1, w2, w3, w4, X + (m_base + m) * p.K, kc, p.K);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    const float scale = (row < p.N) ? (float(scales[row]) * extra_scale) : 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint m = 0u; m < MT; ++m) {
+        if (MT == 1u || MT == 2u || m < m_count) {
+            float v = acc[m];
+            v += simd_shuffle_xor(v, 4u);
+            v += simd_shuffle_xor(v, 2u);
+            v += simd_shuffle_xor(v, 1u);
+            if (sub_lane == 0u && row < p.N) {
+                Y[(m_base + m) * p.N + row] = half(v * scale);
+            }
+        }
+    }
+}
+
+kernel void gemv_base243_swar_perch(
+    device const half*     X      [[buffer(0)]],
+    device const uint4*    W      [[buffer(1)]],
+    device const half*     scales [[buffer(2)]],
+    device half*           Y      [[buffer(3)]],
+    constant LinearParams& p      [[buffer(4)]],
+    uint                   tid    [[thread_index_in_threadgroup]],
+    uint                   sg_id  [[simdgroup_index_in_threadgroup]],
+    uint                   lane   [[thread_index_in_simdgroup]],
+    uint2                  tg_pos [[threadgroup_position_in_grid]]
+) {
+    threadgroup half4 w_lut_lo[256];
+    for (uint idx = tid; idx < 243u; idx += 64u) {
+        const uint q0 = (idx * 171u) >> 9, q1 = (q0 * 171u) >> 9, q2 = (q1 * 171u) >> 9, q3 = (q2 * 171u) >> 9;
+        w_lut_lo[idx] = half4(half(int(idx - 3u * q0) - 1), half(int(q0 - 3u * q1) - 1),
+                              half(int(q1  - 3u * q2) - 1), half(int(q2 - 3u * q3) - 1));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint row_in_sg = lane >> 3;
+    const uint sub_lane  = lane & 7u;
+    const uint row       = tg_pos.x * 8u + sg_id * 4u + row_in_sg;
+    const uint m_base    = tg_pos.y * 8u;
+    if (m_base >= p.M) return;
+    const uint m_count   = min(8u, p.M - m_base);
+    device const uint4* W_row = W + row * (p.num_k_blocks * 2u);
+
+    if (m_count == 1u)      gemv_base243_perch_impl<1u, true>(X, W_row, scales, Y, w_lut_lo, p, row, sub_lane, m_base, 1u);
+    else if (m_count == 2u) gemv_base243_perch_impl<2u, false>(X, W_row, scales, Y, w_lut_lo, p, row, sub_lane, m_base, 2u);
+    else if (m_count <= 4u) gemv_base243_perch_impl<4u, false>(X, W_row, scales, Y, w_lut_lo, p, row, sub_lane, m_base, m_count);
+    else                    gemv_base243_perch_impl<8u, false>(X, W_row, scales, Y, w_lut_lo, p, row, sub_lane, m_base, m_count);
+}
+
+kernel void gemv_base243_swar_perch_m1_subln(
+    device const half*     X      [[buffer(0)]],
+    device const uint4*    W      [[buffer(1)]],
+    device const half*     scales [[buffer(2)]],
+    device half*           Y      [[buffer(3)]],
+    device const float*    aux    [[buffer(4)]],
+    constant LinearParams& p      [[buffer(5)]],
+    constant SublnParams&  sp     [[buffer(6)]],
+    uint                   tid    [[thread_index_in_threadgroup]],
+    uint                   sg_id  [[simdgroup_index_in_threadgroup]],
+    uint                   lane   [[thread_index_in_simdgroup]],
+    uint                   tg_id  [[threadgroup_position_in_grid]]
+) {
+    threadgroup half4 w_lut_lo[256];
+    for (uint idx = tid; idx < 243u; idx += 64u) {
+        const uint q0 = (idx * 171u) >> 9, q1 = (q0 * 171u) >> 9, q2 = (q1 * 171u) >> 9, q3 = (q2 * 171u) >> 9;
+        w_lut_lo[idx] = half4(half(int(idx - 3u * q0) - 1), half(int(q0 - 3u * q1) - 1),
+                              half(int(q1  - 3u * q2) - 1), half(int(q2 - 3u * q3) - 1));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float ss = 0.0f;
+    for (uint h = 0u; h < sp.n_heads; ++h) ss += aux[1u + h];
+    const float mean_sq = ss / float(sp.n_heads * sp.head_dim);
+    const float inv_rms = (mean_sq + sp.eps > 0.0f) ? rsqrt(mean_sq + sp.eps) : 0.0f;
+
+    const uint row_in_sg = lane >> 3;
+    const uint sub_lane  = lane & 7u;
+    const uint row       = tg_id * 8u + sg_id * 4u + row_in_sg;
+    device const uint4* W_row = W + row * (p.num_k_blocks * 2u);
+    gemv_base243_perch_impl<1u, true>(X, W_row, scales, Y, w_lut_lo, p, row, sub_lane, 0u, 1u, inv_rms);
+}
+
+// -----------------------------------------------------------------------------
+// 10. Per-channel 2-bit SWAR GEMV (zero threadgroup mem, zero barriers, zero
+//     block-scale lookups, software-pipelined uint4 prefetch for MT<=2).
+// -----------------------------------------------------------------------------
+template <uint MT, bool PIPE>
+inline void gemv_2bit_perch_impl(
+    device const half*     X,
+    device const uint*     W_row,
+    device const half*     scales,
+    device half*           Y,
+    constant LinearParams& p,
+    uint                   row,
+    uint                   sub_lane,
+    uint                   m_base,
+    uint                   m_count
+) {
+    const uint total_u32 = p.num_k_blocks * 10u;
+    const uint full_u4   = min(total_u32 >> 2, p.K >> 6);
+    const bool fast_k    = ((p.K & 3u) == 0u) && ((p.w2bit_row_u32_stride & 3u) == 0u);
+    float acc[MT];
+    #pragma clang loop unroll(full)
+    for (uint m = 0u; m < MT; ++m) acc[m] = 0.0f;
+
+    if (row < p.N) {
+        if (fast_k && MT == 1u) {
+            device const uint4* Wr4 = reinterpret_cast<device const uint4*>(W_row);
+            for (uint vi = sub_lane; vi < full_u4; vi += 8u) {
+                const uint4 raw = Wr4[vi];
+                device const half4* xp = reinterpret_cast<device const half4*>(X + m_base * p.K + vi * 64u);
+                half4 h0 = half4(0.0h), h1 = half4(0.0h), sx = half4(0.0h);
+                #pragma clang loop unroll(full)
+                for (uint c = 0u; c < 4u; ++c) {
+                    const uint u = raw[c];
+                    const half4 x0 = xp[c*4+0], x1 = xp[c*4+1], x2 = xp[c*4+2], x3 = xp[c*4+3];
+                    h0 = fma(half4(as_type<uchar4>((u >> 0) & 0x03030303u)), x0, h0);
+                    h1 = fma(half4(as_type<uchar4>((u >> 2) & 0x03030303u)), x1, h1);
+                    h0 = fma(half4(as_type<uchar4>((u >> 4) & 0x03030303u)), x2, h0);
+                    h1 = fma(half4(as_type<uchar4>((u >> 6) & 0x03030303u)), x3, h1);
+                    sx += (x0 + x1) + (x2 + x3);
+                }
+                const half4 d = (h0 + h1) - sx;
+                acc[0] += float(d.x + d.y) + float(d.z + d.w);
+            }
+        } else if (fast_k) {
+            device const uint4* Wr4 = reinterpret_cast<device const uint4*>(W_row);
+            uint vi = sub_lane;
+            if (vi < full_u4) {
+                uint4 raw = Wr4[vi];
+                for (;;) {
+                    const uint  vi_n  = vi + 8u;
+                    const uint4 raw_n = (PIPE && vi_n < full_u4) ? Wr4[vi_n] : uint4(0u);
+                    const uint  k0    = vi * 64u;
+                    #pragma clang loop unroll(full)
+                    for (uint c = 0u; c < 4u; ++c) {
+                        half4 w0, w1, w2, w3;
+                        unpack_2bit_u32(raw[c], w0, w1, w2, w3);
+                        #pragma clang loop unroll(full)
+                        for (uint m = 0u; m < MT; ++m) {
+                            if (MT == 1u || MT == 2u || m < m_count) {
+                                device const half4* xp = reinterpret_cast<device const half4*>(
+                                    X + (m_base + m) * p.K + k0 + c * 16u);
+                                acc[m] += float(dot(w0, xp[0])) + float(dot(w1, xp[1])) +
+                                          float(dot(w2, xp[2])) + float(dot(w3, xp[3]));
+                            }
+                        }
+                    }
+                    if (vi_n >= full_u4) break;
+                    vi = vi_n;
+                    raw = PIPE ? raw_n : Wr4[vi];
+                }
+            }
+        }
+        const uint start_u = fast_k ? (full_u4 * 4u) : 0u;
+        for (uint u_base = start_u; u_base < total_u32; u_base += 8u) {
+            const uint u_idx = u_base + sub_lane;
+            if (u_idx < total_u32 && u_idx * 16u < p.K) {
+                const uint k0 = u_idx * 16u;
+                half4 w0, w1, w2, w3;
+                unpack_2bit_u32(W_row[u_idx], w0, w1, w2, w3);
+                #pragma clang loop unroll(full)
+                for (uint m = 0u; m < MT; ++m) {
+                    if (MT == 1u || MT == 2u || m < m_count) {
+                        device const half* Xm = X + (m_base + m) * p.K;
+                        acc[m] += float(dot(w0, load_x4_safe(Xm, k0 + 0u,  p.K))) +
+                                  float(dot(w1, load_x4_safe(Xm, k0 + 4u,  p.K))) +
+                                  float(dot(w2, load_x4_safe(Xm, k0 + 8u,  p.K))) +
+                                  float(dot(w3, load_x4_safe(Xm, k0 + 12u, p.K)));
+                    }
+                }
+            }
+        }
+    }
+
+    const float scale = (row < p.N) ? float(scales[row]) : 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint m = 0u; m < MT; ++m) {
+        if (MT == 1u || MT == 2u || m < m_count) {
+            float v = acc[m];
+            v += simd_shuffle_xor(v, 4u);
+            v += simd_shuffle_xor(v, 2u);
+            v += simd_shuffle_xor(v, 1u);
+            if (sub_lane == 0u && row < p.N) {
+                Y[(m_base + m) * p.N + row] = half(v * scale);
+            }
+        }
+    }
+}
+
+kernel void gemv_2bit_perch(
+    device const half*     X      [[buffer(0)]],
+    device const uint*     W      [[buffer(1)]],
+    device const half*     scales [[buffer(2)]],
+    device half*           Y      [[buffer(3)]],
+    constant LinearParams& p      [[buffer(4)]],
+    uint                   sg_id  [[simdgroup_index_in_threadgroup]],
+    uint                   lane   [[thread_index_in_simdgroup]],
+    uint2                  tg_pos [[threadgroup_position_in_grid]]
+) {
+    const uint row_in_sg = lane >> 3;
+    const uint sub_lane  = lane & 7u;
+    const uint row       = tg_pos.x * 16u + sg_id * 4u + row_in_sg;
+    const uint m_base    = tg_pos.y * 8u;
+    if (m_base >= p.M) return;
+    const uint m_count   = min(8u, p.M - m_base);
+    device const uint* W_row = W + row * p.w2bit_row_u32_stride;
+
+    if (m_count == 1u)      gemv_2bit_perch_impl<1u, true>(X, W_row, scales, Y, p, row, sub_lane, m_base, 1u);
+    else if (m_count == 2u) gemv_2bit_perch_impl<2u, true>(X, W_row, scales, Y, p, row, sub_lane, m_base, 2u);
+    else if (m_count <= 4u) gemv_2bit_perch_impl<4u, false>(X, W_row, scales, Y, p, row, sub_lane, m_base, m_count);
+    else                    gemv_2bit_perch_impl<8u, false>(X, W_row, scales, Y, p, row, sub_lane, m_base, m_count);
+}
+
+
+// -----------------------------------------------------------------------------
+// 11. Stage 3 M==1 zero-sx 2-bit per-channel GEMVs (PIPE=true, 2 SGs x 4 rows x
+//     8 lanes = 8 rows/TG, per-uint4 FP32 accum, scalar aux[0] / subln folding).
+// -----------------------------------------------------------------------------
+inline float gemv_2bit_m1_dot(
+    device const half*  X,
+    device const uint4* Wr4,
+    uint                full_u4,
+    uint                sub_lane
+) {
+    float acc = 0.0f;
+    uint vi = sub_lane;
+    if (vi < full_u4) {
+        uint4 raw = Wr4[vi];
+        device const half4* X4 = reinterpret_cast<device const half4*>(X);
+        for (;;) {
+            const uint  vi_n  = vi + 8u;
+            const uint4 raw_n = (vi_n < full_u4) ? Wr4[vi_n] : uint4(0u);
+            device const half4* xp = X4 + vi * 16u;
+            half4 h0 = half4(0.0h), h1 = half4(0.0h);
+            #pragma clang loop unroll(full)
+            for (uint c = 0u; c < 4u; ++c) {
+                const uint u = raw[c];
+                h0 = fma(half4(as_type<uchar4>((u >> 0) & 0x03030303u)), xp[c*4+0], h0);
+                h1 = fma(half4(as_type<uchar4>((u >> 2) & 0x03030303u)), xp[c*4+1], h1);
+                h0 = fma(half4(as_type<uchar4>((u >> 4) & 0x03030303u)), xp[c*4+2], h0);
+                h1 = fma(half4(as_type<uchar4>((u >> 6) & 0x03030303u)), xp[c*4+3], h1);
+            }
+            const half4 d = h0 + h1;
+            acc += float(d.x + d.y) + float(d.z + d.w);
+            if (vi_n >= full_u4) break;
+            vi = vi_n;
+            raw = raw_n;
+        }
+    }
+    acc += simd_shuffle_xor(acc, 4u);
+    acc += simd_shuffle_xor(acc, 2u);
+    acc += simd_shuffle_xor(acc, 1u);
+    return acc;
+}
+
+kernel void gemv_2bit_perch_m1_nosx(
+    device const half*     X      [[buffer(0)]],
+    device const uint4*    W      [[buffer(1)]],
+    device const half*     scales [[buffer(2)]],
+    device half*           Y      [[buffer(3)]],
+    device const float*    aux    [[buffer(4)]],
+    constant LinearParams& p      [[buffer(5)]],
+    uint                   sg_id  [[simdgroup_index_in_threadgroup]],
+    uint                   lane   [[thread_index_in_simdgroup]],
+    uint                   tg_id  [[threadgroup_position_in_grid]]
+) {
+    const uint row_in_sg = lane >> 3;
+    const uint sub_lane  = lane & 7u;
+    const uint row       = tg_id * 8u + sg_id * 4u + row_in_sg;
+    if (row >= p.N) return;
+    const uint u4_stride = p.w2bit_row_u32_stride >> 2;
+    const uint full_u4   = p.K >> 6;
+    const float v = gemv_2bit_m1_dot(X, W + ulong(row) * u4_stride, full_u4, sub_lane);
+    if (sub_lane == 0u) {
+        Y[row] = half((v - aux[0]) * float(scales[row]));
+    }
+}
+
+kernel void gemv_2bit_perch_m1_subln(
+    device const half*     X      [[buffer(0)]],
+    device const uint4*    W      [[buffer(1)]],
+    device const half*     scales [[buffer(2)]],
+    device half*           Y      [[buffer(3)]],
+    device const float*    aux    [[buffer(4)]],
+    constant LinearParams& p      [[buffer(5)]],
+    constant SublnParams&  sp     [[buffer(6)]],
+    uint                   sg_id  [[simdgroup_index_in_threadgroup]],
+    uint                   lane   [[thread_index_in_simdgroup]],
+    uint                   tg_id  [[threadgroup_position_in_grid]]
+) {
+    const uint row_in_sg = lane >> 3;
+    const uint sub_lane  = lane & 7u;
+    const uint row       = tg_id * 8u + sg_id * 4u + row_in_sg;
+    if (row >= p.N) return;
+    const uint u4_stride = p.w2bit_row_u32_stride >> 2;
+    const uint full_u4   = p.K >> 6;
+    const float v = gemv_2bit_m1_dot(X, W + ulong(row) * u4_stride, full_u4, sub_lane);
+    if (sub_lane == 0u) {
+        float ss = 0.0f, xs = 0.0f;
+        for (uint h = 0u; h < sp.n_heads; ++h) {
+            ss += aux[1u + h];
+            xs += aux[33u + h];
+        }
+        const float mean_sq = ss / float(sp.n_heads * sp.head_dim);
+        const float inv_rms = (mean_sq + sp.eps > 0.0f) ? rsqrt(mean_sq + sp.eps) : 0.0f;
+        Y[row] = half((v - xs) * float(scales[row]) * inv_rms);
+    }
+}
+
+
+// -----------------------------------------------------------------------------
+// 12. Group-128 symmetric ternary 2-bit GEMV (Ternary-Bonsai / Qwen3 style).
+//     SWAR uint32 order: (u >> (2*j)) & 0x03030303u maps directly to xp[c*4+j].
+//     Each 128-weight group = 2 uint4 loads + 1 FP16 scale (w = q - 1).
+//     4 SGs x 4 rows x 8 lanes = 16 rows/TG, PIPE=true for MT==1.
+// -----------------------------------------------------------------------------
+template <uint MT, bool PIPE>
+inline void gemv_2bit_g128_impl(
+    device const half*     X,
+    device const uint4*    W_row,   // [num_g128 * 2] uint4
+    device const half*     S_row,   // [num_g128] half
+    device half*           Y,
+    constant LinearParams& p,
+    uint                   row,
+    uint                   sub_lane,
+    uint                   m_base,
+    uint                   m_count
+) {
+    const uint num_g = p.K >> 7; // K / 128
+    float acc[MT];
+    #pragma clang loop unroll(full)
+    for (uint m = 0u; m < MT; ++m) acc[m] = 0.0f;
+
+    if (row < p.N) {
+        if (MT == 1u) {
+            uint g = sub_lane;
+            if (g < num_g) {
+                uint4 r0 = W_row[g * 2u + 0u];
+                uint4 r1 = W_row[g * 2u + 1u];
+                float sg = float(S_row[g]);
+                device const half4* X4 = reinterpret_cast<device const half4*>(X + m_base * p.K);
+                for (;;) {
+                    const uint  gn  = g + 8u;
+                    const uint4 r0n = (PIPE && gn < num_g) ? W_row[gn * 2u + 0u] : uint4(0u);
+                    const uint4 r1n = (PIPE && gn < num_g) ? W_row[gn * 2u + 1u] : uint4(0u);
+                    const float sgn = (PIPE && gn < num_g) ? float(S_row[gn]) : 0.0f;
+                    device const half4* xp = X4 + g * 32u;
+                    half4 h0 = half4(0.0h), h1 = half4(0.0h), sx = half4(0.0h);
+                    #pragma clang loop unroll(full)
+                    for (uint c = 0u; c < 4u; ++c) {
+                        const uint u0 = r0[c];
+                        const half4 x0 = xp[c*4+0], x1 = xp[c*4+1], x2 = xp[c*4+2], x3 = xp[c*4+3];
+                        h0 = fma(half4(as_type<uchar4>((u0 >> 0) & 0x03030303u)), x0, h0);
+                        h1 = fma(half4(as_type<uchar4>((u0 >> 2) & 0x03030303u)), x1, h1);
+                        h0 = fma(half4(as_type<uchar4>((u0 >> 4) & 0x03030303u)), x2, h0);
+                        h1 = fma(half4(as_type<uchar4>((u0 >> 6) & 0x03030303u)), x3, h1);
+                        sx += (x0 + x1) + (x2 + x3);
+                    }
+                    #pragma clang loop unroll(full)
+                    for (uint c = 0u; c < 4u; ++c) {
+                        const uint u1 = r1[c];
+                        const half4 x0 = xp[16+c*4+0], x1 = xp[16+c*4+1], x2 = xp[16+c*4+2], x3 = xp[16+c*4+3];
+                        h0 = fma(half4(as_type<uchar4>((u1 >> 0) & 0x03030303u)), x0, h0);
+                        h1 = fma(half4(as_type<uchar4>((u1 >> 2) & 0x03030303u)), x1, h1);
+                        h0 = fma(half4(as_type<uchar4>((u1 >> 4) & 0x03030303u)), x2, h0);
+                        h1 = fma(half4(as_type<uchar4>((u1 >> 6) & 0x03030303u)), x3, h1);
+                        sx += (x0 + x1) + (x2 + x3);
+                    }
+                    const half4 d = (h0 + h1) - sx;
+                    acc[0] += (float(d.x + d.y) + float(d.z + d.w)) * sg;
+                    if (gn >= num_g) break;
+                    g = gn;
+                    r0 = PIPE ? r0n : W_row[g * 2u + 0u];
+                    r1 = PIPE ? r1n : W_row[g * 2u + 1u];
+                    sg = PIPE ? sgn : float(S_row[g]);
+                }
+            }
+        } else {
+            for (uint g = sub_lane; g < num_g; g += 8u) {
+                const uint4 r0 = W_row[g * 2u + 0u];
+                const uint4 r1 = W_row[g * 2u + 1u];
+                const float sg = float(S_row[g]);
+                half4 gsum[MT];
+                #pragma clang loop unroll(full)
+                for (uint m = 0u; m < MT; ++m) gsum[m] = half4(0.0h);
+                #pragma clang loop unroll(full)
+                for (uint half_i = 0u; half_i < 2u; ++half_i) {
+                    const uint4 rr = (half_i == 0u) ? r0 : r1;
+                    #pragma clang loop unroll(full)
+                    for (uint c = 0u; c < 4u; ++c) {
+                        half4 w0, w1, w2, w3;
+                        unpack_2bit_u32(rr[c], w0, w1, w2, w3);
+                        const uint k_off = g * 128u + half_i * 64u + c * 16u;
+                        #pragma clang loop unroll(full)
+                        for (uint m = 0u; m < MT; ++m) {
+                            if (MT == 2u || m < m_count) {
+                                device const half4* xp = reinterpret_cast<device const half4*>(X + (m_base + m) * p.K + k_off);
+                                gsum[m] = fma(w0, xp[0], gsum[m]);
+                                gsum[m] = fma(w1, xp[1], gsum[m]);
+                                gsum[m] = fma(w2, xp[2], gsum[m]);
+                                gsum[m] = fma(w3, xp[3], gsum[m]);
+                            }
+                        }
+                    }
+                }
+                #pragma clang loop unroll(full)
+                for (uint m = 0u; m < MT; ++m) {
+                    if (MT == 2u || m < m_count) {
+                        acc[m] += (float(gsum[m].x + gsum[m].y) + float(gsum[m].z + gsum[m].w)) * sg;
+                    }
+                }
+            }
+        }
+    }
+
+    #pragma clang loop unroll(full)
+    for (uint m = 0u; m < MT; ++m) {
+        if (MT == 1u || MT == 2u || m < m_count) {
+            float v = acc[m];
+            v += simd_shuffle_xor(v, 4u);
+            v += simd_shuffle_xor(v, 2u);
+            v += simd_shuffle_xor(v, 1u);
+            if (sub_lane == 0u && row < p.N) Y[(m_base + m) * p.N + row] = half(v);
+        }
+    }
+}
+
+kernel void gemv_2bit_g128(
+    device const half*     X      [[buffer(0)]],
+    device const uint4*    W      [[buffer(1)]],
+    device const half*     scales [[buffer(2)]],
+    device half*           Y      [[buffer(3)]],
+    constant LinearParams& p      [[buffer(4)]],
+    uint                   sg_id  [[simdgroup_index_in_threadgroup]],
+    uint                   lane   [[thread_index_in_simdgroup]],
+    uint2                  tg_pos [[threadgroup_position_in_grid]]
+) {
+    const uint row_in_sg = lane >> 3;
+    const uint sub_lane  = lane & 7u;
+    const uint row       = tg_pos.x * 16u + sg_id * 4u + row_in_sg;
+    const uint m_base    = tg_pos.y * 8u;
+    if (m_base >= p.M) return;
+    const uint m_count   = min(8u, p.M - m_base);
+    const uint num_g     = p.K >> 7;
+    device const uint4* W_row = W + ulong(row) * (num_g * 2u);
+    device const half*  S_row = scales + ulong(row) * num_g;
+
+    if (m_count == 1u)      gemv_2bit_g128_impl<1u, false>(X, W_row, S_row, Y, p, row, sub_lane, m_base, 1u);
+    else if (m_count == 2u) gemv_2bit_g128_impl<2u, false>(X, W_row, S_row, Y, p, row, sub_lane, m_base, 2u);
+    else if (m_count <= 4u) gemv_2bit_g128_impl<4u, false>(X, W_row, S_row, Y, p, row, sub_lane, m_base, m_count);
+    else                    gemv_2bit_g128_impl<8u, false>(X, W_row, S_row, Y, p, row, sub_lane, m_base, m_count);
+}
+
+// -----------------------------------------------------------------------------
+// Stage 6: Zero-branch NOSX+ONEW g128 M=1 GEMV (SG=2, LR=4 -> 16 rows/TG, 64T)
+// Probe winner on Bonsai-4B: 204-249 GB/s (up to 2.6x faster than b_4_8 on QKV)
+// -----------------------------------------------------------------------------
+kernel void gemv_2bit_g128_m1_nosx(
+    device const half*     X      [[buffer(0)]],
+    device const uint4*    W      [[buffer(1)]],
+    device const half*     scales [[buffer(2)]],
+    device half*           Y      [[buffer(3)]],
+    device const float*    GS     [[buffer(4)]], // [K / 128] group sums of X
+    constant LinearParams& p      [[buffer(5)]],
+    uint                   sg_id  [[simdgroup_index_in_threadgroup]],
+    uint                   lane   [[thread_index_in_simdgroup]],
+    uint2                  tg_pos [[threadgroup_position_in_grid]]
+) {
+    const uint row = tg_pos.x * 16u + sg_id * 8u + (lane >> 2);
+    const uint sl  = lane & 3u;
+    if (row >= p.N) return;
+    const uint ng = p.K >> 7;
+    device const uint4* Wr = W + ulong(row) * (ng * 2u);
+    device const half*  Sr = scales + ulong(row) * ng;
+    device const half4* X4 = reinterpret_cast<device const half4*>(X);
+    float acc = 0.0f;
+    for (uint g = sl; g < ng; g += 4u) {
+        const uint4 r0 = Wr[g * 2u + 0u];
+        const uint4 r1 = Wr[g * 2u + 1u];
+        device const half4* xp = X4 + g * 32u;
+        half4 h = 0.0h;
+        #pragma clang loop unroll(full)
+        for (uint hi = 0u; hi < 2u; ++hi) {
+            const uint4 rr = (hi == 0u) ? r0 : r1;
+            device const half4* xh = xp + hi * 16u;
+            #pragma clang loop unroll(full)
+            for (uint c = 0u; c < 4u; ++c) {
+                const uint u = rr[c];
+                #pragma clang loop unroll(full)
+                for (uint j = 0u; j < 4u; ++j) {
+                    h = fma(half4(as_type<uchar4>((u >> (j * 2u)) & 0x03030303u)), xh[c * 4u + j], h);
+                }
+            }
+        }
+        acc += ((float(h.x + h.y) + float(h.z + h.w)) - GS[g]) * float(Sr[g]);
+    }
+    acc += simd_shuffle_xor(acc, 2u);
+    acc += simd_shuffle_xor(acc, 1u);
+    if (sl == 0u) Y[row] = half(acc);
+}

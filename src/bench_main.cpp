@@ -102,9 +102,11 @@ void run_perch_verification(ternary::MetalContext& ctx) {
     if (!ctx.has_mpp_tensor_ops()) return;
     std::printf("--- Per-Channel MPP Verification (1 scale/row, BitNet b1.58 mode) ---\n");
     const std::pair<std::size_t, std::size_t> shapes[] = {
-        {1005, 1000}, {1024, 1024}, {4096, 14336}
+        {1005, 1000}, {1024, 1000}, {1024, 1024}, {2560, 6912}, {4096, 14336}
     };
     const KernelKind pch_kernels[] = {
+        KernelKind::GemvBase243SwarPerCh,
+        KernelKind::Gemv2BitPerCh,
         KernelKind::GemmInt4MppPerCh,
         KernelKind::GemmW4A8MppPerCh,
         KernelKind::GemmW8A8MppPerCh
@@ -121,8 +123,8 @@ void run_perch_verification(ternary::MetalContext& ctx) {
         }
         auto packed = pack_all_layouts(sw.trits.data(), sw.scales_fp16.data(), N, K);
         DualTernaryLinear layer(ctx, packed);
-        const std::vector<std::size_t> ms = (N == 4096) ? std::vector<std::size_t>{1, 4}
-                                                        : std::vector<std::size_t>{1, 17, 65};
+        const std::vector<std::size_t> ms = (N >= 2560) ? std::vector<std::size_t>{1, 4}
+                                                        : std::vector<std::size_t>{1, 2, 4, 8, 9, 17, 65};
         for (std::size_t M : ms) {
             auto X_host = generate_activations_fp16(M, K, 2026 + M);
             std::vector<float> Y_ref(M * N, 0.0f);
@@ -145,7 +147,9 @@ void run_perch_verification(ternary::MetalContext& ctx) {
                     err_sq += static_cast<double>(d) * static_cast<double>(d);
                 }
                 const double nrmse = (ref_rms > 0.0) ? (std::sqrt(err_sq / static_cast<double>(Y_ref.size())) / ref_rms) : 0.0;
-                const bool is_exact = (k == KernelKind::GemmInt4MppPerCh);
+                const bool is_exact = (k == KernelKind::GemmInt4MppPerCh ||
+                                       k == KernelKind::GemvBase243SwarPerCh ||
+                                       k == KernelKind::Gemv2BitPerCh);
                 const bool ok = is_exact ? (max_abs < 3.0e-2f) : (nrmse < 0.01);
                 std::printf("  [VERIFY %-22s] [%4zux%-5zu, M=%-3zu] max_abs=%.5f nrmse=%.5f %s\n",
                             kernel_kind_name(k), N, K, M, max_abs, nrmse, ok ? "PASS" : "FAIL");
@@ -261,8 +265,12 @@ void run_full_sweep(ternary::MetalContext& ctx, double bw_ceiling_gbps) {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        bool verify_only = false;
+        for (int i = 1; i < argc; ++i) {
+            if (std::string(argv[i]) == "--verify-only") verify_only = true;
+        }
         ternary::MetalContext ctx;
         std::printf("=== DualTernaryLinear Full Suite ===\n");
         std::printf("Device           : %s\n", ctx.device_name().c_str());
@@ -270,12 +278,16 @@ int main() {
                     ctx.using_offline_metallib() ? "Offline (.metallib)" : "Runtime compiled (-O3)");
         std::printf("Metal 4.1 MPP    : %s\n",
                     ctx.has_mpp_tensor_ops() ? "ENABLED (mpp::tensor_ops::matmul2d)" : "unavailable (Metal 3.1 fallback)");
-        const double bw_1g = ctx.measure_bandwidth_ceiling_gbps(1024ULL * 1024ULL * 1024ULL, 3, 10);
-        std::printf("DRAM Read Ceiling: %.2f GB/s (1024 MB)\n\n", bw_1g);
+        const double bw_1g = verify_only ? 0.0 : ctx.measure_bandwidth_ceiling_gbps(1024ULL * 1024ULL * 1024ULL, 3, 10);
+        if (!verify_only) {
+            std::printf("DRAM Read Ceiling: %.2f GB/s (1024 MB)\n\n", bw_1g);
+        }
 
         run_verification(ctx);
         run_perch_verification(ctx);
-        run_full_sweep(ctx, bw_1g);
+        if (!verify_only) {
+            run_full_sweep(ctx, bw_1g);
+        }
         return 0;
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "Fatal error: %s\n", ex.what());

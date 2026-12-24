@@ -1,0 +1,914 @@
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <random>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "bonsai2_mtp.hpp"
+
+namespace {
+
+#pragma pack(push, 1)
+struct Bq35Header {
+    char     magic[8];
+    uint32_t version, num_layers, hidden, inter, nh, nkv, hd;
+    uint32_t nk, nv, dk, dv, conv_k, vocab, tie_emb, had_block;
+    float    eps, rope_theta;
+    uint32_t rotary_dim, eos_token_id;
+};
+#pragma pack(pop)
+static_assert(sizeof(Bq35Header) == 84, "Bq35Header must be 84 bytes");
+
+struct Q35LinearParams { uint32_t M, N, K, num_g; };
+struct Q35NormParams   { uint32_t M, D; float eps; uint32_t pad; };
+struct Q35FwhtParams   { uint32_t M, D, block, inverse; float inv_sqrt_b; uint32_t p0, p1, p2; };
+struct Q35GdnParams    { uint32_t M, nk, nv, dk, dv, conv_k; float eps; uint32_t pad; };
+struct Q35AttnParams   { uint32_t M, nh, nkv, hd, rotary_dim, pos, max_seq, pad; float eps, theta, scale, pad2; };
+
+struct Q2Proj {
+    uint32_t N = 0, K = 0;
+    id<MTLBuffer> w = nil;
+    id<MTLBuffer> s = nil;
+};
+
+struct Q35Layer {
+    bool is_linear = false;
+    id<MTLBuffer> in_norm = nil, post_norm = nil;
+    // GDN
+    id<MTLBuffer> gdn_signs = nil, in_a = nil, in_b = nil, conv_w = nil, A_log = nil, dt_bias = nil, gdn_norm = nil, out_signs = nil;
+    Q2Proj in_qkv, in_z, out_proj;
+    id<MTLBuffer> conv_pool = nil, ssm_pool = nil;
+    uint32_t cur_slot = 0;
+    // Full Attention
+    id<MTLBuffer> qkv_signs = nil, q_norm = nil, k_norm = nil, o_signs = nil;
+    Q2Proj qkv_proj, o_proj;
+    id<MTLBuffer> k_cache = nil, v_cache = nil;
+    // MLP
+    id<MTLBuffer> gu_signs = nil, down_signs = nil;
+    Q2Proj gu_proj, down_proj;
+};
+
+static id<MTLBuffer> read_buf(id<MTLDevice> dev, std::ifstream& ifs, std::size_t nbytes) {
+    id<MTLBuffer> b = [dev newBufferWithLength:std::max<std::size_t>(16, nbytes) options:MTLResourceStorageModeShared];
+    ifs.read(static_cast<char*>(b.contents), nbytes);
+    if (!ifs) throw std::runtime_error("Truncated .bq35 read");
+    return b;
+}
+
+static Q2Proj read_q2(id<MTLDevice> dev, std::ifstream& ifs) {
+    Q2Proj p;
+    ifs.read(reinterpret_cast<char*>(&p.N), 4);
+    ifs.read(reinterpret_cast<char*>(&p.K), 4);
+    if (!ifs || (p.K & 127u) != 0u) throw std::runtime_error("Invalid Q2Proj header in .bq35");
+    p.w = read_buf(dev, ifs, std::size_t(p.N) * (p.K / 16) * 4);
+    p.s = read_buf(dev, ifs, std::size_t(p.N) * (p.K / 128) * 2);
+    return p;
+}
+
+static std::vector<uint32_t> parse_ids(const std::string& csv) {
+    std::vector<uint32_t> out; std::stringstream ss(csv); std::string t;
+    while (std::getline(ss, t, ',')) if (!t.empty()) out.push_back(static_cast<uint32_t>(std::stoul(t)));
+    return out;
+}
+
+struct ProbDist {
+    std::vector<std::pair<uint32_t, float>> items;
+    float lookup(uint32_t id) const {
+        for (const auto& kv : items) if (kv.first == id) return kv.second;
+        return 0.0f;
+    }
+};
+
+static ProbDist build_top_p_dist(const float* logits, uint32_t V, float temp, float top_p) {
+    float mx = -1e30f; for (uint32_t i = 0; i < V; ++i) mx = std::max(mx, logits[i]);
+    const float inv_t = 1.0f / temp;
+    ProbDist out; out.items.reserve(256); float sum = 0.0f;
+    for (uint32_t i = 0; i < V; ++i) {
+        const float z = (logits[i] - mx) * inv_t;
+        if (z > -18.0f) { float p = std::exp(z); out.items.push_back({i, p}); sum += p; }
+    }
+    if (out.items.empty()) return out;
+    std::sort(out.items.begin(), out.items.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+    float target = std::clamp(top_p, 0.01f, 1.0f) * sum, cum = 0.0f;
+    std::size_t keep = out.items.size();
+    for (std::size_t i = 0; i < out.items.size(); ++i) { cum += out.items[i].second; if (cum >= target) { keep = i + 1; break; } }
+    out.items.resize(keep);
+    const float inv_c = 1.0f / std::max(cum, 1e-12f);
+    for (auto& kv : out.items) kv.second *= inv_c;
+    return out;
+}
+
+static uint32_t sample_dist(const ProbDist& d, std::mt19937& rng) {
+    if (d.items.empty()) return 0u;
+    float r = std::uniform_real_distribution<float>(0.0f, 1.0f)(rng), acc = 0.0f;
+    for (const auto& kv : d.items) { acc += kv.second; if (acc >= r) return kv.first; }
+    return d.items.back().first;
+}
+
+static uint32_t sample_residual(const ProbDist& p, const ProbDist& q, std::mt19937& rng) {
+    std::vector<std::pair<uint32_t, float>> res; res.reserve(p.items.size());
+    float sum = 0.0f;
+    for (const auto& kv : p.items) {
+        const float diff = std::max(0.0f, kv.second - q.lookup(kv.first));
+        if (diff > 0.0f) { res.push_back({kv.first, diff}); sum += diff; }
+    }
+    if (sum <= 1e-12f) return sample_dist(p, rng);
+    float r = std::uniform_real_distribution<float>(0.0f, sum)(rng), acc = 0.0f;
+    for (const auto& kv : res) { acc += kv.second; if (acc >= r) return kv.first; }
+    return res.back().first;
+}
+
+struct Q35Psos {
+    id<MTLComputePipelineState> fwht, rms, fused_add_rms, dense_mv, swiglu, embed, q2_m1, q2_m2, q2_m3, q2_m4;
+    id<MTLComputePipelineState> lm, lm_arg, arg_red, lm_top2, top2_red, lm2, lm3, lm4, arg_red_mt, q4, q4_m2, cat2;
+    id<MTLComputePipelineState> gdn_conv, gdn_rec, full_attn;
+    id<MTLComputePipelineState> q2_mpp32, q2_mpp64;
+};
+
+static id<MTLComputePipelineState> make_pso(id<MTLDevice> dev, id<MTLLibrary> lib, const char* nm) {
+    NSError* err = nil;
+    id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:nm]];
+    if (!fn) throw std::runtime_error(std::string("Missing Q35 kernel: ") + nm);
+    id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:fn error:&err];
+    if (!p) throw std::runtime_error(std::string("PSO error for ") + nm);
+    return p;
+}
+
+static void enc_fwht(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MTLBuffer> x, id<MTLBuffer> signs,
+                     id<MTLBuffer> out, id<MTLBuffer> gs, uint32_t M, uint32_t D, uint32_t block, uint32_t inverse) {
+    Q35FwhtParams fp{M, D, block, inverse, 1.0f / std::sqrt(float(block)), 0, 0, 0};
+    [e setComputePipelineState:ps.fwht];
+    [e setBuffer:x offset:0 atIndex:0]; [e setBuffer:signs offset:0 atIndex:1];
+    [e setBuffer:out offset:0 atIndex:2]; [e setBuffer:gs offset:0 atIndex:3];
+    [e setBytes:&fp length:sizeof(fp) atIndex:4];
+    [e dispatchThreadgroups:MTLSizeMake(D / block, M, 1) threadsPerThreadgroup:MTLSizeMake(block >> 2, 1, 1)];
+}
+
+static void enc_q2(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MTLBuffer> x, id<MTLBuffer> gs,
+                   const Q2Proj& pr, id<MTLBuffer> y, uint32_t M) {
+    const uint32_t ng = pr.K >> 7;
+    if (M >= 8u && ps.q2_mpp32 != nil) {
+        const bool use64 = (M > 48u && ps.q2_mpp64 != nil);
+        const uint32_t bm = use64 ? 64u : 32u;
+        Q35LinearParams lp{M, pr.N, pr.K, ng};
+        [e setComputePipelineState:(use64 ? ps.q2_mpp64 : ps.q2_mpp32)];
+        [e setBuffer:x offset:0 atIndex:0]; [e setBuffer:pr.w offset:0 atIndex:1];
+        [e setBuffer:pr.s offset:0 atIndex:2]; [e setBuffer:y offset:0 atIndex:3];
+        [e setBytes:&lp length:sizeof(lp) atIndex:4];
+        [e dispatchThreadgroups:MTLSizeMake((pr.N + 63u) / 64u, (M + bm - 1u) / bm, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return;
+    }
+    const uint32_t n_tg = (pr.N + 7u) / 8u;
+    const uint32_t full4 = M >> 2;
+    if (full4 > 0u) {
+        Q35LinearParams lp{full4 * 4u, pr.N, pr.K, ng};
+        [e setComputePipelineState:ps.q2_m4];
+        [e setBuffer:x offset:0 atIndex:0]; [e setBuffer:pr.w offset:0 atIndex:1]; [e setBuffer:pr.s offset:0 atIndex:2];
+        [e setBuffer:y offset:0 atIndex:3]; [e setBuffer:gs offset:0 atIndex:4]; [e setBytes:&lp length:sizeof(lp) atIndex:5];
+        [e dispatchThreadgroups:MTLSizeMake(n_tg, full4, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    }
+    const uint32_t rem = M & 3u;
+    if (rem > 0u) {
+        const uint32_t done = full4 * 4u;
+        Q35LinearParams lp{rem, pr.N, pr.K, ng};
+        id<MTLComputePipelineState> p = (rem == 1u) ? ps.q2_m1 : (rem == 2u) ? ps.q2_m2 : ps.q2_m3;
+        [e setComputePipelineState:p];
+        [e setBuffer:x offset:NSUInteger(done) * pr.K * 2 atIndex:0]; [e setBuffer:pr.w offset:0 atIndex:1];
+        [e setBuffer:pr.s offset:0 atIndex:2]; [e setBuffer:y offset:NSUInteger(done) * pr.N * 2 atIndex:3];
+        [e setBuffer:gs offset:NSUInteger(done) * ng * 4 atIndex:4]; [e setBytes:&lp length:sizeof(lp) atIndex:5];
+        [e dispatchThreadgroups:MTLSizeMake(n_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    }
+}
+
+static void enc_norm(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MTLBuffer> y, id<MTLBuffer> r,
+                     id<MTLBuffer> w, id<MTLBuffer> out, uint32_t M, uint32_t D, float eps) {
+    Q35NormParams np{M, D, eps, 0};
+    if (r) {
+        [e setComputePipelineState:ps.fused_add_rms];
+        [e setBuffer:y offset:0 atIndex:0]; [e setBuffer:r offset:0 atIndex:1];
+        [e setBuffer:w offset:0 atIndex:2]; [e setBuffer:out offset:0 atIndex:3];
+        [e setBytes:&np length:sizeof(np) atIndex:4];
+    } else {
+        [e setComputePipelineState:ps.rms];
+        [e setBuffer:y offset:0 atIndex:0]; [e setBuffer:w offset:0 atIndex:1];
+        [e setBuffer:out offset:0 atIndex:2]; [e setBytes:&np length:sizeof(np) atIndex:3];
+    }
+    [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+static void enc_q35_attn(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, const Bq35Header& hdr,
+                         const Q35Layer& ly, id<MTLBuffer> qkv, id<MTLBuffer> attn_out,
+                         uint32_t M, uint32_t pos, uint32_t max_seq) {
+    [e setComputePipelineState:ps.full_attn];
+    const uint32_t qkv_stride = hdr.nh * 512u + 2u * hdr.nkv * 256u;
+    const uint32_t o_stride   = hdr.nh * 256u;
+    for (uint32_t m = 0; m < M; ++m) {
+        Q35AttnParams ap{1u, hdr.nh, hdr.nkv, hdr.hd, hdr.rotary_dim, pos + m, max_seq, 0u,
+                         hdr.eps, hdr.rope_theta, 1.0f / std::sqrt(float(hdr.hd)), 0.0f};
+        [e setBuffer:qkv offset:NSUInteger(m) * qkv_stride * 2 atIndex:0];
+        [e setBuffer:ly.k_cache offset:0 atIndex:1]; [e setBuffer:ly.v_cache offset:0 atIndex:2];
+        [e setBuffer:attn_out offset:NSUInteger(m) * o_stride * 2 atIndex:3];
+        [e setBuffer:ly.q_norm offset:0 atIndex:4]; [e setBuffer:ly.k_norm offset:0 atIndex:5];
+        [e setBytes:&ap length:sizeof(ap) atIndex:6];
+        [e dispatchThreadgroups:MTLSizeMake(hdr.nh, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+}
+
+} // namespace
+
+int main(int argc, char** argv) { @autoreleasepool {
+    try {
+        std::string model_path = "models/bonsai-2-4b.bq35";
+        std::string mtp_path;
+        std::string prompt_csv = "760,6511,314,9338,369";
+        int max_new = 64; uint32_t max_seq = 1024, draft_k = 1;
+        float temp = 0.0f, top_p = 0.9f, adapt_thresh = 2.0f; uint32_t seed = 42;
+        bool profile = false, top5 = false;
+        int async_depth = 4;
+        for (int i = 1; i < argc; ++i) {
+            std::string a = argv[i];
+            if (a == "--model" && i + 1 < argc) model_path = argv[++i];
+            else if (a == "--mtp" && i + 1 < argc) mtp_path = argv[++i];
+            else if (a == "--draft-k" && i + 1 < argc) draft_k = static_cast<uint32_t>(std::clamp(std::atoi(argv[++i]), 0, 3));
+            else if (a == "--adapt-thresh" && i + 1 < argc) adapt_thresh = std::stof(argv[++i]);
+            else if (a == "--prompt-ids" && i + 1 < argc) prompt_csv = argv[++i];
+            else if (a == "--max-new" && i + 1 < argc) max_new = std::atoi(argv[++i]);
+            else if (a == "--max-seq" && i + 1 < argc) max_seq = static_cast<uint32_t>(std::stoul(argv[++i]));
+            else if (a == "--temp" && i + 1 < argc) temp = std::stof(argv[++i]);
+            else if (a == "--top-p" && i + 1 < argc) top_p = std::stof(argv[++i]);
+            else if (a == "--seed" && i + 1 < argc) seed = static_cast<uint32_t>(std::stoul(argv[++i]));
+            else if (a == "--profile") profile = true;
+            else if (a == "--top5") top5 = true;
+            else if (a == "--async-depth" && i + 1 < argc) async_depth = std::max(1, std::atoi(argv[++i]));
+        }
+        auto prompt = parse_ids(prompt_csv);
+        if (prompt.empty()) throw std::runtime_error("Empty prompt");
+
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        std::ifstream sfs("shaders/qwen35_ops.metal");
+        if (!sfs) throw std::runtime_error("Cannot open shaders/qwen35_ops.metal");
+        std::stringstream ss; ss << sfs.rdbuf();
+        NSError* err = nil;
+        MTLCompileOptions* opts = [MTLCompileOptions new];
+        opts.languageVersion = MTLLanguageVersion3_1; opts.mathMode = MTLMathModeFast;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:ss.str().c_str()] options:opts error:&err];
+        if (!lib) throw std::runtime_error(err ? [[err localizedDescription] UTF8String] : "shader compile error");
+        Q35Psos ps{
+            make_pso(dev, lib, "fwht_block_f16"), make_pso(dev, lib, "rmsnorm_f16_q35"),
+            make_pso(dev, lib, "fused_add_rmsnorm_f16_q35"), make_pso(dev, lib, "dense_matvec_f16_q35"),
+            make_pso(dev, lib, "swiglu_f16_q35"), make_pso(dev, lib, "embed_lookup_2bit_g128_q35"),
+            make_pso(dev, lib, "gemv_2bit_g128_q35_m1"), make_pso(dev, lib, "gemv_2bit_g128_q35_m2"),
+            make_pso(dev, lib, "gemv_2bit_g128_q35_m3"), make_pso(dev, lib, "gemv_2bit_g128_q35_m4"),
+            make_pso(dev, lib, "lm_head_gemv_2bit_g128_q35"),
+            make_pso(dev, lib, "lm_head_gemv_2bit_g128_q35_argmax"), make_pso(dev, lib, "argmax_reduce_q35"),
+            make_pso(dev, lib, "lm_head_m1_top2_q35"), make_pso(dev, lib, "top2_reduce_q35"),
+            make_pso(dev, lib, "lm_head_m2_argmax_q35"), make_pso(dev, lib, "lm_head_m3_argmax_q35"),
+            make_pso(dev, lib, "lm_head_m4_argmax_q35"), make_pso(dev, lib, "argmax_reduce_mt_q35"),
+            make_pso(dev, lib, "gemv_q4_g32_q35"), make_pso(dev, lib, "gemv_q4_g32_q35_m2"),
+            make_pso(dev, lib, "rmsnorm_concat2_f16_q35"),
+            make_pso(dev, lib, "gdn_conv_silu_q35"), make_pso(dev, lib, "gdn_recurrent_norm_q35"),
+            make_pso(dev, lib, "qwen35_full_attn"),
+            nil, nil,
+        };
+        {
+            std::ifstream mfs("shaders/qwen35_mpp.metal");
+            if (mfs) {
+                std::stringstream mss; mss << mfs.rdbuf();
+                MTLCompileOptions* mopts = [MTLCompileOptions new];
+                mopts.languageVersion = MTLLanguageVersion4_0; mopts.mathMode = MTLMathModeFast;
+                NSError* merr = nil;
+                id<MTLLibrary> mlib = [dev newLibraryWithSource:[NSString stringWithUTF8String:mss.str().c_str()] options:mopts error:&merr];
+                if (mlib) {
+                    ps.q2_mpp32 = make_pso(dev, mlib, "q35_g128_mpp_bm32");
+                    ps.q2_mpp64 = make_pso(dev, mlib, "q35_g128_mpp_bm64");
+                }
+            }
+        }
+
+        const auto t0 = std::chrono::steady_clock::now();
+        std::ifstream ifs(model_path, std::ios::binary);
+        if (!ifs) throw std::runtime_error("Cannot open " + model_path);
+        Bq35Header hdr{};
+        ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
+        if (std::memcmp(hdr.magic, "BQ350001", 8) != 0) throw std::runtime_error("Bad .bq35 magic");
+        std::vector<uint8_t> flags(hdr.num_layers);
+        ifs.read(reinterpret_cast<char*>(flags.data()), flags.size());
+
+        const uint32_t D = hdr.hidden, Dff = hdr.inter, V = hdr.vocab;
+        const uint32_t kd = hdr.nk * hdr.dk, vd = hdr.nv * hdr.dv, conv_dim = 2u * kd + vd;
+        Q2Proj emb = read_q2(dev, ifs);
+        id<MTLBuffer> emb_signs = read_buf(dev, ifs, D * 2);
+        id<MTLBuffer> final_norm = read_buf(dev, ifs, D * 2);
+        Q2Proj lm_h = (hdr.tie_emb != 0) ? emb : read_q2(dev, ifs);
+        id<MTLBuffer> lm_signs = (hdr.tie_emb != 0) ? emb_signs : read_buf(dev, ifs, D * 2);
+
+        const bool adaptive_k = (!mtp_path.empty() && draft_k == 0u);
+        const uint32_t max_k = adaptive_k ? 2u : draft_k;
+        const uint32_t n_gdn_slots = mtp_path.empty() ? 1u : (max_k + 2u);
+        std::vector<Q35Layer> layers(hdr.num_layers);
+        std::size_t weight_bytes = 0;
+        for (uint32_t i = 0; i < hdr.num_layers; ++i) {
+            auto& ly = layers[i]; ly.is_linear = (flags[i] != 0);
+            ly.in_norm = read_buf(dev, ifs, D * 2); ly.post_norm = read_buf(dev, ifs, D * 2);
+            if (ly.is_linear) {
+                ly.gdn_signs = read_buf(dev, ifs, D * 2);
+                ly.in_qkv = read_q2(dev, ifs); ly.in_z = read_q2(dev, ifs);
+                ly.in_a = read_buf(dev, ifs, std::size_t(hdr.nv) * D * 2);
+                ly.in_b = read_buf(dev, ifs, std::size_t(hdr.nv) * D * 2);
+                ly.conv_w = read_buf(dev, ifs, std::size_t(conv_dim) * hdr.conv_k * 4);
+                ly.A_log = read_buf(dev, ifs, hdr.nv * 4); ly.dt_bias = read_buf(dev, ifs, hdr.nv * 4);
+                ly.gdn_norm = read_buf(dev, ifs, hdr.dv * 2);
+                ly.out_signs = read_buf(dev, ifs, vd * 2); ly.out_proj = read_q2(dev, ifs);
+                ly.conv_pool = [dev newBufferWithLength:n_gdn_slots * 3ULL * conv_dim * 2 options:MTLResourceStorageModeShared];
+                ly.ssm_pool  = [dev newBufferWithLength:std::size_t(n_gdn_slots) * hdr.nv * hdr.dv * hdr.dk * 4 options:MTLResourceStorageModeShared];
+                std::memset(ly.conv_pool.contents, 0, ly.conv_pool.length);
+                std::memset(ly.ssm_pool.contents, 0, ly.ssm_pool.length);
+                ly.cur_slot = 0u;
+                weight_bytes += ly.in_qkv.w.length + ly.in_qkv.s.length + ly.in_z.w.length + ly.in_z.s.length + ly.out_proj.w.length + ly.out_proj.s.length;
+            } else {
+                ly.qkv_signs = read_buf(dev, ifs, D * 2); ly.qkv_proj = read_q2(dev, ifs);
+                ly.q_norm = read_buf(dev, ifs, hdr.hd * 2); ly.k_norm = read_buf(dev, ifs, hdr.hd * 2);
+                ly.o_signs = read_buf(dev, ifs, hdr.nh * hdr.hd * 2); ly.o_proj = read_q2(dev, ifs);
+                ly.k_cache = [dev newBufferWithLength:std::size_t(max_seq) * hdr.nkv * hdr.hd * 2 options:MTLResourceStorageModeShared];
+                ly.v_cache = [dev newBufferWithLength:std::size_t(max_seq) * hdr.nkv * hdr.hd * 2 options:MTLResourceStorageModeShared];
+                weight_bytes += ly.qkv_proj.w.length + ly.qkv_proj.s.length + ly.o_proj.w.length + ly.o_proj.s.length;
+            }
+            ly.gu_signs = read_buf(dev, ifs, D * 2); ly.gu_proj = read_q2(dev, ifs);
+            ly.down_signs = read_buf(dev, ifs, Dff * 2); ly.down_proj = read_q2(dev, ifs);
+            weight_bytes += ly.gu_proj.w.length + ly.gu_proj.s.length + ly.down_proj.w.length + ly.down_proj.s.length;
+        }
+
+        const uint32_t max_m = std::max<uint32_t>(64u, uint32_t(prompt.size()));
+        auto mk = [&](std::size_t n) { return [dev newBufferWithLength:n options:MTLResourceStorageModeShared]; };
+        id<MTLBuffer> tok_buf = mk(max_m * 4), x_buf = mk(std::size_t(max_m) * D * 2), norm_buf = mk(std::size_t(max_m) * D * 2);
+        const uint32_t max_rot_d = std::max({D, Dff, vd, hdr.nh * hdr.hd});
+        id<MTLBuffer> rot_buf = mk(std::size_t(max_m) * max_rot_d * 2);
+        id<MTLBuffer> gs_buf  = mk(std::size_t(max_m) * (max_rot_d >> 7) * 4);
+        id<MTLBuffer> qkv_buf = mk(std::size_t(max_m) * std::max(conv_dim, hdr.nh * 512u + 2u * hdr.nkv * 256u) * 2);
+        id<MTLBuffer> conv_out = mk(std::size_t(max_m) * conv_dim * 2), z_buf = mk(std::size_t(max_m) * vd * 2);
+        id<MTLBuffer> a_buf = mk(std::size_t(max_m) * hdr.nv * 2), b_buf = mk(std::size_t(max_m) * hdr.nv * 2);
+        id<MTLBuffer> attn_out = mk(std::size_t(max_m) * std::max(vd, hdr.nh * hdr.hd) * 2), proj_out = mk(std::size_t(max_m) * D * 2);
+        id<MTLBuffer> gu_buf = mk(std::size_t(max_m) * 2u * Dff * 2), act_buf = mk(std::size_t(max_m) * Dff * 2);
+        id<MTLBuffer> logits = mk(std::size_t(V) * 4), out_tok = mk(32);
+        const uint32_t lm_tgs = (V + 7u) / 8u;
+        const uint32_t lm_mt_mult = mtp_path.empty() ? 1u : (max_k + 1u);
+        id<MTLBuffer> tg_v = mk(std::size_t(lm_mt_mult) * lm_tgs * 4);
+        id<MTLBuffer> tg_i = mk(std::size_t(lm_mt_mult) * lm_tgs * 4);
+        id<MTLBuffer> logits_m2 = (!mtp_path.empty() && temp > 0.0f) ? mk(std::size_t(2u) * V * 4) : nil;
+        MtpHead mtp;
+        if (!mtp_path.empty()) {
+            mtp = load_mtp_head(dev, mtp_path, max_seq, max_m);
+            if (adaptive_k)
+                std::fprintf(stderr, "Loaded MTP v2 head (%s) | draft_k=adaptive(1..2, thr=%.2f) | gdn_slots=%u\n", mtp_path.c_str(), adapt_thresh, n_gdn_slots);
+            else
+                std::fprintf(stderr, "Loaded MTP v2 head (%s) | draft_k=%u | gdn_slots=%u\n", mtp_path.c_str(), draft_k, n_gdn_slots);
+        }
+        const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr, "Loaded %u Q3.5 layers (%.2f GB weights + %.2f GB g128 lm_head) in %.2f s | had=%u\n",
+                     hdr.num_layers, weight_bytes / 1e9, (lm_h.w.length + lm_h.s.length) / 1e9, load_s, hdr.had_block);
+
+        uint32_t gdn_snap_slots[4] = {0, 0, 0, 0};
+        auto enc_layers = [&](id<MTLComputeCommandEncoder> e, uint32_t M, uint32_t pos, int mode, uint32_t snap_mode = 0u) {
+            bool saved_snaps = false;
+            for (uint32_t i = 0; i < hdr.num_layers; ++i) {
+                const auto& ly = layers[i];
+                if (mode == 1 && !ly.is_linear) continue;
+                if (mode == 2 && ly.is_linear) continue;
+                enc_norm(e, ps, x_buf, (i == 0 || mode != 0) ? nil : proj_out, ly.in_norm, norm_buf, M, D, hdr.eps);
+                if (ly.is_linear) {
+                    enc_fwht(e, ps, norm_buf, ly.gdn_signs, rot_buf, gs_buf, M, D, hdr.had_block, 0u);
+                    enc_q2(e, ps, rot_buf, gs_buf, ly.in_qkv, qkv_buf, M);
+                    enc_q2(e, ps, rot_buf, gs_buf, ly.in_z, z_buf, M);
+                    Q35LinearParams lp_ab{M, hdr.nv, D, 0};
+                    [e setComputePipelineState:ps.dense_mv];
+                    [e setBuffer:norm_buf offset:0 atIndex:0]; [e setBuffer:ly.in_a offset:0 atIndex:1];
+                    [e setBuffer:a_buf offset:0 atIndex:2]; [e setBytes:&lp_ab length:sizeof(lp_ab) atIndex:3];
+                    [e dispatchThreadgroups:MTLSizeMake((hdr.nv + 3u) / 4u, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    [e setBuffer:ly.in_b offset:0 atIndex:1]; [e setBuffer:b_buf offset:0 atIndex:2];
+                    [e dispatchThreadgroups:MTLSizeMake((hdr.nv + 3u) / 4u, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    uint32_t so[4] = {ly.cur_slot, ly.cur_slot, ly.cur_slot, ly.cur_slot};
+                    if (snap_mode != 0u) {
+                        uint32_t k = 0;
+                        for (uint32_t sl = 0; sl < n_gdn_slots && k < 4u; ++sl) if (sl != ly.cur_slot) so[k++] = sl;
+                        if (!saved_snaps) { std::memcpy(gdn_snap_slots, so, sizeof(so)); saved_snaps = true; }
+                    }
+                    uint32_t cp[4] = {M, conv_dim, snap_mode, ly.cur_slot};
+                    [e setComputePipelineState:ps.gdn_conv];
+                    [e setBuffer:qkv_buf offset:0 atIndex:0]; [e setBuffer:ly.conv_w offset:0 atIndex:1];
+                    [e setBuffer:ly.conv_pool offset:0 atIndex:2]; [e setBuffer:conv_out offset:0 atIndex:3];
+                    [e setBytes:cp length:sizeof(cp) atIndex:4]; [e setBytes:so length:sizeof(so) atIndex:5];
+                    [e dispatchThreadgroups:MTLSizeMake((conv_dim + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    Q35GdnParams gp{M, hdr.nk, hdr.nv, hdr.dk, hdr.dv, hdr.conv_k, hdr.eps, ly.cur_slot | (snap_mode << 16)};
+                    [e setComputePipelineState:ps.gdn_rec];
+                    [e setBuffer:conv_out offset:0 atIndex:0]; [e setBuffer:z_buf offset:0 atIndex:1];
+                    [e setBuffer:a_buf offset:0 atIndex:2]; [e setBuffer:b_buf offset:0 atIndex:3];
+                    [e setBuffer:ly.A_log offset:0 atIndex:4]; [e setBuffer:ly.dt_bias offset:0 atIndex:5];
+                    [e setBuffer:ly.gdn_norm offset:0 atIndex:6]; [e setBuffer:ly.ssm_pool offset:0 atIndex:7];
+                    [e setBuffer:attn_out offset:0 atIndex:8]; [e setBytes:&gp length:sizeof(gp) atIndex:9];
+                    [e setBytes:so length:sizeof(so) atIndex:10];
+                    [e dispatchThreadgroups:MTLSizeMake(hdr.nv, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    enc_fwht(e, ps, attn_out, ly.out_signs, rot_buf, gs_buf, M, vd, hdr.had_block, 0u);
+                    enc_q2(e, ps, rot_buf, gs_buf, ly.out_proj, proj_out, M);
+                } else {
+                    enc_fwht(e, ps, norm_buf, ly.qkv_signs, rot_buf, gs_buf, M, D, hdr.had_block, 0u);
+                    enc_q2(e, ps, rot_buf, gs_buf, ly.qkv_proj, qkv_buf, M);
+                    enc_q35_attn(e, ps, hdr, ly, qkv_buf, attn_out, M, pos, max_seq);
+                    enc_fwht(e, ps, attn_out, ly.o_signs, rot_buf, gs_buf, M, hdr.nh * hdr.hd, hdr.had_block, 0u);
+                    enc_q2(e, ps, rot_buf, gs_buf, ly.o_proj, proj_out, M);
+                }
+                enc_norm(e, ps, x_buf, proj_out, ly.post_norm, norm_buf, M, D, hdr.eps);
+                enc_fwht(e, ps, norm_buf, ly.gu_signs, rot_buf, gs_buf, M, D, hdr.had_block, 0u);
+                enc_q2(e, ps, rot_buf, gs_buf, ly.gu_proj, gu_buf, M);
+                uint32_t sp[2] = {M, Dff};
+                [e setComputePipelineState:ps.swiglu];
+                [e setBuffer:gu_buf offset:0 atIndex:0]; [e setBuffer:act_buf offset:0 atIndex:1];
+                [e setBytes:sp length:sizeof(sp) atIndex:2];
+                [e dispatchThreadgroups:MTLSizeMake((Dff + 15u) / 16u, M, 1) threadsPerThreadgroup:MTLSizeMake(16, 1, 1)];
+                enc_fwht(e, ps, act_buf, ly.down_signs, rot_buf, gs_buf, M, Dff, hdr.had_block, 0u);
+                enc_q2(e, ps, rot_buf, gs_buf, ly.down_proj, proj_out, M);
+            }
+        };
+
+        auto enc_lm_arg_mt = [&](id<MTLComputeCommandEncoder> e, uint32_t M) {
+            enc_fwht(e, ps, norm_buf, lm_signs, rot_buf, gs_buf, M, D, hdr.had_block, 0u);
+            uint32_t vp[2] = {V, D};
+            id<MTLComputePipelineState> lmp = (M == 2u) ? ps.lm2 : (M == 3u) ? ps.lm3 : ps.lm4;
+            const uint32_t rpt = (M == 2u) ? 16u : 8u;
+            const uint32_t ntgs = (V + rpt - 1u) / rpt;
+            [e setComputePipelineState:lmp];
+            [e setBuffer:rot_buf offset:0 atIndex:0]; [e setBuffer:lm_h.w offset:0 atIndex:1];
+            [e setBuffer:lm_h.s offset:0 atIndex:2]; [e setBuffer:tg_v offset:0 atIndex:3];
+            [e setBuffer:tg_i offset:0 atIndex:4]; [e setBuffer:gs_buf offset:0 atIndex:5];
+            [e setBytes:vp length:sizeof(vp) atIndex:6];
+            [e dispatchThreadgroups:MTLSizeMake(ntgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(rpt * 8u, 1, 1)];
+            [e setComputePipelineState:ps.arg_red_mt];
+            [e setBuffer:tg_v offset:0 atIndex:0]; [e setBuffer:tg_i offset:0 atIndex:1];
+            [e setBuffer:out_tok offset:0 atIndex:2]; [e setBytes:&ntgs length:sizeof(ntgs) atIndex:3];
+            [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        };
+
+        auto run_mtp = [&](uint32_t M, double& ms_out) -> uint32_t {
+            @autoreleasepool {
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+                enc_mtp_forward(e, mtp, ps.embed, ps.cat2, ps.q4, ps.q4_m2, ps.full_attn, ps.swiglu,
+                    emb.w, emb.s, emb_signs, V, hdr.had_block, hdr.rotary_dim, hdr.eps, hdr.rope_theta,
+                    gs_buf, M, mtp.mtp_pos,
+                    [&](id<MTLComputeCommandEncoder> en, id<MTLBuffer> x, id<MTLBuffer> sg, id<MTLBuffer> o, id<MTLBuffer> gs, uint32_t m, uint32_t d, uint32_t b, uint32_t inv) {
+                        enc_fwht(en, ps, x, sg, o, gs, m, d, b, inv);
+                    },
+                    [&](id<MTLComputeCommandEncoder> en, id<MTLBuffer> y, id<MTLBuffer> r, id<MTLBuffer> w, id<MTLBuffer> o, uint32_t m, uint32_t d, float ep) {
+                        enc_norm(en, ps, y, r, w, o, m, d, ep);
+                    });
+                // Predict next token from last MTP output hidden (offset (M-1)*D*2)
+                const NSUInteger loff = NSUInteger(M - 1u) * D * 2;
+                [e setComputePipelineState:ps.fwht];
+                Q35FwhtParams fp{1u, D, hdr.had_block, 0u, 1.0f / std::sqrt(float(hdr.had_block)), 0, 0, 0};
+                [e setBuffer:mtp.out_buf offset:loff atIndex:0]; [e setBuffer:lm_signs offset:0 atIndex:1];
+                [e setBuffer:rot_buf offset:0 atIndex:2]; [e setBuffer:gs_buf offset:0 atIndex:3];
+                [e setBytes:&fp length:sizeof(fp) atIndex:4];
+                [e dispatchThreadgroups:MTLSizeMake(D / hdr.had_block, 1, 1) threadsPerThreadgroup:MTLSizeMake(hdr.had_block >> 2, 1, 1)];
+                uint32_t vp[2] = {V, D};
+                const bool want_l = (temp > 0.0f);
+                if (want_l) {
+                    [e setComputePipelineState:ps.lm];
+                    [e setBuffer:rot_buf offset:0 atIndex:0]; [e setBuffer:lm_h.w offset:0 atIndex:1];
+                    [e setBuffer:lm_h.s offset:0 atIndex:2]; [e setBuffer:logits offset:0 atIndex:3];
+                    [e setBytes:vp length:sizeof(vp) atIndex:4];
+                    [e dispatchThreadgroups:MTLSizeMake((V + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                } else if (adaptive_k) {
+                    [e setComputePipelineState:ps.lm_top2];
+                    [e setBuffer:rot_buf offset:0 atIndex:0]; [e setBuffer:lm_h.w offset:0 atIndex:1];
+                    [e setBuffer:lm_h.s offset:0 atIndex:2]; [e setBuffer:tg_v offset:0 atIndex:3];
+                    [e setBuffer:tg_i offset:0 atIndex:4]; [e setBuffer:gs_buf offset:0 atIndex:5];
+                    [e setBytes:vp length:sizeof(vp) atIndex:6];
+                    [e dispatchThreadgroups:MTLSizeMake(lm_tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    [e setComputePipelineState:ps.top2_red];
+                    [e setBuffer:tg_v offset:0 atIndex:0]; [e setBuffer:tg_i offset:0 atIndex:1];
+                    [e setBuffer:out_tok offset:0 atIndex:2]; [e setBytes:&lm_tgs length:sizeof(lm_tgs) atIndex:3];
+                    [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                } else {
+                    [e setComputePipelineState:ps.lm_arg];
+                    [e setBuffer:rot_buf offset:0 atIndex:0]; [e setBuffer:lm_h.w offset:0 atIndex:1];
+                    [e setBuffer:lm_h.s offset:0 atIndex:2]; [e setBuffer:tg_v offset:0 atIndex:3];
+                    [e setBuffer:tg_i offset:0 atIndex:4]; [e setBuffer:gs_buf offset:0 atIndex:5];
+                    [e setBytes:vp length:sizeof(vp) atIndex:6];
+                    [e dispatchThreadgroups:MTLSizeMake(lm_tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    [e setComputePipelineState:ps.arg_red];
+                    [e setBuffer:tg_v offset:0 atIndex:0]; [e setBuffer:tg_i offset:0 atIndex:1];
+                    [e setBuffer:out_tok offset:0 atIndex:2]; [e setBytes:&lm_tgs length:sizeof(lm_tgs) atIndex:3];
+                    [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+                [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                ms_out += ([cb GPUEndTime] - [cb GPUStartTime]) * 1e3;
+                mtp.mtp_pos += M;
+                std::memcpy(mtp.seed_hidden.contents, static_cast<const char*>(mtp.out_buf.contents) + loff, D * 2);
+                if (!want_l) {
+                    const uint32_t* ot = static_cast<const uint32_t*>(out_tok.contents);
+                    mtp.seed_token = ot[0];
+                    if (adaptive_k) std::memcpy(&mtp.seed_margin, &ot[1], 4);
+                }
+                mtp.has_seed = true;
+                return mtp.seed_token;
+            }
+        };
+
+        auto run_target_all = [&](uint32_t M, uint32_t pos, uint32_t snap_mode, bool all_toks, double& ms_out, bool want_logits_all = false) {
+            @autoreleasepool {
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+                uint32_t ep[4] = {M, D, V, 0};
+                [e setComputePipelineState:ps.embed];
+                [e setBuffer:tok_buf offset:0 atIndex:0]; [e setBuffer:emb.w offset:0 atIndex:1];
+                [e setBuffer:emb.s offset:0 atIndex:2]; [e setBuffer:x_buf offset:0 atIndex:3];
+                [e setBytes:ep length:sizeof(ep) atIndex:4];
+                [e dispatchThreadgroups:MTLSizeMake(((D / 16u) + 127u) / 128u, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                enc_fwht(e, ps, x_buf, emb_signs, x_buf, gs_buf, M, D, hdr.had_block, 1u);
+                enc_layers(e, M, pos, 0, snap_mode);
+                enc_norm(e, ps, x_buf, proj_out, final_norm, norm_buf, M, D, hdr.eps);
+                if (want_logits_all && M == 2u) {
+                    enc_fwht(e, ps, norm_buf, lm_signs, rot_buf, gs_buf, 2u, D, hdr.had_block, 0u);
+                    uint32_t vp[2] = {V, D};
+                    [e setComputePipelineState:ps.lm];
+                    [e setBuffer:lm_h.w offset:0 atIndex:1]; [e setBuffer:lm_h.s offset:0 atIndex:2];
+                    [e setBytes:vp length:sizeof(vp) atIndex:4];
+                    for (uint32_t r = 0; r < 2u; ++r) {
+                        [e setBuffer:rot_buf offset:NSUInteger(r) * D * 2 atIndex:0];
+                        [e setBuffer:logits_m2 offset:NSUInteger(r) * V * 4 atIndex:3];
+                        [e dispatchThreadgroups:MTLSizeMake((V + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    }
+                } else if (want_logits_all && !all_toks) {
+                    const NSUInteger loff = NSUInteger(M - 1u) * D * 2;
+                    Q35FwhtParams fp{1u, D, hdr.had_block, 0u, 1.0f / std::sqrt(float(hdr.had_block)), 0, 0, 0};
+                    [e setComputePipelineState:ps.fwht];
+                    [e setBuffer:norm_buf offset:loff atIndex:0]; [e setBuffer:lm_signs offset:0 atIndex:1];
+                    [e setBuffer:rot_buf offset:0 atIndex:2]; [e setBuffer:gs_buf offset:0 atIndex:3];
+                    [e setBytes:&fp length:sizeof(fp) atIndex:4];
+                    [e dispatchThreadgroups:MTLSizeMake(D / hdr.had_block, 1, 1) threadsPerThreadgroup:MTLSizeMake(hdr.had_block >> 2, 1, 1)];
+                    uint32_t vp[2] = {V, D};
+                    [e setComputePipelineState:ps.lm];
+                    [e setBuffer:rot_buf offset:0 atIndex:0]; [e setBuffer:lm_h.w offset:0 atIndex:1];
+                    [e setBuffer:lm_h.s offset:0 atIndex:2]; [e setBuffer:logits offset:0 atIndex:3];
+                    [e setBytes:vp length:sizeof(vp) atIndex:4];
+                    [e dispatchThreadgroups:MTLSizeMake((V + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                } else if (all_toks && M >= 2u && M <= 4u) enc_lm_arg_mt(e, M);
+                else {
+                    const NSUInteger loff = NSUInteger(M - 1u) * D * 2;
+                    [e setComputePipelineState:ps.fwht];
+                    Q35FwhtParams fp{1u, D, hdr.had_block, 0u, 1.0f / std::sqrt(float(hdr.had_block)), 0, 0, 0};
+                    [e setBuffer:norm_buf offset:loff atIndex:0]; [e setBuffer:lm_signs offset:0 atIndex:1];
+                    [e setBuffer:rot_buf offset:0 atIndex:2]; [e setBuffer:gs_buf offset:0 atIndex:3];
+                    [e setBytes:&fp length:sizeof(fp) atIndex:4];
+                    [e dispatchThreadgroups:MTLSizeMake(D / hdr.had_block, 1, 1) threadsPerThreadgroup:MTLSizeMake(hdr.had_block >> 2, 1, 1)];
+                    uint32_t vp[2] = {V, D};
+                    [e setComputePipelineState:ps.lm_arg];
+                    [e setBuffer:rot_buf offset:0 atIndex:0]; [e setBuffer:lm_h.w offset:0 atIndex:1];
+                    [e setBuffer:lm_h.s offset:0 atIndex:2]; [e setBuffer:tg_v offset:0 atIndex:3];
+                    [e setBuffer:tg_i offset:0 atIndex:4]; [e setBuffer:gs_buf offset:0 atIndex:5];
+                    [e setBytes:vp length:sizeof(vp) atIndex:6];
+                    [e dispatchThreadgroups:MTLSizeMake(lm_tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    [e setComputePipelineState:ps.arg_red];
+                    [e setBuffer:tg_v offset:0 atIndex:0]; [e setBuffer:tg_i offset:0 atIndex:1];
+                    [e setBuffer:out_tok offset:0 atIndex:2]; [e setBytes:&lm_tgs length:sizeof(lm_tgs) atIndex:3];
+                    [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+                [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                ms_out += ([cb GPUEndTime] - [cb GPUStartTime]) * 1e3;
+            }
+        };
+
+        auto enqueue_decode_m1 = [&](uint32_t p_pos, id<MTLBuffer> in_b, NSUInteger in_off, id<MTLBuffer> out_b, NSUInteger out_off) -> id<MTLCommandBuffer> {
+            @autoreleasepool {
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+                uint32_t ep[4] = {1u, D, V, 0};
+                [e setComputePipelineState:ps.embed];
+                [e setBuffer:in_b offset:in_off atIndex:0]; [e setBuffer:emb.w offset:0 atIndex:1];
+                [e setBuffer:emb.s offset:0 atIndex:2]; [e setBuffer:x_buf offset:0 atIndex:3];
+                [e setBytes:ep length:sizeof(ep) atIndex:4];
+                [e dispatchThreadgroups:MTLSizeMake(((D / 16u) + 127u) / 128u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                enc_fwht(e, ps, x_buf, emb_signs, x_buf, gs_buf, 1u, D, hdr.had_block, 1u);
+                enc_layers(e, 1u, p_pos, 0);
+                Q35NormParams np{1u, D, hdr.eps, 0};
+                [e setComputePipelineState:ps.fused_add_rms];
+                [e setBuffer:x_buf offset:0 atIndex:0]; [e setBuffer:proj_out offset:0 atIndex:1];
+                [e setBuffer:final_norm offset:0 atIndex:2]; [e setBuffer:norm_buf offset:0 atIndex:3];
+                [e setBytes:&np length:sizeof(np) atIndex:4];
+                [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                enc_fwht(e, ps, norm_buf, lm_signs, rot_buf, gs_buf, 1u, D, hdr.had_block, 0u);
+                uint32_t vp[2] = {V, D};
+                [e setComputePipelineState:ps.lm_arg];
+                [e setBuffer:rot_buf offset:0 atIndex:0]; [e setBuffer:lm_h.w offset:0 atIndex:1];
+                [e setBuffer:lm_h.s offset:0 atIndex:2]; [e setBuffer:tg_v offset:0 atIndex:3];
+                [e setBuffer:tg_i offset:0 atIndex:4]; [e setBuffer:gs_buf offset:0 atIndex:5];
+                [e setBytes:vp length:sizeof(vp) atIndex:6];
+                [e dispatchThreadgroups:MTLSizeMake(lm_tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                [e setComputePipelineState:ps.arg_red];
+                [e setBuffer:tg_v offset:0 atIndex:0]; [e setBuffer:tg_i offset:0 atIndex:1];
+                [e setBuffer:out_b offset:out_off atIndex:2]; [e setBytes:&lm_tgs length:sizeof(lm_tgs) atIndex:3];
+                [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [e endEncoding]; [cb commit];
+                return cb;
+            }
+        };
+
+        auto run_step = [&](uint32_t M, uint32_t pos, double& ms_out, bool want_logits) -> uint32_t {
+            @autoreleasepool {
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+                uint32_t ep[4] = {M, D, V, 0};
+                [e setComputePipelineState:ps.embed];
+                [e setBuffer:tok_buf offset:0 atIndex:0]; [e setBuffer:emb.w offset:0 atIndex:1];
+                [e setBuffer:emb.s offset:0 atIndex:2]; [e setBuffer:x_buf offset:0 atIndex:3];
+                [e setBytes:ep length:sizeof(ep) atIndex:4];
+                [e dispatchThreadgroups:MTLSizeMake(((D / 16u) + 127u) / 128u, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                enc_fwht(e, ps, x_buf, emb_signs, x_buf, gs_buf, M, D, hdr.had_block, 1u);
+                enc_layers(e, M, pos, 0);
+                // Final fused residual_add + rmsnorm on last token -> FWHT -> lm_head
+                const NSUInteger loff = NSUInteger(M - 1u) * D * 2;
+                Q35NormParams np{1u, D, hdr.eps, 0};
+                [e setComputePipelineState:ps.fused_add_rms];
+                [e setBuffer:x_buf offset:loff atIndex:0]; [e setBuffer:proj_out offset:loff atIndex:1];
+                [e setBuffer:final_norm offset:0 atIndex:2]; [e setBuffer:norm_buf offset:0 atIndex:3];
+                [e setBytes:&np length:sizeof(np) atIndex:4];
+                [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                enc_fwht(e, ps, norm_buf, lm_signs, rot_buf, gs_buf, 1u, D, hdr.had_block, 0u);
+                uint32_t vp[2] = {V, D};
+                if (want_logits) {
+                    [e setComputePipelineState:ps.lm];
+                    [e setBuffer:rot_buf offset:0 atIndex:0]; [e setBuffer:lm_h.w offset:0 atIndex:1];
+                    [e setBuffer:lm_h.s offset:0 atIndex:2]; [e setBuffer:logits offset:0 atIndex:3];
+                    [e setBytes:vp length:sizeof(vp) atIndex:4];
+                    [e dispatchThreadgroups:MTLSizeMake((V + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                } else {
+                    [e setComputePipelineState:ps.lm_arg];
+                    [e setBuffer:rot_buf offset:0 atIndex:0]; [e setBuffer:lm_h.w offset:0 atIndex:1];
+                    [e setBuffer:lm_h.s offset:0 atIndex:2]; [e setBuffer:tg_v offset:0 atIndex:3];
+                    [e setBuffer:tg_i offset:0 atIndex:4]; [e setBuffer:gs_buf offset:0 atIndex:5];
+                    [e setBytes:vp length:sizeof(vp) atIndex:6];
+                    [e dispatchThreadgroups:MTLSizeMake(lm_tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    [e setComputePipelineState:ps.arg_red];
+                    [e setBuffer:tg_v offset:0 atIndex:0]; [e setBuffer:tg_i offset:0 atIndex:1];
+                    [e setBuffer:out_tok offset:0 atIndex:2]; [e setBytes:&lm_tgs length:sizeof(lm_tgs) atIndex:3];
+                    [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+                [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                ms_out = ([cb GPUEndTime] - [cb GPUStartTime]) * 1e3;
+                return want_logits ? 0u : static_cast<const uint32_t*>(out_tok.contents)[0];
+            }
+        };
+
+        std::mt19937 rng(seed);
+        std::memcpy(tok_buf.contents, prompt.data(), prompt.size() * 4);
+        double ttft_ms = 0.0;
+        std::vector<uint32_t> gen;
+        double gpu_sum = 0.0, wall_sum = 0.0; int dsteps = 0; uint32_t pos = uint32_t(prompt.size());
+        if (mtp.loaded && !top5 && temp == 0.0f) {
+            const uint32_t P = uint32_t(prompt.size());
+            run_target_all(P, 0u, 0u, false, ttft_ms);
+            uint32_t bonus = static_cast<const uint32_t*>(out_tok.contents)[0];
+            gen.push_back(bonus);
+            std::vector<uint32_t> mt_toks(P);
+            for (uint32_t i = 0; i + 1u < P; ++i) mt_toks[i] = prompt[i + 1u];
+            mt_toks[P - 1u] = bonus;
+            std::memcpy(mtp.tok_buf.contents, mt_toks.data(), P * 4);
+            std::memcpy(mtp.h_in_buf.contents, norm_buf.contents, std::size_t(P) * D * 2);
+            double mtp_pf_ms = 0.0;
+            run_mtp(P, mtp_pf_ms);
+            ttft_ms += mtp_pf_ms;
+
+            uint32_t rounds = 0, r_k1 = 0, r_k2 = 0, total_drafted = 0, total_accepted = 0;
+            uint32_t drafts[3] = {0, 0, 0};
+            while (int(gen.size()) < max_new && pos + max_k + 1u <= max_seq && gen.back() != hdr.eos_token_id) {
+                auto tw0 = std::chrono::steady_clock::now();
+                double rgpu = 0.0;
+                const uint32_t cur_k = adaptive_k ? ((mtp.seed_margin >= adapt_thresh) ? 2u : 1u) : draft_k;
+                if (cur_k == 1u) ++r_k1; else if (cur_k == 2u) ++r_k2;
+                drafts[0] = mtp.seed_token;
+                mtp.round_appended = 0;
+                for (uint32_t j = 1u; j < cur_k; ++j) {
+                    static_cast<uint32_t*>(mtp.tok_buf.contents)[0] = drafts[j - 1u];
+                    const void* hsrc = (j == 1u) ? mtp.seed_hidden.contents : mtp.out_buf.contents;
+                    std::memcpy(mtp.h_in_buf.contents, hsrc, std::size_t(D) * 2);
+                    drafts[j] = run_mtp(1u, rgpu);
+                    ++mtp.round_appended;
+                }
+                const uint32_t Mv = cur_k + 1u;
+                uint32_t* tb = static_cast<uint32_t*>(tok_buf.contents);
+                tb[0] = gen.back();
+                for (uint32_t j = 0u; j < cur_k; ++j) tb[j + 1u] = drafts[j];
+                run_target_all(Mv, pos, 1u, true, rgpu);
+                const uint32_t* y = static_cast<const uint32_t*>(out_tok.contents);
+                uint32_t accepted = 0;
+                while (accepted < cur_k && y[accepted] == drafts[accepted]) ++accepted;
+                for (auto& ly : layers) if (ly.is_linear) ly.cur_slot = gdn_snap_slots[accepted];
+                pos += accepted + 1u;
+                const std::size_t prev_sz = gen.size();
+                for (uint32_t j = 0u; j < accepted && int(gen.size()) < max_new; ++j) gen.push_back(drafts[j]);
+                if (int(gen.size()) < max_new && gen.back() != hdr.eos_token_id) gen.push_back(y[accepted]);
+                const int emitted = int(gen.size() - prev_sz);
+                total_drafted += cur_k; total_accepted += accepted; ++rounds;
+                if (int(gen.size()) >= max_new || gen.back() == hdr.eos_token_id || pos + max_k + 1u > max_seq) {
+                    wall_sum += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
+                    gpu_sum += rgpu; dsteps += emitted; break;
+                }
+                const uint32_t keep = std::min(accepted, mtp.round_appended);
+                mtp.mtp_pos -= (mtp.round_appended - keep);
+                uint32_t n_up = 0;
+                uint32_t* mt = static_cast<uint32_t*>(mtp.tok_buf.contents);
+                char* mh = static_cast<char*>(mtp.h_in_buf.contents);
+                const char* vh = static_cast<const char*>(norm_buf.contents);
+                for (uint32_t j = keep; j < accepted; ++j) {
+                    mt[n_up] = drafts[j];
+                    std::memcpy(mh + std::size_t(n_up) * D * 2, vh + std::size_t(j) * D * 2, std::size_t(D) * 2);
+                    ++n_up;
+                }
+                mt[n_up] = y[accepted];
+                std::memcpy(mh + std::size_t(n_up) * D * 2, vh + std::size_t(accepted) * D * 2, std::size_t(D) * 2);
+                ++n_up;
+                run_mtp(n_up, rgpu);
+                wall_sum += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
+                gpu_sum += rgpu; dsteps += emitted;
+            }
+            if (adaptive_k)
+                std::fprintf(stderr, "MTP (adaptive 1..2, thr=%.2f): rounds=%u (k1=%u, k2=%u) | accept=%u/%u (%.1f%%) | %.2f tok/round\n",
+                             adapt_thresh, rounds, r_k1, r_k2, total_accepted, total_drafted,
+                             total_drafted ? 100.0 * total_accepted / total_drafted : 0.0,
+                             rounds ? double(dsteps) / rounds : 0.0);
+            else
+                std::fprintf(stderr, "MTP (k=%u): rounds=%u | accept=%u/%u (%.1f%%) | %.2f tok/round\n",
+                             draft_k, rounds, total_accepted, total_drafted,
+                             total_drafted ? 100.0 * total_accepted / total_drafted : 0.0,
+                             rounds ? double(dsteps) / rounds : 0.0);
+        } else if (mtp.loaded && temp > 0.0f && !top5) {
+            const uint32_t P = uint32_t(prompt.size());
+            run_target_all(P, 0u, 0u, false, ttft_ms, true);
+            uint32_t bonus = sample_dist(build_top_p_dist(static_cast<const float*>(logits.contents), V, temp, top_p), rng);
+            gen.push_back(bonus);
+            std::vector<uint32_t> mt_toks(P);
+            for (uint32_t i = 0; i + 1u < P; ++i) mt_toks[i] = prompt[i + 1u];
+            mt_toks[P - 1u] = bonus;
+            std::memcpy(mtp.tok_buf.contents, mt_toks.data(), P * 4);
+            std::memcpy(mtp.h_in_buf.contents, norm_buf.contents, std::size_t(P) * D * 2);
+            double mtp_pf_ms = 0.0;
+            run_mtp(P, mtp_pf_ms);
+            ttft_ms += mtp_pf_ms;
+            ProbDist q_dist = build_top_p_dist(static_cast<const float*>(logits.contents), V, temp, top_p);
+            uint32_t rounds = 0, total_accepted = 0;
+            std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+            while (int(gen.size()) < max_new && pos + 2u <= max_seq && gen.back() != hdr.eos_token_id) {
+                auto tw0 = std::chrono::steady_clock::now();
+                double rgpu = 0.0;
+                const uint32_t d0 = sample_dist(q_dist, rng);
+                uint32_t* tb = static_cast<uint32_t*>(tok_buf.contents);
+                tb[0] = gen.back(); tb[1] = d0;
+                run_target_all(2u, pos, 1u, true, rgpu, true);
+                const float* p_all = static_cast<const float*>(logits_m2.contents);
+                const ProbDist p0 = build_top_p_dist(p_all, V, temp, top_p);
+                const float ratio = p0.lookup(d0) / std::max(q_dist.lookup(d0), 1e-12f);
+                const uint32_t accepted = (u01(rng) < std::min(1.0f, ratio)) ? 1u : 0u;
+                const uint32_t y_next = accepted
+                    ? sample_dist(build_top_p_dist(p_all + V, V, temp, top_p), rng)
+                    : sample_residual(p0, q_dist, rng);
+                for (auto& ly : layers) if (ly.is_linear) ly.cur_slot = gdn_snap_slots[accepted];
+                pos += accepted + 1u;
+                const std::size_t prev_sz = gen.size();
+                if (accepted) gen.push_back(d0);
+                if (int(gen.size()) < max_new && gen.back() != hdr.eos_token_id) gen.push_back(y_next);
+                const int emitted = int(gen.size() - prev_sz);
+                total_accepted += accepted; ++rounds;
+                if (int(gen.size()) >= max_new || gen.back() == hdr.eos_token_id || pos + 2u > max_seq) {
+                    wall_sum += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
+                    gpu_sum += rgpu; dsteps += emitted; break;
+                }
+                uint32_t* mt = static_cast<uint32_t*>(mtp.tok_buf.contents);
+                char* mh = static_cast<char*>(mtp.h_in_buf.contents);
+                const char* vh = static_cast<const char*>(norm_buf.contents);
+                uint32_t n_up = 0;
+                if (accepted) { mt[n_up] = d0; std::memcpy(mh, vh, std::size_t(D) * 2); ++n_up; }
+                mt[n_up] = y_next;
+                std::memcpy(mh + std::size_t(n_up) * D * 2, vh + std::size_t(accepted) * D * 2, std::size_t(D) * 2);
+                ++n_up;
+                run_mtp(n_up, rgpu);
+                q_dist = build_top_p_dist(static_cast<const float*>(logits.contents), V, temp, top_p);
+                wall_sum += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
+                gpu_sum += rgpu; dsteps += emitted;
+            }
+            std::fprintf(stderr, "MTP-Sample (k=1, T=%.2f, p=%.2f): rounds=%u | accept=%u/%u (%.1f%%) | %.2f tok/round\n",
+                         temp, top_p, rounds, total_accepted, rounds,
+                         rounds ? 100.0 * total_accepted / rounds : 0.0,
+                         rounds ? double(dsteps) / rounds : 0.0);
+        } else {
+            bool want_l = (temp > 0.0f) || top5;
+            uint32_t next_tok = run_step(uint32_t(prompt.size()), 0u, ttft_ms, want_l);
+            if (want_l) {
+                const float* lp = static_cast<const float*>(logits.contents);
+                if (top5) {
+                    std::vector<uint32_t> ord(V); for (uint32_t i = 0; i < V; ++i) ord[i] = i;
+                    std::partial_sort(ord.begin(), ord.begin() + 5, ord.end(), [&](uint32_t a, uint32_t b) { return lp[a] > lp[b]; });
+                    std::fprintf(stderr, "TOP-5:");
+                    for (int k = 0; k < 5; ++k) std::fprintf(stderr, " (%u: %.3f)", ord[k], lp[ord[k]]);
+                    std::fprintf(stderr, "\n");
+                    next_tok = ord[0];
+                } else next_tok = sample_dist(build_top_p_dist(lp, V, temp, top_p), rng);
+            }
+            gen.push_back(next_tok);
+            if (temp <= 0.0f && async_depth >= 2 && next_tok != hdr.eos_token_id && max_new > 1) {
+                id<MTLBuffer> tok_ring = mk(std::max<std::size_t>(16, std::size_t(max_new + 8)) * 4);
+                uint32_t* rp = static_cast<uint32_t*>(tok_ring.contents);
+                rp[0] = next_tok;
+                struct InflightCb { id<MTLCommandBuffer> cb; int step; };
+                std::vector<InflightCb> inflight; inflight.reserve(async_depth + 2);
+                std::size_t head = 0; bool hit_eos = false;
+                const auto wt0 = std::chrono::steady_clock::now(); auto wt1 = wt0;
+                for (int s = 1; s < max_new && pos < max_seq && !hit_eos; ++s) {
+                    id<MTLCommandBuffer> cb = enqueue_decode_m1(pos, tok_ring, NSUInteger(s - 1) * 4, tok_ring, NSUInteger(s) * 4);
+                    inflight.push_back({cb, s}); ++pos;
+                    if (int(inflight.size() - head) >= async_depth) {
+                        InflightCb d = inflight[head++]; [d.cb waitUntilCompleted];
+                        const uint32_t tk = rp[d.step];
+                        gpu_sum += ([d.cb GPUEndTime] - [d.cb GPUStartTime]) * 1e3;
+                        ++dsteps; gen.push_back(tk); wt1 = std::chrono::steady_clock::now();
+                        if (tk == hdr.eos_token_id) hit_eos = true;
+                    }
+                }
+                while (head < inflight.size()) {
+                    InflightCb d = inflight[head++]; [d.cb waitUntilCompleted];
+                    if (!hit_eos) {
+                        const uint32_t tk = rp[d.step];
+                        gpu_sum += ([d.cb GPUEndTime] - [d.cb GPUStartTime]) * 1e3;
+                        ++dsteps; gen.push_back(tk); wt1 = std::chrono::steady_clock::now();
+                        if (tk == hdr.eos_token_id) hit_eos = true;
+                    }
+                }
+                wall_sum = std::chrono::duration<double, std::milli>(wt1 - wt0).count();
+            } else {
+                for (int s = 1; s < max_new && pos < max_seq; ++s) {
+                    if (next_tok == hdr.eos_token_id) break;
+                    static_cast<uint32_t*>(tok_buf.contents)[0] = next_tok;
+                    double dt = 0.0; auto tw0 = std::chrono::steady_clock::now();
+                    next_tok = run_step(1u, pos, dt, temp > 0.0f);
+                    if (temp > 0.0f) next_tok = sample_dist(build_top_p_dist(static_cast<const float*>(logits.contents), V, temp, top_p), rng);
+                    wall_sum += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
+                    gpu_sum += dt; ++dsteps; ++pos; gen.push_back(next_tok);
+                }
+            }
+        }
+        std::fprintf(stderr, "TTFT (%zu prompt tok): %.2f ms | Decode (%d tok): %.2f ms/tok GPU (%.1f tok/s) | %.2f ms/tok wall (%.1f tok/s)\n",
+                     prompt.size(), ttft_ms, dsteps,
+                     dsteps ? gpu_sum / dsteps : 0.0, dsteps ? 1000.0 * dsteps / gpu_sum : 0.0,
+                     dsteps ? wall_sum / dsteps : 0.0, dsteps ? 1000.0 * dsteps / wall_sum : 0.0);
+        if (profile) {
+            auto tcb = [&](auto&& fn) {
+                double s = 0;
+                for (int r = 0; r < 6; ++r) @autoreleasepool {
+                    id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+                    fn(e); [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                    if (r >= 2) s += ([cb GPUEndTime] - [cb GPUStartTime]) * 1e3;
+                }
+                return s / 4.0;
+            };
+            double ms_gdn  = tcb([&](id<MTLComputeCommandEncoder> e) { enc_layers(e, 1u, pos, 1); });
+            double ms_attn = tcb([&](id<MTLComputeCommandEncoder> e) { enc_layers(e, 1u, pos, 2); });
+            double ms_lm   = tcb([&](id<MTLComputeCommandEncoder> e) {
+                uint32_t vp[2] = {V, D};
+                [e setComputePipelineState:ps.lm_arg];
+                [e setBuffer:rot_buf offset:0 atIndex:0]; [e setBuffer:lm_h.w offset:0 atIndex:1];
+                [e setBuffer:lm_h.s offset:0 atIndex:2]; [e setBuffer:tg_v offset:0 atIndex:3];
+                [e setBuffer:tg_i offset:0 atIndex:4]; [e setBuffer:gs_buf offset:0 atIndex:5];
+                [e setBytes:vp length:sizeof(vp) atIndex:6];
+                [e dispatchThreadgroups:MTLSizeMake(lm_tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                [e setComputePipelineState:ps.arg_red];
+                [e setBuffer:tg_v offset:0 atIndex:0]; [e setBuffer:tg_i offset:0 atIndex:1];
+                [e setBuffer:out_tok offset:0 atIndex:2]; [e setBytes:&lm_tgs length:sizeof(lm_tgs) atIndex:3];
+                [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            });
+            std::fprintf(stderr, "PROFILE (pos=%u): GDN-layers=%.2f ms | FullAttn-layers=%.2f ms | lm_head(248k)=%.2f ms | sum=%.2f ms\n",
+                         pos, ms_gdn, ms_attn, ms_lm, ms_gdn + ms_attn + ms_lm);
+            for (uint32_t pm = 2u; pm <= lm_mt_mult; ++pm) {
+                double pg = tcb([&](id<MTLComputeCommandEncoder> e) { enc_layers(e, pm, pos, 1, 1u); });
+                double pa = tcb([&](id<MTLComputeCommandEncoder> e) { enc_layers(e, pm, pos, 2, 1u); });
+                double pl = tcb([&](id<MTLComputeCommandEncoder> e) { enc_lm_arg_mt(e, pm); });
+                std::fprintf(stderr, "PROFILE M=%u: GDN=%.2f ms | Attn=%.2f ms | lm_head=%.2f ms | sum=%.2f ms\n",
+                             pm, pg, pa, pl, pg + pa + pl);
+            }
+        }
+        for (std::size_t i = 0; i < gen.size(); ++i) std::printf("%s%u", i ? "," : "", gen[i]);
+        std::printf("\n");
+        return 0;
+    } catch (const std::exception& ex) {
+        std::fprintf(stderr, "Fatal: %s\n", ex.what()); return 1;
+    }
+} }

@@ -15,6 +15,7 @@ enum class PrefillLayout : uint8_t {
     Int4Mpp     = 2, // Row-major int4b_format (~4.10 bpw, block-160 exact, Metal 4 MPP)
     W4A8Mpp     = 3, // Row-major int4b_format (~4.0 bpw, per-channel BitNet mode, Metal 4 MPP)
     W8A8Mpp     = 4, // Row-major int8 (~8.0 bpw, per-channel BitNet mode, Metal 4 MPP)
+    Int4MppG128 = 5, // Row-major int4b_format (~4.125 bpw, group-128 Bonsai/Qwen3 mode, Metal 4 MPP)
 };
 
 enum class LayoutMode : uint8_t {
@@ -37,6 +38,10 @@ enum class KernelKind : uint8_t {
     GemmInt4MppPerCh= 11,
     GemmW8A8MppPerCh= 12,
     GemmW4A8MppPerCh= 13,
+    GemvBase243SwarPerCh = 14,
+    Gemv2BitPerCh        = 15,
+    Gemv2BitG128         = 16,
+    GemmInt4MppG128      = 17,
 };
 
 const char* kernel_kind_name(KernelKind kind) noexcept;
@@ -47,6 +52,30 @@ struct BufferView {
     std::size_t offset     = 0;       // 16-byte aligned byte offset
     std::size_t size_bytes = 0;
     void*       cpu_ptr    = nullptr; // Unified memory host pointer + offset
+};
+
+// Minimal Metal Indirect Command Buffer (ICB) recorder for zero-CPU-overhead decode
+struct IcbCmdRecorder {
+    void*                    icb        = nullptr; // id<MTLIndirectCommandBuffer>
+    void*                    params_buf = nullptr; // id<MTLBuffer>
+    uint8_t*                 params_ptr = nullptr;
+    std::size_t              params_off = 0;
+    std::size_t              params_cap = 0;
+    uint32_t                 cmd_idx    = 0;
+    uint32_t                 cmd_cap    = 0;
+    std::vector<void*>       resources;
+
+    BufferView push_params(const void* data, std::size_t nbytes);
+    void track_resource(void* mtl_buf);
+    void dispatch(
+        void*                                  pso,
+        const BufferView*                      bufs,
+        uint32_t                               num_bufs,
+        uint32_t                               gx,
+        uint32_t                               gy,
+        uint32_t                               tx,
+        uint32_t                               ty
+    );
 };
 
 // Owning RAII Metal buffer (16-byte / page aligned in unified StorageModeShared memory)
@@ -114,13 +143,23 @@ public:
         LayoutMode           layout_mode    = LayoutMode::BenchmarkAll
     );
 
+    // Group-128 symmetric ternary constructor (Ternary-Bonsai / Qwen3, SWAR 2-bit uint32 [N, K/16])
+    DualTernaryLinear(
+        MetalContext&   ctx,
+        std::size_t     N,
+        std::size_t     K,
+        const uint32_t* w_2bit_swar,
+        const uint16_t* scales_row_major, // [N, K/128] FP16
+        std::size_t     m_crossover = 16
+    );
+
     // Allocate from an external arena slice or clone weights into a ring buffer for cold-DRAM bench
     std::size_t N() const noexcept { return N_; }
     std::size_t K() const noexcept { return K_; }
     std::size_t m_crossover() const noexcept { return m_crossover_; }
     void        set_m_crossover(std::size_t m) noexcept { m_crossover_ = m; }
-    void        set_decode_kernel(KernelKind k) noexcept { decode_kernel_ = k; }
-    void        set_prefill_layout(PrefillLayout l) noexcept { prefill_layout_ = l; }
+    void        set_decode_kernel(KernelKind k) noexcept;
+    void        set_prefill_layout(PrefillLayout l) noexcept;
 
     // Effective weight + scale footprint (bytes) actually allocated/read by a single forward pass
     std::size_t active_weight_bytes(KernelKind kind, std::size_t M) const noexcept;
@@ -145,6 +184,36 @@ public:
         const BufferView& Y,               // [M, N] FP16
         std::size_t       M,
         KernelKind        kind
+    ) const;
+
+    // Stage 3 fast M==1 encode using precomputed aux stats (x_sum and optional SubLN head stats)
+    bool supports_m1_fast(std::size_t n_heads_subln, KernelKind override_kind = KernelKind::AutoRoute) const noexcept;
+    bool encode_m1_fast(
+        void*             compute_encoder, // id<MTLComputeCommandEncoder>
+        const BufferView& X,               // [1, K] FP16
+        const BufferView& Y,               // [1, N] FP16
+        const BufferView& aux,             // 64 floats: aux[0]=x_sum, [1..32]=head_ss, [33..63]=head_xsum
+        std::size_t       n_heads_subln,   // 0 if no folded SubLN
+        std::size_t       head_dim,
+        float             eps,
+        KernelKind        override_kind = KernelKind::AutoRoute
+    ) const;
+
+    void encode_g128_m1_nosx(
+        void*             compute_encoder, // id<MTLComputeCommandEncoder>
+        const BufferView& X,               // [1, K] FP16
+        const BufferView& Y,               // [1, N] FP16
+        const BufferView& grp_sum          // [K/128] FP32
+    ) const;
+
+    void record_m1_icb(
+        IcbCmdRecorder&   rec,
+        const BufferView& X,
+        const BufferView& Y,
+        const BufferView& aux,
+        std::size_t       n_heads_subln,
+        std::size_t       head_dim,
+        float             eps
     ) const;
 
     // Standalone synchronous execution (commits single command buffer and waits)
@@ -195,6 +264,12 @@ private:
     MetalBuffer w_fp16_ref_buf_;
     mutable MetalBuffer x_q_buf_;
     mutable MetalBuffer x_scale_buf_;
+    void*               pso_decode_          = nullptr;
+    void*               pso_prefill_         = nullptr;
+    void*               pso_b243_m1_subln_   = nullptr;
+    void*               pso_2b_m1_nosx_      = nullptr;
+    void*               pso_2b_m1_subln_     = nullptr;
+    void*               pso_g128_m1_nosx_    = nullptr;
 };
 
 // Batched GPU timer: dispatches `batch_count` encodings cycling across `layers` ring (busting SLC)

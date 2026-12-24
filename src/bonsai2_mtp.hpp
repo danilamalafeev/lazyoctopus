@@ -1,0 +1,179 @@
+#pragma once
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include <cstdint>
+#include <fstream>
+#include <stdexcept>
+#include <string>
+
+struct Q4Proj {
+    uint32_t N = 0, K = 0;
+    id<MTLBuffer> w = nil, s = nil, b = nil;
+};
+
+#pragma pack(push, 1)
+struct Bm2Header {
+    char magic[8];
+    uint32_t version, D, dff, nh, nkv, hd;
+};
+#pragma pack(pop)
+static_assert(sizeof(Bm2Header) == 32, "Bm2Header must be 32 bytes");
+
+struct MtpHead {
+    bool loaded = false;
+    uint32_t D = 0, dff = 0, nh = 0, nkv = 0, hd = 0, max_seq = 0;
+    id<MTLBuffer> enorm = nil, hnorm = nil, shared_norm = nil;
+    id<MTLBuffer> attn_norm = nil, post_norm = nil, q_norm = nil, k_norm = nil;
+    Q4Proj eh_proj, qkv_proj, o_proj, gu_proj, down_proj;
+    id<MTLBuffer> k_cache = nil, v_cache = nil;
+    // Scratch buffers (allocated for max_m)
+    id<MTLBuffer> tok_buf = nil, emb_buf = nil, h_in_buf = nil, cat_buf = nil;
+    id<MTLBuffer> x_buf = nil, norm_buf = nil, qkv_buf = nil, attn_buf = nil;
+    id<MTLBuffer> proj_buf = nil, gu_buf = nil, act_buf = nil, out_buf = nil;
+    id<MTLBuffer> seed_hidden = nil; // [1, D] FP16
+    uint32_t seed_token = 0, mtp_pos = 0, round_appended = 0;
+    float seed_margin = 0.0f;
+    bool has_seed = false;
+};
+
+static inline id<MTLBuffer> bm2_read_buf(id<MTLDevice> dev, std::ifstream& ifs, std::size_t nbytes) {
+    id<MTLBuffer> b = [dev newBufferWithLength:std::max<std::size_t>(16, nbytes) options:MTLResourceStorageModeShared];
+    ifs.read(static_cast<char*>(b.contents), nbytes);
+    if (!ifs) throw std::runtime_error("Truncated .bm2 read");
+    return b;
+}
+
+static inline Q4Proj bm2_read_q4(id<MTLDevice> dev, std::ifstream& ifs) {
+    Q4Proj p;
+    ifs.read(reinterpret_cast<char*>(&p.N), 4);
+    ifs.read(reinterpret_cast<char*>(&p.K), 4);
+    if (!ifs || (p.K & 31u) != 0u) throw std::runtime_error("Invalid Q4Proj header in .bm2");
+    p.w = bm2_read_buf(dev, ifs, std::size_t(p.N) * (p.K / 8) * 4);
+    p.s = bm2_read_buf(dev, ifs, std::size_t(p.N) * (p.K / 32) * 2);
+    p.b = bm2_read_buf(dev, ifs, std::size_t(p.N) * (p.K / 32) * 2);
+    return p;
+}
+
+static inline MtpHead load_mtp_head(id<MTLDevice> dev, const std::string& path, uint32_t max_seq, uint32_t max_m) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) throw std::runtime_error("Cannot open MTP file: " + path);
+    Bm2Header h{};
+    ifs.read(reinterpret_cast<char*>(&h), sizeof(h));
+    if (std::memcmp(h.magic, "BM2MTP01", 8) != 0) throw std::runtime_error("Bad .bm2 magic");
+    MtpHead m;
+    m.loaded = true; m.D = h.D; m.dff = h.dff; m.nh = h.nh; m.nkv = h.nkv; m.hd = h.hd; m.max_seq = max_seq;
+    m.enorm = bm2_read_buf(dev, ifs, std::size_t(h.D) * 2);
+    m.hnorm = bm2_read_buf(dev, ifs, std::size_t(h.D) * 2);
+    m.shared_norm = bm2_read_buf(dev, ifs, std::size_t(h.D) * 2);
+    m.attn_norm = bm2_read_buf(dev, ifs, std::size_t(h.D) * 2);
+    m.post_norm = bm2_read_buf(dev, ifs, std::size_t(h.D) * 2);
+    m.q_norm = bm2_read_buf(dev, ifs, std::size_t(h.hd) * 2);
+    m.k_norm = bm2_read_buf(dev, ifs, std::size_t(h.hd) * 2);
+    m.eh_proj = bm2_read_q4(dev, ifs);
+    m.qkv_proj = bm2_read_q4(dev, ifs);
+    m.o_proj = bm2_read_q4(dev, ifs);
+    m.gu_proj = bm2_read_q4(dev, ifs);
+    m.down_proj = bm2_read_q4(dev, ifs);
+
+    auto mk = [&](std::size_t n) { return [dev newBufferWithLength:std::max<std::size_t>(16, n) options:MTLResourceStorageModeShared]; };
+    m.k_cache = mk(std::size_t(max_seq) * h.nkv * h.hd * 2);
+    m.v_cache = mk(std::size_t(max_seq) * h.nkv * h.hd * 2);
+    m.tok_buf = mk(std::size_t(max_m) * 4);
+    m.emb_buf = mk(std::size_t(max_m) * h.D * 2);
+    m.h_in_buf = mk(std::size_t(max_m) * h.D * 2);
+    m.cat_buf = mk(std::size_t(max_m) * 2u * h.D * 2);
+    m.x_buf = mk(std::size_t(max_m) * h.D * 2);
+    m.norm_buf = mk(std::size_t(max_m) * h.D * 2);
+    m.qkv_buf = mk(std::size_t(max_m) * (h.nh * 512u + 2u * h.nkv * 256u) * 2);
+    m.attn_buf = mk(std::size_t(max_m) * h.nh * h.hd * 2);
+    m.proj_buf = mk(std::size_t(max_m) * h.D * 2);
+    m.gu_buf = mk(std::size_t(max_m) * 2u * h.dff * 2);
+    m.act_buf = mk(std::size_t(max_m) * h.dff * 2);
+    m.out_buf = mk(std::size_t(max_m) * h.D * 2);
+    m.seed_hidden = mk(std::size_t(h.D) * 2);
+    return m;
+}
+
+static inline void enc_q4(id<MTLComputeCommandEncoder> e, id<MTLComputePipelineState> pso,
+                          id<MTLComputePipelineState> pso_m2,
+                          id<MTLBuffer> x, const Q4Proj& pr, id<MTLBuffer> y, uint32_t M) {
+    const uint32_t pairs = M >> 1;
+    if (pairs > 0u) {
+        struct LP { uint32_t M, N, K, num_g; } lp{pairs * 2u, pr.N, pr.K, pr.K >> 5};
+        [e setComputePipelineState:pso_m2];
+        [e setBuffer:x offset:0 atIndex:0]; [e setBuffer:pr.w offset:0 atIndex:1];
+        [e setBuffer:pr.s offset:0 atIndex:2]; [e setBuffer:pr.b offset:0 atIndex:3];
+        [e setBuffer:y offset:0 atIndex:4]; [e setBytes:&lp length:sizeof(lp) atIndex:5];
+        [e dispatchThreadgroups:MTLSizeMake((pr.N + 7u) / 8u, pairs, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    }
+    if (M & 1u) {
+        const uint32_t off = pairs * 2u;
+        struct LP { uint32_t M, N, K, num_g; } lp{1u, pr.N, pr.K, pr.K >> 5};
+        [e setComputePipelineState:pso];
+        [e setBuffer:x offset:NSUInteger(off) * pr.K * 2 atIndex:0]; [e setBuffer:pr.w offset:0 atIndex:1];
+        [e setBuffer:pr.s offset:0 atIndex:2]; [e setBuffer:pr.b offset:0 atIndex:3];
+        [e setBuffer:y offset:NSUInteger(off) * pr.N * 2 atIndex:4]; [e setBytes:&lp length:sizeof(lp) atIndex:5];
+        [e dispatchThreadgroups:MTLSizeMake((pr.N + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    }
+}
+
+template <typename EncFwht, typename EncNorm>
+static inline void enc_mtp_forward(
+    id<MTLComputeCommandEncoder> e, MtpHead& m,
+    id<MTLComputePipelineState> p_embed, id<MTLComputePipelineState> p_cat2,
+    id<MTLComputePipelineState> p_q4, id<MTLComputePipelineState> p_q4_m2,
+    id<MTLComputePipelineState> p_attn, id<MTLComputePipelineState> p_swiglu,
+    id<MTLBuffer> emb_w, id<MTLBuffer> emb_s, id<MTLBuffer> emb_signs, uint32_t V,
+    uint32_t had_block, uint32_t rotary_dim, float eps, float rope_theta,
+    id<MTLBuffer> gs_scratch, uint32_t M, uint32_t start_pos,
+    EncFwht&& enc_fwht, EncNorm&& enc_norm
+) {
+    // 1. Target Hadamard embed_lookup for m.tok_buf[0..M-1] -> m.emb_buf
+    uint32_t ep[4] = {M, m.D, V, 0};
+    [e setComputePipelineState:p_embed];
+    [e setBuffer:m.tok_buf offset:0 atIndex:0]; [e setBuffer:emb_w offset:0 atIndex:1];
+    [e setBuffer:emb_s offset:0 atIndex:2]; [e setBuffer:m.emb_buf offset:0 atIndex:3];
+    [e setBytes:ep length:sizeof(ep) atIndex:4];
+    [e dispatchThreadgroups:MTLSizeMake(((m.D / 16u) + 127u) / 128u, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    enc_fwht(e, m.emb_buf, emb_signs, m.emb_buf, gs_scratch, M, m.D, had_block, 1u);
+
+    // 2. concat([rmsnorm(emb, enorm), rmsnorm(h_in, hnorm)]) -> cat_buf [M, 2*D]
+    struct NP { uint32_t M, D; float eps; uint32_t pad; } np{M, m.D, eps, 0};
+    [e setComputePipelineState:p_cat2];
+    [e setBuffer:m.emb_buf offset:0 atIndex:0]; [e setBuffer:m.enorm offset:0 atIndex:1];
+    [e setBuffer:m.h_in_buf offset:0 atIndex:2]; [e setBuffer:m.hnorm offset:0 atIndex:3];
+    [e setBuffer:m.cat_buf offset:0 atIndex:4]; [e setBytes:&np length:sizeof(np) atIndex:5];
+    [e dispatchThreadgroups:MTLSizeMake(M, 2, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+    // 3. eh_proj -> m.x_buf, attn_norm -> m.norm_buf
+    enc_q4(e, p_q4, p_q4_m2, m.cat_buf, m.eh_proj, m.x_buf, M);
+    enc_norm(e, m.x_buf, nil, m.attn_norm, m.norm_buf, M, m.D, eps);
+
+    // 4. Q4 QKV -> sequential full_attn -> Q4 O
+    enc_q4(e, p_q4, p_q4_m2, m.norm_buf, m.qkv_proj, m.qkv_buf, M);
+    [e setComputePipelineState:p_attn];
+    const uint32_t qkv_stride = m.nh * 512u + 2u * m.nkv * 256u;
+    const uint32_t o_stride = m.nh * 256u;
+    for (uint32_t i = 0; i < M; ++i) {
+        struct AP { uint32_t M, nh, nkv, hd, rotary_dim, pos, max_seq, pad; float eps, theta, scale, pad2; }
+        ap{1u, m.nh, m.nkv, m.hd, rotary_dim, start_pos + i, m.max_seq, 0u, eps, rope_theta, 1.0f / std::sqrt(float(m.hd)), 0.0f};
+        [e setBuffer:m.qkv_buf offset:NSUInteger(i) * qkv_stride * 2 atIndex:0];
+        [e setBuffer:m.k_cache offset:0 atIndex:1]; [e setBuffer:m.v_cache offset:0 atIndex:2];
+        [e setBuffer:m.attn_buf offset:NSUInteger(i) * o_stride * 2 atIndex:3];
+        [e setBuffer:m.q_norm offset:0 atIndex:4]; [e setBuffer:m.k_norm offset:0 atIndex:5];
+        [e setBytes:&ap length:sizeof(ap) atIndex:6];
+        [e dispatchThreadgroups:MTLSizeMake(m.nh, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+    enc_q4(e, p_q4, p_q4_m2, m.attn_buf, m.o_proj, m.proj_buf, M);
+
+    // 5. Fused residual + post_norm -> Q4 Gate+Up -> SwiGLU -> Q4 Down -> Fused residual + shared_head_norm
+    enc_norm(e, m.x_buf, m.proj_buf, m.post_norm, m.norm_buf, M, m.D, eps);
+    enc_q4(e, p_q4, p_q4_m2, m.norm_buf, m.gu_proj, m.gu_buf, M);
+    uint32_t sp[2] = {M, m.dff};
+    [e setComputePipelineState:p_swiglu];
+    [e setBuffer:m.gu_buf offset:0 atIndex:0]; [e setBuffer:m.act_buf offset:0 atIndex:1];
+    [e setBytes:sp length:sizeof(sp) atIndex:2];
+    [e dispatchThreadgroups:MTLSizeMake((m.dff + 15u) / 16u, M, 1) threadsPerThreadgroup:MTLSizeMake(16, 1, 1)];
+    enc_q4(e, p_q4, p_q4_m2, m.act_buf, m.down_proj, m.proj_buf, M);
+    enc_norm(e, m.x_buf, m.proj_buf, m.shared_norm, m.out_buf, M, m.D, eps);
+}
