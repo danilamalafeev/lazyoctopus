@@ -145,8 +145,7 @@ struct Q35Psos {
     id<MTLComputePipelineState> lm, lm_arg, arg_red, lm_top2, top2_red, lm2, lm3, lm4, arg_red_mt, q4, q4_m2, cat2;
     id<MTLComputePipelineState> gdn_conv, gdn_rec, full_attn, attn_kv, attn_prefill;
     id<MTLComputePipelineState> attn_prep, split_stage1, split_reduce;
-    id<MTLComputePipelineState> q2_mpp32, q2_mpp64, q2_mpp128;
-    id<MTLComputePipelineState> q2_mpp128_256, q2_mpp256_256;
+    id<MTLComputePipelineState> q2_mpp32, q2_mpp64, q2_mpp128, q2_mpp128_256, q2_mpp256_256, q2_mpp256;
 };
 
 static id<MTLComputePipelineState> make_pso(id<MTLDevice> dev, id<MTLLibrary> lib, const char* nm) {
@@ -182,6 +181,15 @@ static void enc_q2(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MTLBuff
             [e setBuffer:x offset:0 atIndex:0]; [e setBuffer:pr.w offset:0 atIndex:1];
             [e setBuffer:pr.s offset:0 atIndex:2]; [e setBuffer:y offset:0 atIndex:3];
             [e setBytes:&lp256 length:sizeof(lp256) atIndex:4];
+            [e dispatchThreadgroups:MTLSizeMake((pr.N + 31u) / 32u, (M + 255u) / 256u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            return;
+        }
+        if (M > 128u && M <= 512u && ps.q2_mpp256 != nil) {
+            Q35LinearParams lp256p{M, pr.N, pr.K, ng};
+            [e setComputePipelineState:ps.q2_mpp256];
+            [e setBuffer:x offset:0 atIndex:0]; [e setBuffer:pr.w offset:0 atIndex:1];
+            [e setBuffer:pr.s offset:0 atIndex:2]; [e setBuffer:y offset:0 atIndex:3];
+            [e setBytes:&lp256p length:sizeof(lp256p) atIndex:4];
             [e dispatchThreadgroups:MTLSizeMake((pr.N + 31u) / 32u, (M + 255u) / 256u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             return;
         }
@@ -790,7 +798,7 @@ int main(int argc, char** argv) { @autoreleasepool {
             make_pso(dev, lib, "qwen35_attn_prep_m1"),
             make_pso(dev, lib, "qwen35_split_kv_stage1"),
             make_pso(dev, lib, "qwen35_split_kv_reduce"),
-            nil, nil, nil,
+            nil, nil, nil, nil, nil, nil,
         };
         {
             std::ifstream mfs("shaders/qwen35_mpp.metal");
@@ -806,6 +814,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                     ps.q2_mpp128 = make_pso(dev, mlib, "q35_g128_mpp_bm128");
                     ps.q2_mpp128_256 = make_pso(dev, mlib, "q35_g128_mpp_bm128_bk256");
                     ps.q2_mpp256_256 = make_pso(dev, mlib, "q35_g128_mpp_bm256_bk256");
+                    ps.q2_mpp256 = make_pso(dev, mlib, "q35_g128_mpp_bm256");
                 }
             }
         }
