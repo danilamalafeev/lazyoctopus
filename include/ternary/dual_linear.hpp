@@ -82,6 +82,8 @@ public:
     std::string device_name() const;
     bool        using_offline_metallib() const noexcept;
     bool        has_mpp_tensor_ops() const noexcept;
+    void*       get_pipeline(const char* name); // opaque id<MTLComputePipelineState>
+    void*       get_command_queue();            // opaque id<MTLCommandQueue>
 
     MetalBuffer allocate_buffer(std::size_t size_bytes, const void* init_data = nullptr);
 
@@ -133,6 +135,16 @@ public:
         const BufferView& Y,
         std::size_t       M,
         KernelKind        override_kind = KernelKind::AutoRoute
+    ) const;
+
+    // Encode pre-quantized INT8 activations (output of fused rmsnorm_quantize_int8) directly into W4A8/W8A8 MPP
+    void encode_prequantized_i8(
+        void*             compute_encoder, // id<MTLComputeCommandEncoder>
+        const BufferView& X_q,             // [M, K] int8
+        const BufferView& x_scale,         // [M] FP16
+        const BufferView& Y,               // [M, N] FP16
+        std::size_t       M,
+        KernelKind        kind
     ) const;
 
     // Standalone synchronous execution (commits single command buffer and waits)

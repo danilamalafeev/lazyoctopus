@@ -72,3 +72,26 @@ uv run --offline --python /opt/anaconda3/bin/python3 --with matplotlib python3 s
 ### Decode Speedup vs 2-bit GEMV (`M = 1..32`)
 
 ![Decode Speedup vs 2-bit GEMV](plots/decode_speedup_vs_2bit.png)
+
+## Modular Transformer Block v0.1 (`ternary_block_bench`)
+
+Zero-allocation `TernaryTransformerBlock` (`include/ternary/transformer_block.hpp`, `src/transformer_block.mm`, `shaders/block_ops.metal`) composes a full layer inside a **single `MTLComputeCommandEncoder`**:
+`RMSNorm → (optional fused rmsnorm_quantize_int8) → fused QKV → split QKV → RoPE → KV-cache append → online-softmax GQA causal attention → optional SubLN → O → residual → RMSNorm → fused Gate+Up → SwiGLU/ReLU² → optional SubLN → Down → residual`.
+
+- **Verification:** **8 / 8 PASS** vs CPU FP32 reference (including live KV-cache with `pos_offset > 0`, both `BitNet ReLU² + SubLN` and `Llama SwiGLU`, and fused `W4A8`/`W8A8` paths):
+  - `BitNet (ReLU² + SubLN)`: `nrmse = 0.00090–0.00101`
+  - `Llama (SwiGLU)`: `nrmse = 0.00048–0.00059`
+  - `BitNet-W4A8-Fused` / `W8A8-Fused`: `nrmse = 0.02013` | `Llama-W8A8`: `nrmse = 0.01246`
+
+### Cold-DRAM Ring Layer Budget (Transformer Blocks Only, Excluding `embed` / `lm_head` / Sampling)
+
+```bash
+./build/ternary_block_bench
+```
+
+| Model Config (`ProductionMinimal`) | Weights / Layer (Total) | `M=1` Decode (`pos=128`) | `M=4` Decode | `M=128` Prefill | `M=256` Prefill | `M=512` Prefill |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **BitNet-b1.58-2B-4T** (30L, `W4A8`, `ReLU²+SubLN`) | 54.20 MB (**1.63 GB**) | **123.2 µs/L** (3.70 ms, **270.5 tok/s**) | 207.1 µs/L (**643.7 tok/s**) | 534.0 µs/L (**7,990 tok/s**) | 1.12 ms/L (**7,614 tok/s**) | 2.66 ms/L (**6,416 tok/s**) |
+| **Llama-3-8B Ternary** (32L, `W8A8`, `SwiGLU`) | 286.43 MB (**9.17 GB**) | **266.4 µs/L** (8.52 ms, **117.3 tok/s**) | 528.8 µs/L (**236.4 tok/s**) | 1.52 ms/L (**2,632 tok/s**) | 2.58 ms/L (**3,106 tok/s**) | 5.73 ms/L (**2,793 tok/s**) |
+
+- **Fused `rmsnorm_quantize_int8` ablation:** Slightly improves `Llama-3-8B` at `M=32..256` (`1175.5 → 1161.1 µs/L` at `M=32`, `2581.6 → 2575.4 µs/L` at `M=256`) and is neutral (`±1–4 µs`) on `2B-4T`, showing that `M ≥ 32` prefill is now dominated by attention and matmul rather than RMSNorm traffic.

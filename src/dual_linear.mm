@@ -112,6 +112,7 @@ struct MetalContext::Impl {
     id<MTLCommandQueue> queue            = nil;
     id<MTLLibrary>      library          = nil;
     id<MTLLibrary>      mpp_library      = nil;
+    id<MTLLibrary>      block_library    = nil;
     bool                offline_metallib = false;
     std::unordered_map<std::string, id<MTLComputePipelineState>> pipelines;
     std::unordered_map<std::string, MPSMatrixMultiplication*>    mps_mm_cache;
@@ -141,6 +142,9 @@ struct MetalContext::Impl {
         id<MTLFunction> fn = [library newFunctionWithName:ns_name];
         if (!fn && mpp_library) {
             fn = [mpp_library newFunctionWithName:ns_name];
+        }
+        if (!fn && block_library) {
+            fn = [block_library newFunctionWithName:ns_name];
         }
         if (!fn) {
             throw std::runtime_error(std::string("Metal function not found in library: ") + name);
@@ -231,6 +235,27 @@ MetalContext::MetalContext() : impl_(std::make_unique<Impl>()) {
             }
         }
 #endif
+
+#ifdef TERNARY_BLOCK_OPS_SRC_PATH
+        {
+            std::ifstream blk_ifs(TERNARY_BLOCK_OPS_SRC_PATH);
+            if (!blk_ifs) blk_ifs.open("shaders/block_ops.metal");
+            if (blk_ifs) {
+                std::stringstream blk_ss;
+                blk_ss << blk_ifs.rdbuf();
+                const std::string blk_src = blk_ss.str();
+                MTLCompileOptions* blk_opts = [[MTLCompileOptions alloc] init];
+                blk_opts.languageVersion = MTLLanguageVersion3_1;
+                if (@available(macOS 15.0, *)) blk_opts.mathMode = MTLMathModeFast;
+                NSString* ns_blk = [NSString stringWithUTF8String:blk_src.c_str()];
+                NSError* blk_err = nil;
+                impl_->block_library = [impl_->device newLibraryWithSource:ns_blk options:blk_opts error:&blk_err];
+                if (!impl_->block_library && blk_err) {
+                    NSLog(@"Block ops shader compile warning: %@", [blk_err localizedDescription]);
+                }
+            }
+        }
+#endif
     }
 }
 
@@ -246,6 +271,14 @@ bool MetalContext::using_offline_metallib() const noexcept {
 
 bool MetalContext::has_mpp_tensor_ops() const noexcept {
     return impl_->mpp_library != nil;
+}
+
+void* MetalContext::get_pipeline(const char* name) {
+    return (__bridge void*)impl_->pipeline(name);
+}
+
+void* MetalContext::get_command_queue() {
+    return (__bridge void*)impl_->queue;
 }
 
 MetalBuffer MetalContext::allocate_buffer(std::size_t size_bytes, const void* init_data) {
@@ -560,6 +593,35 @@ void DualTernaryLinear::encode(
     [enc setBuffer:(__bridge id<MTLBuffer>)Y.mtl_buffer      offset:Y.offset      atIndex:3];
     [enc setBytes:&params length:sizeof(params) atIndex:4];
     [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+}
+
+void DualTernaryLinear::encode_prequantized_i8(
+    void*             compute_encoder,
+    const BufferView& X_q,
+    const BufferView& x_scale,
+    const BufferView& Y,
+    std::size_t       M,
+    KernelKind        kind
+) const {
+    const bool is_w8 = (kind == KernelKind::GemmW8A8MppPerCh);
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)compute_encoder;
+    id<MTLComputePipelineState>  pso = ctx_->impl()->pipeline(kernel_kind_name(kind));
+    BufferView w_v = is_w8 ? w_int8_mpp_buf_.view() : w_int4_mpp_buf_.view();
+    LinearParamsGPU qp{
+        static_cast<uint32_t>(M), static_cast<uint32_t>(N_), static_cast<uint32_t>(K_),
+        static_cast<uint32_t>(N_padded_), static_cast<uint32_t>(K_padded_),
+        static_cast<uint32_t>(num_k_blocks_), static_cast<uint32_t>(w2bit_row_u32_), 0u
+    };
+    const std::size_t bn = is_w8 ? 128 : 64;
+    [enc setComputePipelineState:pso];
+    [enc setBuffer:(__bridge id<MTLBuffer>)X_q.mtl_buffer offset:X_q.offset atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)w_v.mtl_buffer offset:w_v.offset atIndex:1];
+    [enc setBuffer:(__bridge id<MTLBuffer>)scales_prefill_buf_.view().mtl_buffer offset:0 atIndex:2];
+    [enc setBuffer:(__bridge id<MTLBuffer>)x_scale.mtl_buffer offset:x_scale.offset atIndex:3];
+    [enc setBuffer:(__bridge id<MTLBuffer>)Y.mtl_buffer offset:Y.offset atIndex:4];
+    [enc setBytes:&qp length:sizeof(qp) atIndex:5];
+    [enc dispatchThreadgroups:MTLSizeMake((N_ + bn - 1) / bn, (M + 63) / 64, 1)
+        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
 void DualTernaryLinear::encode_mps_fp16(

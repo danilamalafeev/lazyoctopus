@@ -56,22 +56,25 @@ endif()
 add_library(ternary_metal STATIC
     src/packer.cpp
     src/dual_linear.mm
+    src/transformer_block.mm
 )
 
 target_include_directories(ternary_metal PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
 )
 
-set_source_files_properties(src/dual_linear.mm PROPERTIES
+set_source_files_properties(src/dual_linear.mm src/transformer_block.mm PROPERTIES
     COMPILE_FLAGS "-fobjc-arc"
 )
 
 set(METAL_MPP_SRC "${CMAKE_CURRENT_SOURCE_DIR}/shaders/kernels_mpp.metal")
+set(METAL_BLOCK_OPS_SRC "${CMAKE_CURRENT_SOURCE_DIR}/shaders/block_ops.metal")
 
 target_compile_definitions(ternary_metal PUBLIC
     TERNARY_METALLIB_PATH="${METAL_LIB_OUT}"
     TERNARY_METAL_SRC_PATH="${METAL_SHADER_SRC}"
     TERNARY_METAL_MPP_SRC_PATH="${METAL_MPP_SRC}"
+    TERNARY_BLOCK_OPS_SRC_PATH="${METAL_BLOCK_OPS_SRC}"
     TERNARY_HAS_OFFLINE_METALLIB=${TERNARY_HAS_OFFLINE_METALLIB}
 )
 
@@ -88,3 +91,9 @@ add_executable(ternary_bench
 )
 
 target_link_libraries(ternary_bench PRIVATE ternary_metal)
+
+add_executable(ternary_block_bench
+    src/block_bench_main.cpp
+)
+
+target_link_libraries(ternary_block_bench PRIVATE ternary_metal)
