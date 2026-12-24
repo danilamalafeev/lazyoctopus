@@ -29,7 +29,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.1-stage9"
+VERSION = "1.2-stage10"
 BINARIES = ("bonsai2_llm", "ternary_llm", "ternary_bench", "ternary_block_bench")
 MODEL_27B = "models/bonsai-2.5-27b.bq35"
 MTP_27B = "models/bonsai-2.5-27b-mtp.bm2"
@@ -94,6 +94,11 @@ SUITES = {
         "primary": "gpu_tok_s",
         "secondary": "wall_tok_s",
     },
+    "bonsai2_pos4096_mtp": {
+        "kind": "bonsai",
+        "primary": "gpu_tok_s",
+        "secondary": "wall_tok_s",
+    },
 }
 
 
@@ -133,6 +138,9 @@ def suite_args(suite: str) -> list[str]:
     if suite == "bonsai2_long_mtp":
         return ["--model", MODEL_27B, "--mtp", MTP_27B, "--draft-k", "0",
                 "--prompt-ids", prompt_csv(2048), "--max-new", "32", "--max-seq", "4096"]
+    if suite == "bonsai2_pos4096_mtp":
+        return ["--model", MODEL_27B, "--mtp", MTP_27B, "--draft-k", "0",
+                "--prompt-ids", prompt_csv(4096), "--max-new", "32", "--max-seq", "6144"]
     raise ValueError(f"Unknown suite: {suite}")
 
 
