@@ -377,6 +377,59 @@ kernel void q35_int8row_mpp_bm128_bn64(device const int8_t* Xq[[buffer(0)]], dev
 }
 
 // -----------------------------------------------------------------------------
+// H1b: GDN in_proj_a/in_proj_b dense FP16 matmul via MPP tensor ops.
+// Wpad [128, K] = in_a rows 0..nv-1, in_b rows nv..2nv-1, zero-padded to 128.
+// Y_a [M, nv], Y_b [M, nv]; N tiles BN=64 (2 tiles), BM=64, BK=128.
+// Grid = (2, ceil(M/BM), 1), tg = (128, 1, 1).
+// -----------------------------------------------------------------------------
+struct Q35DenseAbParams { uint M, N, K, pad; };
+
+kernel void q35_f16_dense_ab_mpp(
+    device const half* X    [[buffer(0)]], // [M, K]
+    device const half* Wpad [[buffer(1)]], // [128, K]
+    device half*       Ya   [[buffer(2)]], // [M, N]
+    device half*       Yb   [[buffer(3)]], // [M, N]
+    constant Q35DenseAbParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]]
+) {
+    constexpr int BM = 32, BN = 64, BK = 128;
+    const int m0 = int(tgid.y * uint(BM));
+    const int n0 = int(tgid.x * uint(BN));
+    if (m0 >= int(p.M) || n0 >= 128) return;
+    auto tA = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device half*>(X), dextents<int32_t, 2>(int(p.K), int(p.M)));
+    auto tB = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device half*>(Wpad), dextents<int32_t, 2>(int(p.K), 128));
+    constexpr auto desc = matmul2d_descriptor(
+        BM, BN, BK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto mA0 = tA.slice(0, m0);
+    auto acc = op.template get_destination_cooperative_tensor<decltype(mA0), decltype(tB), float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i)
+        if (acc.is_valid_element(i)) acc[i] = 0.0f;
+    const uint K = p.K;
+    for (uint k = 0u; k < K; k += uint(BK)) {
+        auto mA = tA.slice(int(k), m0);
+        auto mB = tB.slice(int(k), n0);
+        op.run(mA, mB, acc);
+    }
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) {
+            auto idx = acc.get_multidimensional_index(i);
+            const uint n = uint(n0) + uint(idx[0]);
+            const uint m = uint(m0) + uint(idx[1]);
+            if (m < p.M) {
+                if (n < p.N) Ya[ulong(m) * p.N + n] = half(acc[i]);
+                else if (n < 2u * p.N) Yb[ulong(m) * p.N + (n - p.N)] = half(acc[i]);
+            }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
 // H3a: MPP FP16 tiled causal FlashAttention prefill (hd=256, rotary_dim=64).
 // BQ=32 queries per TG, BK=64 keys per tile, 4 SIMD groups / 128 threads.
 // QK^T: Qrot [32,256] (device strided) x K_cache^T [256,64] (device strided) -> fp32 scores.

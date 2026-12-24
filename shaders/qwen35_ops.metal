@@ -264,6 +264,59 @@ kernel void dense_matvec2_f16_q35(
     if (ln == 0u) Y[ulong(m) * p.N + n] = half(s);
 }
 
+// 3c. Row-blocked variant: 4 n-rows per SIMD group sharing the X half4 loads across rows.
+// Same per-row half4 accumulation order and 32-lane simd_sum as dense_matvec2_f16_q35
+// -> bitwise identical outputs (host guarantees N % 16 == 0).
+kernel void dense_matvec2_b4_f16_q35(
+    device const half*     X   [[buffer(0)]], // [M, K]
+    device const half*     W0  [[buffer(1)]], // [N, K]
+    device const half*     W1  [[buffer(2)]], // [N, K]
+    device half*           Y0  [[buffer(3)]], // [M, N]
+    device half*           Y1  [[buffer(4)]], // [M, N]
+    constant Q35LinearParams& p [[buffer(5)]],
+    uint3                  tg  [[threadgroup_position_in_grid]],
+    uint                   sg  [[simdgroup_index_in_threadgroup]],
+    uint                   ln  [[thread_index_in_simdgroup]]
+) {
+    const uint n0 = tg.x * 16u + sg * 4u;
+    const uint m = tg.y;
+    if (m >= p.M) return;
+    const bool second = (tg.z != 0u);
+    device const half* W = second ? W1 : W0;
+    device half*       Y = second ? Y1 : Y0;
+    const uint k4 = p.K >> 2;
+    const ulong ws = ulong(k4);
+    device const half4* x4 = reinterpret_cast<device const half4*>(X + ulong(m) * p.K);
+    device const half4* w0 = reinterpret_cast<device const half4*>(W + ulong(n0) * p.K);
+    device const half4* w1 = w0 + ws;
+    device const half4* w2 = w1 + ws;
+    device const half4* w3 = w2 + ws;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    uint i = ln;
+    for (; i + 96u < k4; i += 128u) {
+        const float4 xa = float4(x4[i]);        const float4 xb = float4(x4[i + 32u]);
+        const float4 xc = float4(x4[i + 64u]);  const float4 xd = float4(x4[i + 96u]);
+        a0 += dot(xa, float4(w0[i])); a0 += dot(xb, float4(w0[i + 32u]));
+        a0 += dot(xc, float4(w0[i + 64u])); a0 += dot(xd, float4(w0[i + 96u]));
+        a1 += dot(xa, float4(w1[i])); a1 += dot(xb, float4(w1[i + 32u]));
+        a1 += dot(xc, float4(w1[i + 64u])); a1 += dot(xd, float4(w1[i + 96u]));
+        a2 += dot(xa, float4(w2[i])); a2 += dot(xb, float4(w2[i + 32u]));
+        a2 += dot(xc, float4(w2[i + 64u])); a2 += dot(xd, float4(w2[i + 96u]));
+        a3 += dot(xa, float4(w3[i])); a3 += dot(xb, float4(w3[i + 32u]));
+        a3 += dot(xc, float4(w3[i + 64u])); a3 += dot(xd, float4(w3[i + 96u]));
+    }
+    for (; i < k4; i += 32u) {
+        const float4 xv = float4(x4[i]);
+        a0 += dot(xv, float4(w0[i])); a1 += dot(xv, float4(w1[i]));
+        a2 += dot(xv, float4(w2[i])); a3 += dot(xv, float4(w3[i]));
+    }
+    const float s0 = simd_sum(a0), s1 = simd_sum(a1), s2 = simd_sum(a2), s3 = simd_sum(a3);
+    if (ln == 0u) {
+        device half* yrow = Y + ulong(m) * p.N + n0;
+        yrow[0] = half(s0); yrow[1] = half(s1); yrow[2] = half(s2); yrow[3] = half(s3);
+    }
+}
+
 // 4. SwiGLU for fused Gate+Up [M, 2 * D_ff] -> [M, D_ff]
 kernel void swiglu_f16_q35(
     device const half* GU  [[buffer(0)]],
@@ -350,6 +403,193 @@ kernel void swiglu_fwht_block_f16(
         const float gs = simd_sum(float(hr.x + hr.y) + float(hr.z + hr.w));
         if (lane == 0u) grp_sum[ulong(m) * (D >> 7) + b_idx * (B >> 7) + sg] = gs;
     }
+}
+
+// 4c. Fused {optional RMSNorm(+residual)} + block-1024 FWHT + row-wise INT8 quantization.
+// One TG (256 threads) per row; block-1024 FWHT results are held in threadgroup memory
+// (up to 13 blocks) or per-thread registers (remaining blocks) so the intermediate
+// half buffer never round-trips through global memory. All arithmetic (norm reduction
+// order, butterfly order, absmax, scale_h, rint/clamp) is bitwise identical to the
+// separate rmsnorm/fused_add_rmsnorm -> fwht_block_f16 -> q35_quantize_x_row_int8 chain.
+// MODE: 0 = FWHT(X)+quant, 1 = rpmnorm/RMSNorm(X[,R])+FWHT+quant, 2 = SwiGLU(GU)+FWHT+quant.
+// flags: bit0 = add residual (MODE 1), bit1 = write NormOut (MODE 1).
+struct Q35FusedParams { uint M, D, flags, pad; float inv_sqrt_b, eps, pad2, pad3; };
+
+inline half4 q35_fwht_b1024_h4(float4 v, threadgroup float4* s, uint tid, uint sg, uint lane, float inv_sqrt_b) {
+    float a0 = v.x + v.y, b0 = v.x - v.y, a1 = v.z + v.w, b1 = v.z - v.w;
+    v = float4(a0 + a1, b0 + b1, a0 - a1, b0 - b1);
+    #pragma clang loop unroll(full)
+    for (uint d = 1u; d < 32u; d <<= 1) {
+        const float4 o = simd_shuffle_xor(v, d);
+        v = ((lane & d) == 0u) ? (v + o) : (o - v);
+    }
+    s[tid] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float4 t[8];
+    #pragma clang loop unroll(full)
+    for (uint k = 0u; k < 8u; ++k) t[k] = s[k * 32u + lane];
+    #pragma clang loop unroll(full)
+    for (uint h = 1u; h < 8u; h <<= 1) {
+        float4 nxt[8];
+        #pragma clang loop unroll(full)
+        for (uint k = 0u; k < 8u; ++k)
+            nxt[k] = ((k & h) == 0u) ? (t[k] + t[k ^ h]) : (t[k ^ h] - t[k]);
+        #pragma clang loop unroll(full)
+        for (uint k = 0u; k < 8u; ++k) t[k] = nxt[k];
+    }
+    const float4 r = t[sg] * inv_sqrt_b;
+    return half4(r);
+}
+
+template <int MODE, int NB, int NB_TG>
+inline void q35_fused_fwht_quant_impl(
+    device half* X, device const half* R, device const half* Wn, device const half* signs,
+    device int8_t* Xq, device half* SX, device float* gs, device half* NormOut,
+    constant Q35FusedParams& p, threadgroup float4* s, threadgroup half4* res,
+    threadgroup float* red, uint m, uint tid, uint sg, uint lane
+) {
+    const uint D = p.D;
+    half4 rreg[NB - NB_TG > 0 ? NB - NB_TG : 1];
+    if (MODE == 1) {
+        const bool add_res = (p.flags & 1u) != 0u;
+        const bool keep_norm = (p.flags & 2u) != 0u;
+        constexpr uint KSTEP = uint(NB) * 2u;
+        device const half4* x4 = reinterpret_cast<device const half4*>(X + ulong(m) * D);
+        device const half4* r4 = reinterpret_cast<device const half4*>(R + ulong(m) * D);
+        device half4* y4 = reinterpret_cast<device half4*>(X + ulong(m) * D);
+        if (tid < 128u) {
+            float ss = 0.0f;
+            for (uint k = 0u; k < KSTEP; ++k) {
+                const uint idx = tid + 128u * k;
+                const half4 xh = x4[idx];
+                if (add_res) {
+                    const float4 sa = float4(xh) + float4(r4[idx]);
+                    const half4 sq = half4(sa);
+                    y4[idx] = sq;
+                    res[idx] = sq;
+                    ss += dot(sa, sa);
+                } else {
+                    res[idx] = xh;
+                    const float4 xv = float4(xh);
+                    ss += dot(xv, xv);
+                }
+            }
+            const float sv = simd_sum(ss);
+            if (lane == 0u) red[sg] = sv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) red[0] = rsqrt(((red[0] + red[1]) + (red[2] + red[3])) / float(D) + p.eps);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 128u) {
+            const float ir = red[0];
+            device const half4* w4 = reinterpret_cast<device const half4*>(Wn);
+            device half4* no4 = reinterpret_cast<device half4*>(NormOut + ulong(m) * D);
+            for (uint k = 0u; k < KSTEP; ++k) {
+                const uint idx = tid + 128u * k;
+                const half4 yh = res[idx];
+                const half4 o = half4(float4(yh) * ir * float4(w4[idx]));
+                if (keep_norm) no4[idx] = o;
+                res[idx] = o;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float amax = 0.0f;
+    device const half4* g4 = reinterpret_cast<device const half4*>(signs);
+    #pragma clang loop unroll(full)
+    for (int b = 0; b < NB; ++b) {
+        float4 v;
+        if (MODE == 0) {
+            device const half4* x4 = reinterpret_cast<device const half4*>(X + ulong(m) * D);
+            v = float4(x4[uint(b) * 256u + tid]);
+            v *= float4(g4[uint(b) * 256u + tid]);
+        } else if (MODE == 1) {
+            v = float4(res[uint(b) * 256u + tid]);
+            v *= float4(g4[uint(b) * 256u + tid]);
+        } else {
+            device const half* gu_row = X + ulong(m) * (2ul * D) + uint(b) * 1024u;
+            half hv[4];
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 4u; ++j) {
+                const uint d = tid * 4u + j;
+                const float g = float(gu_row[d]);
+                const float u = float(gu_row[D + d]);
+                hv[j] = half((g / (1.0f + exp(-g))) * u);
+            }
+            v = float4(half4(hv[0], hv[1], hv[2], hv[3]));
+            v *= float4(g4[uint(b) * 256u + tid]);
+        }
+        const half4 hr = q35_fwht_b1024_h4(v, s, tid, sg, lane, p.inv_sqrt_b);
+        const float gsv = simd_sum(float(hr.x + hr.y) + float(hr.z + hr.w));
+        if (lane == 0u) gs[ulong(m) * (D >> 7) + uint(b) * 8u + sg] = gsv;
+        const float4 hf = float4(hr);
+        amax = max(amax, max(max(fabs(hf.x), fabs(hf.y)), max(fabs(hf.z), fabs(hf.w))));
+        if (b < NB_TG) res[uint(b) * 256u + tid] = hr;
+        else rreg[b - NB_TG] = hr;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const float lmax = simd_max(amax);
+    if (lane == 0u) red[sg] = lmax;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float rmax = red[0];
+    #pragma clang loop unroll(full)
+    for (int i = 1; i < 8; ++i) rmax = max(rmax, red[i]);
+    const half scale_h = half(rmax * (1.0f / 127.0f));
+    if (tid == 0u) SX[m] = scale_h;
+    const float inv_s = (float(scale_h) > 0.0f) ? (1.0f / float(scale_h)) : 0.0f;
+    device char4* q4 = reinterpret_cast<device char4*>(Xq + ulong(m) * D);
+    #pragma clang loop unroll(full)
+    for (int b = 0; b < NB; ++b) {
+        const half4 hr = (b < NB_TG) ? res[uint(b) * 256u + tid] : rreg[b - NB_TG];
+        const float4 a = clamp(rint(float4(hr) * inv_s), -127.0f, 127.0f);
+        q4[uint(b) * 256u + tid] = char4(int4(a));
+    }
+}
+
+#define Q35_FUSED_KERNEL_ARGS \
+    device half* X [[buffer(0)]], device const half* R [[buffer(1)]], device const half* Wn [[buffer(2)]], \
+    device const half* signs [[buffer(3)]], device int8_t* Xq [[buffer(4)]], device half* SX [[buffer(5)]], \
+    device float* gs [[buffer(6)]], device half* NormOut [[buffer(7)]], \
+    constant Q35FusedParams& p [[buffer(8)]], \
+    uint m [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+
+kernel void fused_norm_fwht_quant_nb5(Q35_FUSED_KERNEL_ARGS) {
+    threadgroup float4 s[256];
+    threadgroup half4 res[5 * 256];
+    threadgroup float red[8];
+    if (m >= p.M) return;
+    q35_fused_fwht_quant_impl<1, 5, 5>(X, R, Wn, signs, Xq, SX, gs, NormOut, p, s, res, red, m, tid, sg, lane);
+}
+
+#define Q35_FUSED_FWHT_ARGS \
+    device half* X [[buffer(0)]], device const half* signs [[buffer(1)]], device int8_t* Xq [[buffer(2)]], \
+    device half* SX [[buffer(3)]], device float* gs [[buffer(4)]], constant Q35FusedParams& p [[buffer(5)]], \
+    uint m [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+
+kernel void fused_fwht_quant_nb5(Q35_FUSED_FWHT_ARGS) {
+    threadgroup float4 s[256];
+    threadgroup half4 res[5 * 256];
+    threadgroup float red[8];
+    if (m >= p.M) return;
+    q35_fused_fwht_quant_impl<0, 5, 5>(X, X, X, signs, Xq, SX, gs, X, p, s, res, red, m, tid, sg, lane);
+}
+
+kernel void fused_fwht_quant_nb6(Q35_FUSED_FWHT_ARGS) {
+    threadgroup float4 s[256];
+    threadgroup half4 res[3 * 256];
+    threadgroup float red[8];
+    if (m >= p.M) return;
+    q35_fused_fwht_quant_impl<0, 6, 3>(X, X, X, signs, Xq, SX, gs, X, p, s, res, red, m, tid, sg, lane);
+}
+
+kernel void fused_swiglu_quant_nb17(Q35_FUSED_FWHT_ARGS) {
+    threadgroup float4 s[256];
+    threadgroup half4 res[3 * 256];
+    threadgroup float red[8];
+    if (m >= p.M) return;
+    q35_fused_fwht_quant_impl<2, 17, 3>(X, X, X, signs, Xq, SX, gs, X, p, s, res, red, m, tid, sg, lane);
 }
 
 // 5. Hadamard g128 Embedding lookup (dequant + write raw; caller runs fwht_block_f16 inverse=1)
