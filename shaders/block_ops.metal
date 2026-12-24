@@ -695,3 +695,70 @@ kernel void ffn_act_subnorm_f16(
         o_ptr[i] = half((a * u) * inv_rms * float(W[i]));
     }
 }
+
+// 14. Tied Q8 (per-row int8 + half scale) LM Head GEMV: 2x less DRAM than FP16 lm_head!
+//     4 simdgroups / TG -> 4 vocab rows / TG, coalesced char4 x half4 dot in FP32.
+kernel void lm_head_gemv_q8(
+    device const half*   x      [[buffer(0)]], // [D]
+    device const char4*  W_q8   [[buffer(1)]], // [V, D/4] int8 packed
+    device const half*   scales [[buffer(2)]], // [V] row scale
+    device float*        logits [[buffer(3)]], // [V]
+    constant uint2&      vp     [[buffer(4)]], // .x = vocab_size, .y = D
+    uint                 sg_id  [[simdgroup_index_in_threadgroup]],
+    uint                 lane   [[thread_index_in_simdgroup]],
+    uint                 tg_id  [[threadgroup_position_in_grid]]
+) {
+    const uint v = tg_id * 4u + sg_id;
+    const uint V = vp.x;
+    const uint D = vp.y;
+    if (v >= V) return;
+
+    const uint d4 = D >> 2;
+    device const half4* x4 = reinterpret_cast<device const half4*>(x);
+    device const char4* w4 = W_q8 + ulong(v) * d4;
+
+    float acc = 0.0f;
+    for (uint i = lane; i < d4; i += 32u) {
+        acc += dot(float4(x4[i]), float4(w4[i]));
+    }
+    const float sum = simd_sum(acc) * float(scales[v]);
+    if (lane == 0u) {
+        logits[v] = sum;
+    }
+}
+
+// 15. Tied Q4 (per-row signed int4 [-7..7] + half scale) LM Head GEMV: 4x less DRAM than FP16!
+//     4 simdgroups / TG -> 4 vocab rows / TG, coalesced uint (8 weights) x 2*half4 dot in FP32.
+kernel void lm_head_gemv_q4(
+    device const half*  x      [[buffer(0)]], // [D]
+    device const uchar* W_q4   [[buffer(1)]], // [V, D/2] lo nibble = even, hi nibble = odd (signed offset 8)
+    device const half*  scales [[buffer(2)]], // [V] row scale
+    device float*       logits [[buffer(3)]], // [V]
+    constant uint2&     vp     [[buffer(4)]], // .x = vocab_size, .y = D
+    uint                sg_id  [[simdgroup_index_in_threadgroup]],
+    uint                lane   [[thread_index_in_simdgroup]],
+    uint                tg_id  [[threadgroup_position_in_grid]]
+) {
+    const uint v = tg_id * 4u + sg_id;
+    const uint V = vp.x;
+    const uint D = vp.y;
+    if (v >= V) return;
+
+    const uint d8 = D >> 3;
+    device const half4* x4 = reinterpret_cast<device const half4*>(x);
+    device const uint*  w4 = reinterpret_cast<device const uint*>(W_q4 + ulong(v) * (D >> 1));
+
+    float acc = 0.0f;
+    for (uint i = lane; i < d8; i += 32u) {
+        const uint p = w4[i];
+        const uchar4 lo = as_type<uchar4>(p & 0x0F0F0F0Fu);
+        const uchar4 hi = as_type<uchar4>((p >> 4) & 0x0F0F0F0Fu);
+        const float4 w0 = float4(lo.x, hi.x, lo.y, hi.y) - 8.0f;
+        const float4 w1 = float4(lo.z, hi.z, lo.w, hi.w) - 8.0f;
+        acc += dot(float4(x4[i * 2u + 0u]), w0) + dot(float4(x4[i * 2u + 1u]), w1);
+    }
+    const float sum = simd_sum(acc) * float(scales[v]);
+    if (lane == 0u) {
+        logits[v] = sum;
+    }
+}

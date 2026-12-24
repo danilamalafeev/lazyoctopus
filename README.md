@@ -105,20 +105,28 @@ python3 scripts/convert_bitnet.py --model-dir <hf-snapshot> --out models/bitnet-
 python3 scripts/run_bitnet.py --prompt "The capital of France is" --max-new 48
 ```
 
-### Real-World Apple M5 Pro Numbers (Weights: `1.63 GB` + Tied Embed/LM Head: `0.66 GB`)
+### Real-World Apple M5 Pro Progression (Live `BitNet-b1.58-2B-4T`, incl. 128k `lm_head` + Sampling)
 
-- **Model Load Time:** **2.81–2.85 s**
-- **TTFT:** **22.03 ms** (16-token prefill via Metal 4.1 MPP `W4A8`) | **24.87 ms** (9-token prompt via `gemv_2bit`)
-- **End-to-End Decode Speed (incl. full 128k FP16 `lm_head` + `argmax`):** **6.80–6.90 ms/tok → `145.0–147.1 tok/s`**
+All runs use a single hot `shared_ws` across all 30 layers (per-layer KV cache swapped in `O(1)`), `W4A8` Metal 4.1 MPP prefill (`M >= 16`), and zero-alloc `encode()` inside a single `MTLCommandBuffer` per token:
+
+| Configuration | Active Weights + LM Head | TTFT | Decode Latency | **End-to-End Speed** |
+| --- | ---: | ---: | ---: | ---: |
+| `fp16` `lm_head` + `2-bit` decode | 1.63 GB + 0.66 GB = 2.29 GB | 21.15 ms (6 tok) | 6.65 ms/tok | **150.3 tok/s** |
+| `q8` `lm_head` + `2-bit` decode | 1.63 GB + 0.33 GB = 1.96 GB | 19.89 ms (6 tok) | 5.49 ms/tok | **182.0 tok/s** |
+| `q8` `lm_head` + `base243` decode | 1.52 GB + 0.33 GB = 1.85 GB | **17.00 ms** (6 tok) | 5.24–5.36 ms/tok | **186.6–190.8 tok/s** |
+| **`q4` `lm_head` + `base243` decode** | **1.52 GB + 0.16 GB = 1.68 GB** | **11.98 ms** (6 tok) | **4.68–4.78 ms/tok** | **209.0–213.7 tok/s** |
+
+- **Model Load Time:** **2.79–3.21 s**
+- **Sampling & Chat CLI:** Supports `--lm-head q4|q8|fp16`, `--decode-mode base243|2bit`, `--temp`, `--top-p`, `--seed` (auto-undoing `0.125×` residual scaling so temperature matches true logits), and `--chat`.
 - **Parity vs PyTorch FP32 reference:** First token `' Paris'` logit = **`2.314`** vs expected `18.63 × 0.125 = 2.329` (**0.6% delta** across all 30 real layers).
 - **Numerical Stability Discovery (Why `BitNet-2B-4T` overflows naive FP16):**
   - On real weights, `relu(gate)² * up` hits **`8.29 × 10⁹`** in Layer 0, and residual streams reach **`132,167`** (> FP16 max `65,504`) in Layers 20–29.
   - Solved cleanly with **zero extra memory/dtype cost**: (1) **`ffn_act_subnorm_f16`** fuses `ReLU²/SwiGLU` + `ffn_sub_norm` strictly in FP32 (using max-abs scaling so even `>10²⁰` cannot overflow), and (2) **`0.125×` (`2⁻³`) residual scaling** on `embed_tokens`, `o_proj`, and `down_proj` (with `eps' = eps / 64`), exploiting `RMSNorm` scale invariance.
 
-### Sample Generations
+### Sample Generations (`q4` `lm_head` + `base243`, `209–214 tok/s`)
 
 ```text
-> The capital of France is Paris. Paris is a city in the north of France, and it is the most important city in the country. It is a very beautiful city with many famous landmarks, such as the Eiffel Tower, the Louvre Museum, and
+> The capital of France is Paris. Paris is a city in France, and it is known for its beautiful architecture, delicious food, and rich history. It is also a popular destination for tourists from all over the world.
 
-> In 1969, Apollo 11 landed on the moon. The mission was a major success, and the crew returned safely to Earth. The moon landing was a significant achievement for humanity, and it marked the beginning of a new era in space exploration.
+> In 1969, Apollo 11 astronauts Neil Armstrong and Buzz Aldrin became the first humans to set foot on the moon. The mission was a major scientific and technological achievement, and it marked a significant milestone in human history.
 ```
