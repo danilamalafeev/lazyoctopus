@@ -263,8 +263,8 @@ static void enc_q35_attn(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, cons
         [e dispatchThreadgroups:MTLSizeMake(hdr.nh, (M + 3u) / 4u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         return;
     }
-    if (M == 1u && hdr.hd == 256u && hdr.nkv > 0u && pos >= 256u) {
-        Q35AttnParams ap{1u, hdr.nh, hdr.nkv, hdr.hd, hdr.rotary_dim, pos, max_seq, 0u,
+    if (M <= 4u && hdr.hd == 256u && hdr.nkv > 0u && pos >= 256u) {
+        Q35AttnParams ap{M, hdr.nh, hdr.nkv, hdr.hd, hdr.rotary_dim, pos, max_seq, 0u,
                          hdr.eps, hdr.rope_theta, 1.0f / std::sqrt(float(hdr.hd)), 0.0f};
         [e setComputePipelineState:ps.attn_prep];
         [e setBuffer:qkv offset:0 atIndex:0];
@@ -272,22 +272,24 @@ static void enc_q35_attn(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, cons
         [e setBuffer:q_rot offset:0 atIndex:3];
         [e setBuffer:ly.q_norm offset:0 atIndex:4]; [e setBuffer:ly.k_norm offset:0 atIndex:5];
         [e setBytes:&ap length:sizeof(ap) atIndex:6];
-        [e dispatchThreadgroups:MTLSizeMake(hdr.nh, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [e dispatchThreadgroups:MTLSizeMake(hdr.nh, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
         [e setComputePipelineState:ps.split_stage1];
         [e setBuffer:q_rot offset:0 atIndex:0];
         [e setBuffer:ly.k_cache offset:0 atIndex:1]; [e setBuffer:ly.v_cache offset:0 atIndex:2];
         [e setBuffer:part offset:0 atIndex:3];
         [e setBytes:&ap length:sizeof(ap) atIndex:4];
-        [e dispatchThreadgroups:MTLSizeMake(hdr.nh, 16, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [e dispatchThreadgroups:MTLSizeMake(hdr.nh, 16, M) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
         [e setComputePipelineState:ps.split_reduce];
         [e setBuffer:part offset:0 atIndex:0];
         [e setBuffer:qkv offset:0 atIndex:1];
         [e setBuffer:attn_out offset:0 atIndex:2];
-        const uint32_t nh = hdr.nh;
+        const uint32_t nh = hdr.nh, mv = M, stride = qkv_stride;
         [e setBytes:&nh length:sizeof(nh) atIndex:3];
-        [e dispatchThreadgroups:MTLSizeMake(hdr.nh, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [e setBytes:&mv length:sizeof(mv) atIndex:4];
+        [e setBytes:&stride length:sizeof(stride) atIndex:5];
+        [e dispatchThreadgroups:MTLSizeMake(hdr.nh, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         return;
     }
     [e setComputePipelineState:ps.full_attn];
@@ -887,8 +889,8 @@ int main(int argc, char** argv) { @autoreleasepool {
         id<MTLBuffer> attn_out = mk(std::size_t(max_m) * std::max(vd, hdr.nh * hdr.hd) * 2), proj_out = mk(std::size_t(max_m) * D * 2);
         id<MTLBuffer> gu_buf = mk(std::size_t(max_m) * 2u * Dff * 2), act_buf = mk(std::size_t(max_m) * Dff * 2);
         id<MTLBuffer> logits = mk(std::size_t(V) * 4), out_tok = mk(32);
-        id<MTLBuffer> attn_qrot = mk(std::size_t(hdr.nh) * hdr.hd * 2);
-        id<MTLBuffer> attn_part = mk(std::size_t(hdr.nh) * 16u * 260u * 4);
+        id<MTLBuffer> attn_qrot = mk(std::size_t(4u) * hdr.nh * hdr.hd * 2);
+        id<MTLBuffer> attn_part = mk(std::size_t(4u) * hdr.nh * 16u * 260u * 4);
         const uint32_t lm_tgs = (V + 7u) / 8u;
         const uint32_t lm_mt_mult = mtp_path.empty() ? 1u : (max_k + 1u);
         id<MTLBuffer> tg_v = mk(std::size_t(lm_mt_mult) * lm_tgs * 4);

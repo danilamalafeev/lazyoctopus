@@ -1191,10 +1191,10 @@ kernel void top2_reduce_q35(
     }
 }
 
-// 17. Qwen3.5 hd=256 Split-KV Flash-Decoding for M==1, pos >= 256 (16 splits per head)
-//     prep:   grid=(nh, 1, 1), tg=(128, 1, 1) -> q_rot[nh, 256], appends K/V[pos]
-//     stage1: grid=(nh, 16, 1), tg=(128, 1, 1) -> part[nh, 16, 260] FP32 (0..255 acc, 256 m, 257 l, 258/259 pad)
-//     reduce: grid=(nh, 1, 1), tg=(32, 1, 1)  -> O[nh, 256] * sigmoid(gate)
+// 17. Qwen3.5 hd=256 Split-KV Flash-Decoding for M=1..4, pos >= 256 (16 splits per head)
+//     prep:   grid=(nh, M, 1), tg=(128, 1, 1) -> q_rot[M, nh, 256], appends K/V[pos+m]
+//     stage1: grid=(nh, 16, M), tg=(128, 1, 1) -> part[M, nh, 16, 260] FP32 (0..255 acc, 256 m, 257 l, 258/259 pad)
+//     reduce: grid=(nh, M, 1), tg=(32, 1, 1)  -> O[M, nh, 256] * sigmoid(gate)
 //     NOTE: 260-float stride keeps every split 16-byte aligned for float4 access.
 kernel void qwen35_attn_prep_m1(
     device const half*      QKV     [[buffer(0)]],
@@ -1204,20 +1204,22 @@ kernel void qwen35_attn_prep_m1(
     device const half*      q_norm  [[buffer(4)]],
     device const half*      k_norm  [[buffer(5)]],
     constant Q35AttnParams& p       [[buffer(6)]],
-    uint h [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]], uint sgid [[simdgroup_index_in_threadgroup]]
 ) {
-    if (h >= p.nh || p.hd != 256u) return;
+    const uint h = tgid.x, m = tgid.y;
+    if (h >= p.nh || m >= p.M || p.hd != 256u) return;
     const uint hd = 256u, rdim = p.rotary_dim, half_r = rdim >> 1;
-    const uint q_tot = p.nh * 512u, kv_dim = p.nkv * 256u;
+    const uint q_tot = p.nh * 512u, kv_dim = p.nkv * 256u, qkv_stride = q_tot + 2u * kv_dim;
     const uint kv_group = p.nh / p.nkv, kv_h = h / kv_group;
-    const uint cur_pos = p.pos;
+    const uint cur_pos = p.pos + m;
     threadgroup half q_tg[256], k_tg[256];
     threadgroup float sg_qss[4], sg_kss[4];
 
-    device const half* qs = QKV + h * 512u;
-    device const half* ks = QKV + q_tot + kv_h * 256u;
-    device const half* vs = QKV + q_tot + kv_dim + kv_h * 256u;
+    device const half* row = QKV + ulong(m) * qkv_stride;
+    device const half* qs = row + h * 512u;
+    device const half* ks = row + q_tot + kv_h * 256u;
+    device const half* vs = row + q_tot + kv_dim + kv_h * 256u;
     const float qa = float(qs[tid]), qb = float(qs[tid + 128u]);
     const float ka = float(ks[tid]), kb = float(ks[tid + 128u]);
     const float qss = simd_sum(qa * qa + qb * qb);
@@ -1243,7 +1245,7 @@ kernel void qwen35_attn_prep_m1(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    device half* qr_out = q_rot + ulong(h) * hd;
+    device half* qr_out = q_rot + (ulong(m) * p.nh + ulong(h)) * hd;
     qr_out[tid] = q_tg[tid]; qr_out[tid + 128u] = q_tg[tid + 128u];
     if ((h % kv_group) == 0u && cur_pos < p.max_seq) {
         const ulong dst_o = (ulong(cur_pos) * ulong(p.nkv) + ulong(kv_h)) * hd;
@@ -1260,16 +1262,16 @@ kernel void qwen35_split_kv_stage1(
     device const half*      V_cache [[buffer(2)]],
     device float*           part    [[buffer(3)]],
     constant Q35AttnParams& p       [[buffer(4)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
+    uint3 tgid [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]], uint sgid [[simdgroup_index_in_threadgroup]]
 ) {
-    const uint h = tgid.x, split_id = tgid.y;
-    if (h >= p.nh || p.hd != 256u || p.nkv == 0u) return;
-    const uint seq_len = (p.max_seq > 0u) ? min(p.pos + 1u, p.max_seq) : 0u;
+    const uint h = tgid.x, split_id = tgid.y, m = tgid.z;
+    if (h >= p.nh || m >= p.M || p.hd != 256u || p.nkv == 0u) return;
+    const uint seq_len = (p.max_seq > 0u) ? min(p.pos + m + 1u, p.max_seq) : 0u;
     const uint chunk = (seq_len + 15u) >> 4;
     const uint t_start = split_id * chunk;
     const uint t_end = min(seq_len, t_start + chunk);
-    device float* out_p = part + (ulong(h) * 16u + ulong(split_id)) * 260u;
+    device float* out_p = part + ((ulong(m) * p.nh + ulong(h)) * 16u + ulong(split_id)) * 260u;
     if (t_start >= t_end) {
         if (sgid == 0u && lane == 0u) { out_p[256u] = -INFINITY; out_p[257u] = 0.0f; }
         return;
@@ -1277,7 +1279,7 @@ kernel void qwen35_split_kv_stage1(
 
     const uint kv_dim = p.nkv * 256u, kv_h = h / (p.nh / p.nkv);
     const float scale_log2e = p.scale * 1.4426950408889634f;
-    device const half4* qr4 = reinterpret_cast<device const half4*>(q_rot + ulong(h) * 256u);
+    device const half4* qr4 = reinterpret_cast<device const half4*>(q_rot + (ulong(m) * p.nh + ulong(h)) * 256u);
     const float4 q0 = float4(qr4[lane]) * scale_log2e;
     const float4 q1 = float4(qr4[32u + lane]) * scale_log2e;
     device const half* kb = K_cache + ulong(kv_h) * 256u;
@@ -1318,28 +1320,31 @@ kernel void qwen35_split_kv_reduce(
     device const half*  QKV  [[buffer(1)]],
     device half*        O    [[buffer(2)]],
     constant uint&      nh   [[buffer(3)]],
-    uint h [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]
+    constant uint&      M    [[buffer(4)]],
+    constant uint&      stride [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]
 ) {
-    if (h >= nh) return;
-    device const float* p_h = part + ulong(h) * (16u * 260u);
-    float m[16], l[16], gm = -INFINITY;
+    const uint h = tgid.x, mq = tgid.y;
+    if (h >= nh || mq >= M) return;
+    device const float* p_h = part + (ulong(mq) * nh + ulong(h)) * (16u * 260u);
+    float sm[16], sl[16], gm = -INFINITY;
     #pragma clang loop unroll(full)
     for (uint s = 0u; s < 16u; ++s) {
-        m[s] = p_h[s * 260u + 256u]; l[s] = p_h[s * 260u + 257u]; gm = max(gm, m[s]);
+        sm[s] = p_h[s * 260u + 256u]; sl[s] = p_h[s * 260u + 257u]; gm = max(gm, sm[s]);
     }
     float gl = 0.0f; float4 o0 = 0.0f, o1 = 0.0f;
     #pragma clang loop unroll(full)
     for (uint s = 0u; s < 16u; ++s) {
-        const float ws = (l[s] > 0.0f) ? exp2(m[s] - gm) : 0.0f;
+        const float ws = (sl[s] > 0.0f) ? exp2(sm[s] - gm) : 0.0f;
         if (ws > 0.0f) {
-            gl += ws * l[s];
+            gl += ws * sl[s];
             device const float4* sp4 = reinterpret_cast<device const float4*>(p_h + s * 260u);
             o0 += ws * sp4[lane]; o1 += ws * sp4[32u + lane];
         }
     }
     const float il = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
-    device const half4* g4 = reinterpret_cast<device const half4*>(QKV + ulong(h) * 512u + 256u);
-    device half4* oh = reinterpret_cast<device half4*>(O + ulong(h) * 256u);
+    device const half4* g4 = reinterpret_cast<device const half4*>(QKV + ulong(mq) * stride + ulong(h) * 512u + 256u);
+    device half4* oh = reinterpret_cast<device half4*>(O + (ulong(mq) * nh + ulong(h)) * 256u);
     oh[lane]       = half4((o0 * il) / (1.0f + exp(-float4(g4[lane]))));
     oh[32u + lane] = half4((o1 * il) / (1.0f + exp(-float4(g4[32u + lane]))));
 }
