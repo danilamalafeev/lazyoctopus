@@ -2,6 +2,7 @@
 #import <Metal/Metal.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
@@ -13,6 +14,8 @@
 #include <cstring>
 #include <ctime>
 #include <fstream>
+#include <thread>
+#include <fcntl.h>
 #include <map>
 #include <random>
 #include <sstream>
@@ -72,10 +75,124 @@ struct Q35Layer {
     Q2Proj gu_proj, down_proj;
 };
 
+static double load_now_s() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+static bool load_timing_on() {
+    static const bool on = (std::getenv("BONSAI2_LOAD_TIMING") != nullptr);
+    return on;
+}
+static double g_lt_alloc = 0.0, g_lt_queue = 0.0, g_lt_copy = 0.0, g_lt_sma = 0.0;
+static std::size_t g_lt_nbuf = 0, g_lt_nbytes = 0;
+
+// H10a: parallel pread loader. The stream traversal (headers + tiny tensors via
+// ifstream) records each weight tensor as a {destination MTLBuffer, file offset,
+// length} copy job and skips over its bytes; run_copy_jobs() then fills all
+// Shared buffers concurrently with pread, hiding first-touch page-fault/zero cost
+// across threads instead of a single-threaded ifstream copy. Fallback: direct
+// ifstream copy when the loader fd cannot be opened.
+struct CopyJob { void* dst; std::size_t len; off_t off; };
+static std::vector<CopyJob> g_copy_jobs;
+static int g_load_fd = -1;
+
+static unsigned load_thread_count() {
+    unsigned hw = std::thread::hardware_concurrency();
+    return std::min<unsigned>(8u, std::max<unsigned>(1u, hw ? hw : 4u));
+}
+
+static void run_copy_jobs() {
+    const double tc = load_timing_on() ? load_now_s() : 0.0;
+    if (!g_copy_jobs.empty()) {
+        const unsigned nt = load_thread_count();
+        std::atomic<std::size_t> next{0};
+        std::vector<std::exception_ptr> errs(nt);
+        auto run = [&](unsigned tid) {
+            try {
+                for (;;) {
+                    const std::size_t i = next.fetch_add(1u, std::memory_order_relaxed);
+                    if (i >= g_copy_jobs.size()) break;
+                    const CopyJob& j = g_copy_jobs[i];
+                    char* dst = static_cast<char*>(j.dst);
+                    std::size_t done = 0;
+                    while (done < j.len) {
+                        const ssize_t r = pread(g_load_fd, dst + done, j.len - done,
+                                                j.off + static_cast<off_t>(done));
+                        if (r < 0 && errno == EINTR) continue;
+                        if (r <= 0) throw std::runtime_error("Short pread while loading weights");
+                        done += static_cast<std::size_t>(r);
+                    }
+                }
+            } catch (...) {
+                errs[tid] = std::current_exception();
+            }
+        };
+        if (nt <= 1u) {
+            run(0);
+        } else {
+            std::vector<std::thread> th;
+            th.reserve(nt - 1u);
+            for (unsigned t = 1; t < nt; ++t) th.emplace_back(run, t);
+            run(0);
+            for (auto& t : th) t.join();
+        }
+        g_copy_jobs.clear();
+        for (auto& e : errs) if (e) std::rethrow_exception(e);
+    }
+    if (load_timing_on()) g_lt_copy += load_now_s() - tc;
+}
+
+// Deferred per-row SMA (max_g scale/127) jobs, computed in parallel after the
+// scale tensors have been loaded into their Shared buffers.
+struct SmaJob { const _Float16* sh; float* out; uint32_t N, ng; };
+static std::vector<SmaJob> g_sma_jobs;
+static void compute_sma_parallel() {
+    if (g_sma_jobs.empty()) return;
+    const unsigned nt = load_thread_count();
+    auto run = [&](unsigned tid) {
+        for (std::size_t j = tid; j < g_sma_jobs.size(); j += nt) {
+            const SmaJob& sj = g_sma_jobs[j];
+            for (uint32_t n = 0; n < sj.N; ++n) {
+                float mx = 0.0f;
+                const _Float16* row = sj.sh + std::size_t(n) * sj.ng;
+                for (uint32_t g = 0; g < sj.ng; ++g) mx = std::max(mx, static_cast<float>(row[g]));
+                sj.out[n] = mx * (1.0f / 127.0f);
+            }
+        }
+    };
+    if (nt <= 1u) { run(0); g_sma_jobs.clear(); return; }
+    std::vector<std::thread> th;
+    th.reserve(nt - 1u);
+    for (unsigned t = 1; t < nt; ++t) th.emplace_back(run, t);
+    run(0);
+    for (auto& t : th) t.join();
+    g_sma_jobs.clear();
+}
+
 static id<MTLBuffer> read_buf(id<MTLDevice> dev, std::ifstream& ifs, std::size_t nbytes) {
+    if (g_load_fd >= 0) {
+        const double ta = load_timing_on() ? load_now_s() : 0.0;
+        const std::streamoff off = ifs.tellg();
+        if (off < 0) throw std::runtime_error("Truncated .bq35 read");
+        id<MTLBuffer> b = [dev newBufferWithLength:std::max<std::size_t>(16, nbytes) options:MTLResourceStorageModeShared];
+        g_copy_jobs.push_back(CopyJob{b.contents, nbytes, static_cast<off_t>(off)});
+        ifs.seekg(static_cast<std::streamoff>(nbytes), std::ios::cur);
+        if (!ifs) throw std::runtime_error("Truncated .bq35 read");
+        if (load_timing_on()) {
+            g_lt_queue += load_now_s() - ta;
+            g_lt_nbuf += 1; g_lt_nbytes += nbytes;
+        }
+        return b;
+    }
+    const double ta = load_timing_on() ? load_now_s() : 0.0;
     id<MTLBuffer> b = [dev newBufferWithLength:std::max<std::size_t>(16, nbytes) options:MTLResourceStorageModeShared];
+    const double tb = load_timing_on() ? load_now_s() : 0.0;
     ifs.read(static_cast<char*>(b.contents), nbytes);
     if (!ifs) throw std::runtime_error("Truncated .bq35 read");
+    if (load_timing_on()) {
+        const double tc = load_now_s();
+        g_lt_alloc += tb - ta; g_lt_queue += tc - tb;
+        g_lt_nbuf += 1; g_lt_nbytes += nbytes;
+    }
     return b;
 }
 
@@ -88,16 +205,8 @@ static Q2Proj read_q2(id<MTLDevice> dev, std::ifstream& ifs) {
     p.s = read_buf(dev, ifs, std::size_t(p.N) * (p.K / 128) * 2);
     const uint32_t ng = p.K / 128u;
     p.sma = [dev newBufferWithLength:std::size_t(p.N) * sizeof(float) options:MTLResourceStorageModeShared];
-    {
-        const _Float16* sh = static_cast<const _Float16*>(p.s.contents);
-        float* out = static_cast<float*>(p.sma.contents);
-        for (uint32_t n = 0; n < p.N; ++n) {
-            float mx = 0.0f;
-            const _Float16* row = sh + std::size_t(n) * ng;
-            for (uint32_t g = 0; g < ng; ++g) mx = std::max(mx, static_cast<float>(row[g]));
-            out[n] = mx * (1.0f / 127.0f);
-        }
-    }
+    g_sma_jobs.push_back(SmaJob{static_cast<const _Float16*>(p.s.contents),
+                                static_cast<float*>(p.sma.contents), p.N, ng});
     return p;
 }
 
@@ -1159,6 +1268,9 @@ int main(int argc, char** argv) { @autoreleasepool {
         }
 
         const auto t0 = std::chrono::steady_clock::now();
+        const double t0_s = load_now_s();
+        double t_after_hdr_emb = t0_s, t_after_layers = t0_s, t_after_work = t0_s;
+        g_load_fd = open(model_path.c_str(), O_RDONLY);
         std::ifstream ifs(model_path, std::ios::binary);
         if (!ifs) throw std::runtime_error("Cannot open " + model_path);
         Bq35Header hdr{};
@@ -1174,6 +1286,7 @@ int main(int argc, char** argv) { @autoreleasepool {
         id<MTLBuffer> final_norm = read_buf(dev, ifs, D * 2);
         Q2Proj lm_h = (hdr.tie_emb != 0) ? emb : read_q2(dev, ifs);
         id<MTLBuffer> lm_signs = (hdr.tie_emb != 0) ? emb_signs : read_buf(dev, ifs, D * 2);
+        t_after_hdr_emb = load_now_s();
 
         const bool adaptive_k = (!mtp_path.empty() && draft_k == 0u);
         const uint32_t max_k = adaptive_k ? 2u : draft_k;
@@ -1214,6 +1327,14 @@ int main(int argc, char** argv) { @autoreleasepool {
             ly.down_signs = read_buf(dev, ifs, Dff * 2); ly.down_proj = read_q2(dev, ifs);
             weight_bytes += ly.gu_proj.w.length + ly.gu_proj.s.length + ly.down_proj.w.length + ly.down_proj.s.length;
         }
+        run_copy_jobs();
+        if (g_load_fd >= 0) { close(g_load_fd); g_load_fd = -1; }
+        {
+            const double ts = load_timing_on() ? load_now_s() : 0.0;
+            compute_sma_parallel();
+            if (load_timing_on()) g_lt_sma += load_now_s() - ts;
+        }
+        t_after_layers = load_now_s();
 
         // In server mode request prompts may be up to max_seq tokens; size work buffers accordingly.
         uint32_t max_m = (serve_port > 0)
@@ -1252,6 +1373,7 @@ int main(int argc, char** argv) { @autoreleasepool {
         id<MTLBuffer> tg_v = mk(std::size_t(lm_mt_mult) * lm_tgs * 4);
         id<MTLBuffer> tg_i = mk(std::size_t(lm_mt_mult) * lm_tgs * 4);
         id<MTLBuffer> logits_m2 = (!mtp_path.empty() && temp > 0.0f) ? mk(std::size_t(2u) * V * 4) : nil;
+        t_after_work = load_now_s();
         MtpHead mtp;
         if (!mtp_path.empty()) {
             mtp = load_mtp_head(dev, mtp_path, max_seq, max_m);
@@ -1263,6 +1385,15 @@ int main(int argc, char** argv) { @autoreleasepool {
         const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         std::fprintf(stderr, "Loaded %u Q3.5 layers (%.2f GB weights + %.2f GB g128 lm_head) in %.2f s | had=%u\n",
                      hdr.num_layers, weight_bytes / 1e9, (lm_h.w.length + lm_h.s.length) / 1e9, load_s, hdr.had_block);
+        if (load_timing_on()) {
+            const double now = load_now_s();
+            std::fprintf(stderr,
+                "LOAD_TIMING total=%.3fs phases: hdr+emb=%.3f layers(t_start=%.3f) workbufs=%.3f mtp=%.3f | "
+                "read_buf: alloc=%.3f queue=%.3f nbuf=%zu bytes=%.2fGB | copy=%.3f sma=%.3f\n",
+                load_s, t_after_hdr_emb - t0_s, t_after_layers - t0_s, t_after_work - t_after_layers,
+                now - t_after_work,
+                g_lt_alloc, g_lt_queue, g_lt_nbuf, double(g_lt_nbytes) / 1e9, g_lt_copy, g_lt_sma);
+        }
 
         uint32_t gdn_snap_slots[4] = {0, 0, 0, 0};
         // T19: chunked prefill gate. Chunk lengths and M must both be multiples of 256 so the

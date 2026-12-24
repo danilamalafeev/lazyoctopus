@@ -1,10 +1,18 @@
 #pragma once
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <cstdint>
+#include <exception>
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <vector>
+#include <fcntl.h>
+#include <unistd.h>
 
 struct Q4Proj {
     uint32_t N = 0, K = 0;
@@ -43,20 +51,76 @@ static inline id<MTLBuffer> bm2_read_buf(id<MTLDevice> dev, std::ifstream& ifs, 
     return b;
 }
 
-static inline Q4Proj bm2_read_q4(id<MTLDevice> dev, std::ifstream& ifs) {
+struct Bm2CopyJob { void* dst; std::size_t len; off_t off; };
+static inline id<MTLBuffer> bm2_read_queued(id<MTLDevice> dev, std::ifstream& ifs,
+                                            std::size_t nbytes, int fd,
+                                            std::vector<Bm2CopyJob>& jobs) {
+    if (fd < 0) return bm2_read_buf(dev, ifs, nbytes);
+    const std::streamoff off = ifs.tellg();
+    if (off < 0) throw std::runtime_error("Truncated .bm2 read");
+    id<MTLBuffer> b = [dev newBufferWithLength:std::max<std::size_t>(16, nbytes) options:MTLResourceStorageModeShared];
+    jobs.push_back(Bm2CopyJob{b.contents, nbytes, static_cast<off_t>(off)});
+    ifs.seekg(static_cast<std::streamoff>(nbytes), std::ios::cur);
+    if (!ifs) throw std::runtime_error("Truncated .bm2 read");
+    return b;
+}
+
+static inline Q4Proj bm2_read_q4(id<MTLDevice> dev, std::ifstream& ifs, int fd,
+                                 std::vector<Bm2CopyJob>& jobs) {
     Q4Proj p;
     ifs.read(reinterpret_cast<char*>(&p.N), 4);
     ifs.read(reinterpret_cast<char*>(&p.K), 4);
     if (!ifs || (p.K & 31u) != 0u) throw std::runtime_error("Invalid Q4Proj header in .bm2");
-    p.w = bm2_read_buf(dev, ifs, std::size_t(p.N) * (p.K / 8) * 4);
-    p.s = bm2_read_buf(dev, ifs, std::size_t(p.N) * (p.K / 32) * 2);
-    p.b = bm2_read_buf(dev, ifs, std::size_t(p.N) * (p.K / 32) * 2);
+    p.w = bm2_read_queued(dev, ifs, std::size_t(p.N) * (p.K / 8) * 4, fd, jobs);
+    p.s = bm2_read_queued(dev, ifs, std::size_t(p.N) * (p.K / 32) * 2, fd, jobs);
+    p.b = bm2_read_queued(dev, ifs, std::size_t(p.N) * (p.K / 32) * 2, fd, jobs);
     return p;
 }
 
+static inline void bm2_run_copy_jobs(int fd, std::vector<Bm2CopyJob>& jobs) {
+    if (jobs.empty()) return;
+    if (fd < 0) { jobs.clear(); return; }
+    unsigned hw = std::thread::hardware_concurrency();
+    const unsigned nt = std::min<unsigned>(8u, std::max<unsigned>(1u, hw ? hw : 4u));
+    std::atomic<std::size_t> next{0};
+    std::vector<std::exception_ptr> errs(nt);
+    auto run = [&](unsigned tid) {
+        try {
+            for (;;) {
+                const std::size_t i = next.fetch_add(1u, std::memory_order_relaxed);
+                if (i >= jobs.size()) break;
+                const Bm2CopyJob& j = jobs[i];
+                char* dst = static_cast<char*>(j.dst);
+                std::size_t done = 0;
+                while (done < j.len) {
+                    const ssize_t r = pread(fd, dst + done, j.len - done, j.off + static_cast<off_t>(done));
+                    if (r < 0 && errno == EINTR) continue;
+                    if (r <= 0) throw std::runtime_error("Short pread while loading MTP weights");
+                    done += static_cast<std::size_t>(r);
+                }
+            }
+        } catch (...) {
+            errs[tid] = std::current_exception();
+        }
+    };
+    if (nt <= 1u) {
+        run(0);
+    } else {
+        std::vector<std::thread> th;
+        th.reserve(nt - 1u);
+        for (unsigned t = 1; t < nt; ++t) th.emplace_back(run, t);
+        run(0);
+        for (auto& t : th) t.join();
+    }
+    jobs.clear();
+    for (auto& e : errs) if (e) std::rethrow_exception(e);
+}
+
 static inline MtpHead load_mtp_head(id<MTLDevice> dev, const std::string& path, uint32_t max_seq, uint32_t max_m) {
+    const int load_fd = open(path.c_str(), O_RDONLY);
+    std::vector<Bm2CopyJob> copy_jobs;
     std::ifstream ifs(path, std::ios::binary);
-    if (!ifs) throw std::runtime_error("Cannot open MTP file: " + path);
+    if (!ifs) { if (load_fd >= 0) close(load_fd); throw std::runtime_error("Cannot open MTP file: " + path); }
     Bm2Header h{};
     ifs.read(reinterpret_cast<char*>(&h), sizeof(h));
     if (std::memcmp(h.magic, "BM2MTP01", 8) != 0) throw std::runtime_error("Bad .bm2 magic");
@@ -69,12 +133,14 @@ static inline MtpHead load_mtp_head(id<MTLDevice> dev, const std::string& path, 
     m.post_norm = bm2_read_buf(dev, ifs, std::size_t(h.D) * 2);
     m.q_norm = bm2_read_buf(dev, ifs, std::size_t(h.hd) * 2);
     m.k_norm = bm2_read_buf(dev, ifs, std::size_t(h.hd) * 2);
-    m.eh_proj = bm2_read_q4(dev, ifs);
-    m.qkv_proj = bm2_read_q4(dev, ifs);
-    m.o_proj = bm2_read_q4(dev, ifs);
-    m.gu_proj = bm2_read_q4(dev, ifs);
-    m.down_proj = bm2_read_q4(dev, ifs);
+    m.eh_proj = bm2_read_q4(dev, ifs, load_fd, copy_jobs);
+    m.qkv_proj = bm2_read_q4(dev, ifs, load_fd, copy_jobs);
+    m.o_proj = bm2_read_q4(dev, ifs, load_fd, copy_jobs);
+    m.gu_proj = bm2_read_q4(dev, ifs, load_fd, copy_jobs);
+    m.down_proj = bm2_read_q4(dev, ifs, load_fd, copy_jobs);
 
+    bm2_run_copy_jobs(load_fd, copy_jobs);
+    if (load_fd >= 0) close(load_fd);
     auto mk = [&](std::size_t n) { return [dev newBufferWithLength:std::max<std::size_t>(16, n) options:MTLResourceStorageModeShared]; };
     m.k_cache = mk(std::size_t(max_seq) * h.nkv * h.hd * 2);
     m.v_cache = mk(std::size_t(max_seq) * h.nkv * h.hd * 2);
