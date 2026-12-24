@@ -223,20 +223,27 @@ static void enc_q2(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MTLBuff
     }
 }
 
-static void enc_norm(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MTLBuffer> y, id<MTLBuffer> r,
-                     id<MTLBuffer> w, id<MTLBuffer> out, uint32_t M, uint32_t D, float eps) {
+static void enc_norm_off(id<MTLComputeCommandEncoder> e, const Q35Psos& ps,
+                         id<MTLBuffer> y, NSUInteger y_off, id<MTLBuffer> r, NSUInteger r_off,
+                         id<MTLBuffer> w, id<MTLBuffer> out, NSUInteger out_off,
+                         uint32_t M, uint32_t D, float eps) {
     Q35NormParams np{M, D, eps, 0};
     if (r) {
         [e setComputePipelineState:ps.fused_add_rms];
-        [e setBuffer:y offset:0 atIndex:0]; [e setBuffer:r offset:0 atIndex:1];
-        [e setBuffer:w offset:0 atIndex:2]; [e setBuffer:out offset:0 atIndex:3];
+        [e setBuffer:y offset:y_off atIndex:0]; [e setBuffer:r offset:r_off atIndex:1];
+        [e setBuffer:w offset:0 atIndex:2]; [e setBuffer:out offset:out_off atIndex:3];
         [e setBytes:&np length:sizeof(np) atIndex:4];
     } else {
         [e setComputePipelineState:ps.rms];
-        [e setBuffer:y offset:0 atIndex:0]; [e setBuffer:w offset:0 atIndex:1];
-        [e setBuffer:out offset:0 atIndex:2]; [e setBytes:&np length:sizeof(np) atIndex:3];
+        [e setBuffer:y offset:y_off atIndex:0]; [e setBuffer:w offset:0 atIndex:1];
+        [e setBuffer:out offset:out_off atIndex:2]; [e setBytes:&np length:sizeof(np) atIndex:3];
     }
     [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+static void enc_norm(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MTLBuffer> y, id<MTLBuffer> r,
+                     id<MTLBuffer> w, id<MTLBuffer> out, uint32_t M, uint32_t D, float eps) {
+    enc_norm_off(e, ps, y, 0, r, 0, w, out, 0, M, D, eps);
 }
 
 static void enc_q35_attn(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, const Bq35Header& hdr,
@@ -849,6 +856,7 @@ int main(int argc, char** argv) { @autoreleasepool {
         bool profile = false, top5 = false;
         int async_depth = 4;
         int serve_port = 0;
+        int prefill_chunk = 512;  // T19: auto-chunk prefill M > 512 (0 disables; --prefill-chunk overrides)
         std::string bind_addr = "127.0.0.1";
         for (int i = 1; i < argc; ++i) {
             std::string a = argv[i];
@@ -868,6 +876,7 @@ int main(int argc, char** argv) { @autoreleasepool {
             else if (a == "--save-prefix" && i + 1 < argc) save_prefix_path = argv[++i];
             else if (a == "--load-prefix" && i + 1 < argc) load_prefix_path = argv[++i];
             else if (a == "--serve" && i + 1 < argc) serve_port = std::atoi(argv[++i]);
+            else if (a == "--prefill-chunk" && i + 1 < argc) prefill_chunk = std::max(0, std::atoi(argv[++i]));
             else if (a == "--bind" && i + 1 < argc) bind_addr = argv[++i];
         }
         if (!save_prefix_path.empty() && !load_prefix_path.empty())
@@ -1001,15 +1010,24 @@ int main(int argc, char** argv) { @autoreleasepool {
             ? std::max<uint32_t>(64u, max_seq)
             : std::max<uint32_t>(64u, uint32_t(prompt.size()));
         auto mk = [&](std::size_t n) { return [dev newBufferWithLength:n options:MTLResourceStorageModeShared]; };
-        id<MTLBuffer> tok_buf = mk(max_m * 4), x_buf = mk(std::size_t(max_m) * D * 2), norm_buf = mk(std::size_t(max_m) * D * 2);
+        // T19: when chunked prefill is enabled (plain CLI non-MTP path with M multiple of 256),
+        // per-token work buffers only need one chunk's rows (max chunk length <= prefill_chunk),
+        // cutting peak scratchpad RAM ~8x at pp4096/C=512. tok_buf still holds all prompt tokens
+        // (embed reads chunk k at byte offset start*4).
+        const bool can_shrink_work = (prefill_chunk > 0) &&
+            mtp_path.empty() && serve_port == 0 && load_prefix_path.empty() &&
+            (uint32_t(prefill_chunk) % 256u == 0u) && (uint32_t(prompt.size()) % 256u == 0u);
+        const uint32_t work_m = can_shrink_work
+            ? std::max<uint32_t>(64u, std::min<uint32_t>(uint32_t(prefill_chunk), max_m)) : max_m;
+        id<MTLBuffer> tok_buf = mk(max_m * 4), x_buf = mk(std::size_t(work_m) * D * 2), norm_buf = mk(std::size_t(work_m) * D * 2);
         const uint32_t max_rot_d = std::max({D, Dff, vd, hdr.nh * hdr.hd});
-        id<MTLBuffer> rot_buf = mk(std::size_t(max_m) * max_rot_d * 2);
-        id<MTLBuffer> gs_buf  = mk(std::size_t(max_m) * (max_rot_d >> 7) * 4);
-        id<MTLBuffer> qkv_buf = mk(std::size_t(max_m) * std::max(conv_dim, hdr.nh * 512u + 2u * hdr.nkv * 256u) * 2);
-        id<MTLBuffer> conv_out = mk(std::size_t(max_m) * conv_dim * 2), z_buf = mk(std::size_t(max_m) * vd * 2);
-        id<MTLBuffer> a_buf = mk(std::size_t(max_m) * hdr.nv * 2), b_buf = mk(std::size_t(max_m) * hdr.nv * 2);
-        id<MTLBuffer> attn_out = mk(std::size_t(max_m) * std::max(vd, hdr.nh * hdr.hd) * 2), proj_out = mk(std::size_t(max_m) * D * 2);
-        id<MTLBuffer> gu_buf = mk(std::size_t(max_m) * 2u * Dff * 2), act_buf = mk(std::size_t(max_m) * Dff * 2);
+        id<MTLBuffer> rot_buf = mk(std::size_t(work_m) * max_rot_d * 2);
+        id<MTLBuffer> gs_buf  = mk(std::size_t(work_m) * (max_rot_d >> 7) * 4);
+        id<MTLBuffer> qkv_buf = mk(std::size_t(work_m) * std::max(conv_dim, hdr.nh * 512u + 2u * hdr.nkv * 256u) * 2);
+        id<MTLBuffer> conv_out = mk(std::size_t(work_m) * conv_dim * 2), z_buf = mk(std::size_t(work_m) * vd * 2);
+        id<MTLBuffer> a_buf = mk(std::size_t(work_m) * hdr.nv * 2), b_buf = mk(std::size_t(work_m) * hdr.nv * 2);
+        id<MTLBuffer> attn_out = mk(std::size_t(work_m) * std::max(vd, hdr.nh * hdr.hd) * 2), proj_out = mk(std::size_t(work_m) * D * 2);
+        id<MTLBuffer> gu_buf = mk(std::size_t(work_m) * 2u * Dff * 2), act_buf = mk(std::size_t(work_m) * Dff * 2);
         id<MTLBuffer> logits = mk(std::size_t(V) * 4), out_tok = mk(32);
         id<MTLBuffer> attn_qrot = mk(std::size_t(4u) * hdr.nh * hdr.hd * 2);
         id<MTLBuffer> attn_part = mk(std::size_t(4u) * hdr.nh * 16u * 260u * 4);
@@ -1031,6 +1049,13 @@ int main(int argc, char** argv) { @autoreleasepool {
                      hdr.num_layers, weight_bytes / 1e9, (lm_h.w.length + lm_h.s.length) / 1e9, load_s, hdr.had_block);
 
         uint32_t gdn_snap_slots[4] = {0, 0, 0, 0};
+        // T19: chunked prefill gate. Chunk lengths and M must both be multiples of 256 so the
+        // MPP kernel dispatch (bm256_bk256 vs bm128) and K-tile accumulation order stay identical
+        // to the unchunked baseline per token -> exact greedy parity.
+        auto chunk_enabled_for = [&](uint32_t M) -> bool {
+            return prefill_chunk > 0 && (uint32_t(prefill_chunk) % 256u == 0u) &&
+                   (M > uint32_t(prefill_chunk)) && (M % 256u == 0u);
+        };
         auto enc_layers = [&](id<MTLComputeCommandEncoder> e, uint32_t M, uint32_t pos, int mode, uint32_t snap_mode = 0u) {
             bool saved_snaps = false;
             for (uint32_t i = 0; i < hdr.num_layers; ++i) {
@@ -1180,15 +1205,43 @@ int main(int argc, char** argv) { @autoreleasepool {
             @autoreleasepool {
                 id<MTLCommandBuffer> cb = [q commandBuffer];
                 id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
-                uint32_t ep[4] = {M, D, V, 0};
-                [e setComputePipelineState:ps.embed];
-                [e setBuffer:tok_buf offset:0 atIndex:0]; [e setBuffer:emb.w offset:0 atIndex:1];
-                [e setBuffer:emb.s offset:0 atIndex:2]; [e setBuffer:x_buf offset:0 atIndex:3];
-                [e setBytes:ep length:sizeof(ep) atIndex:4];
-                [e dispatchThreadgroups:MTLSizeMake(((D / 16u) + 127u) / 128u, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                enc_fwht(e, ps, x_buf, emb_signs, x_buf, gs_buf, M, D, hdr.had_block, 1u);
-                enc_layers(e, M, pos, 0, snap_mode);
-                enc_norm(e, ps, x_buf, proj_out, final_norm, norm_buf, M, D, hdr.eps);
+                const bool chunked = (snap_mode == 0u) && !(want_logits_all && M == 2u) && chunk_enabled_for(M);
+                uint32_t head_row = M - 1u;   // row in norm_buf holding the last token's final norm
+                if (chunked) {
+                    const uint32_t C = uint32_t(prefill_chunk);
+                    // MTP head consumes final-norm hiddens for the whole prompt via norm_buf[0..M);
+                    // non-MTP paths only need the last token, so only the last chunk is normed.
+                    const bool keep_all_norm = mtp.loaded;
+                    for (uint32_t c0 = 0u; c0 < M; c0 += C) {
+                        const uint32_t clen = std::min(C, M - c0);
+                        const bool is_last = (c0 + clen >= M);
+                        uint32_t ep[4] = {clen, D, V, 0};
+                        [e setComputePipelineState:ps.embed];
+                        [e setBuffer:tok_buf offset:NSUInteger(c0) * 4u atIndex:0]; [e setBuffer:emb.w offset:0 atIndex:1];
+                        [e setBuffer:emb.s offset:0 atIndex:2]; [e setBuffer:x_buf offset:0 atIndex:3];
+                        [e setBytes:ep length:sizeof(ep) atIndex:4];
+                        [e dispatchThreadgroups:MTLSizeMake(((D / 16u) + 127u) / 128u, clen, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        enc_fwht(e, ps, x_buf, emb_signs, x_buf, gs_buf, clen, D, hdr.had_block, 1u);
+                        enc_layers(e, clen, pos + c0, 0, 0u);
+                        if (keep_all_norm)
+                            enc_norm_off(e, ps, x_buf, 0, proj_out, 0, final_norm, norm_buf,
+                                         NSUInteger(c0) * D * 2, clen, D, hdr.eps);
+                        else if (is_last) {
+                            enc_norm_off(e, ps, x_buf, 0, proj_out, 0, final_norm, norm_buf, 0, clen, D, hdr.eps);
+                            head_row = clen - 1u;
+                        }
+                    }
+                } else {
+                    uint32_t ep[4] = {M, D, V, 0};
+                    [e setComputePipelineState:ps.embed];
+                    [e setBuffer:tok_buf offset:0 atIndex:0]; [e setBuffer:emb.w offset:0 atIndex:1];
+                    [e setBuffer:emb.s offset:0 atIndex:2]; [e setBuffer:x_buf offset:0 atIndex:3];
+                    [e setBytes:ep length:sizeof(ep) atIndex:4];
+                    [e dispatchThreadgroups:MTLSizeMake(((D / 16u) + 127u) / 128u, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    enc_fwht(e, ps, x_buf, emb_signs, x_buf, gs_buf, M, D, hdr.had_block, 1u);
+                    enc_layers(e, M, pos, 0, snap_mode);
+                    enc_norm(e, ps, x_buf, proj_out, final_norm, norm_buf, M, D, hdr.eps);
+                }
                 if (want_logits_all && M == 2u) {
                     enc_fwht(e, ps, norm_buf, lm_signs, rot_buf, gs_buf, 2u, D, hdr.had_block, 0u);
                     uint32_t vp[2] = {V, D};
@@ -1201,7 +1254,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                         [e dispatchThreadgroups:MTLSizeMake((V + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     }
                 } else if (want_logits_all && !all_toks) {
-                    const NSUInteger loff = NSUInteger(M - 1u) * D * 2;
+                    const NSUInteger loff = NSUInteger(head_row) * D * 2;
                     Q35FwhtParams fp{1u, D, hdr.had_block, 0u, 1.0f / std::sqrt(float(hdr.had_block)), 0, 0, 0};
                     [e setComputePipelineState:ps.fwht];
                     [e setBuffer:norm_buf offset:loff atIndex:0]; [e setBuffer:lm_signs offset:0 atIndex:1];
@@ -1216,7 +1269,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                     [e dispatchThreadgroups:MTLSizeMake((V + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 } else if (all_toks && M >= 2u && M <= 4u) enc_lm_arg_mt(e, M);
                 else {
-                    const NSUInteger loff = NSUInteger(M - 1u) * D * 2;
+                    const NSUInteger loff = NSUInteger(head_row) * D * 2;
                     [e setComputePipelineState:ps.fwht];
                     Q35FwhtParams fp{1u, D, hdr.had_block, 0u, 1.0f / std::sqrt(float(hdr.had_block)), 0, 0, 0};
                     [e setBuffer:norm_buf offset:loff atIndex:0]; [e setBuffer:lm_signs offset:0 atIndex:1];
@@ -1279,16 +1332,33 @@ int main(int argc, char** argv) { @autoreleasepool {
             @autoreleasepool {
                 id<MTLCommandBuffer> cb = [q commandBuffer];
                 id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
-                uint32_t ep[4] = {M, D, V, 0};
-                [e setComputePipelineState:ps.embed];
-                [e setBuffer:tok_buf offset:0 atIndex:0]; [e setBuffer:emb.w offset:0 atIndex:1];
-                [e setBuffer:emb.s offset:0 atIndex:2]; [e setBuffer:x_buf offset:0 atIndex:3];
-                [e setBytes:ep length:sizeof(ep) atIndex:4];
-                [e dispatchThreadgroups:MTLSizeMake(((D / 16u) + 127u) / 128u, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                enc_fwht(e, ps, x_buf, emb_signs, x_buf, gs_buf, M, D, hdr.had_block, 1u);
-                enc_layers(e, M, pos, 0);
+                uint32_t last_len = M;
+                if (chunk_enabled_for(M)) {
+                    const uint32_t C = uint32_t(prefill_chunk);
+                    for (uint32_t c0 = 0u; c0 < M; c0 += C) {
+                        last_len = std::min(C, M - c0);
+                        uint32_t ep[4] = {last_len, D, V, 0};
+                        [e setComputePipelineState:ps.embed];
+                        [e setBuffer:tok_buf offset:NSUInteger(c0) * 4u atIndex:0]; [e setBuffer:emb.w offset:0 atIndex:1];
+                        [e setBuffer:emb.s offset:0 atIndex:2]; [e setBuffer:x_buf offset:0 atIndex:3];
+                        [e setBytes:ep length:sizeof(ep) atIndex:4];
+                        [e dispatchThreadgroups:MTLSizeMake(((D / 16u) + 127u) / 128u, last_len, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        enc_fwht(e, ps, x_buf, emb_signs, x_buf, gs_buf, last_len, D, hdr.had_block, 1u);
+                        enc_layers(e, last_len, pos + c0, 0);
+                    }
+                } else {
+                    uint32_t ep[4] = {M, D, V, 0};
+                    [e setComputePipelineState:ps.embed];
+                    [e setBuffer:tok_buf offset:0 atIndex:0]; [e setBuffer:emb.w offset:0 atIndex:1];
+                    [e setBuffer:emb.s offset:0 atIndex:2]; [e setBuffer:x_buf offset:0 atIndex:3];
+                    [e setBytes:ep length:sizeof(ep) atIndex:4];
+                    [e dispatchThreadgroups:MTLSizeMake(((D / 16u) + 127u) / 128u, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    enc_fwht(e, ps, x_buf, emb_signs, x_buf, gs_buf, M, D, hdr.had_block, 1u);
+                    enc_layers(e, M, pos, 0);
+                }
                 // Final fused residual_add + rmsnorm on last token -> FWHT -> lm_head
-                const NSUInteger loff = NSUInteger(M - 1u) * D * 2;
+                // (last chunk's rows live at x_buf/proj_out[0..last_len) after chunked prefill)
+                const NSUInteger loff = NSUInteger(last_len - 1u) * D * 2;
                 Q35NormParams np{1u, D, hdr.eps, 0};
                 [e setComputePipelineState:ps.fused_add_rms];
                 [e setBuffer:x_buf offset:loff atIndex:0]; [e setBuffer:proj_out offset:loff atIndex:1];
