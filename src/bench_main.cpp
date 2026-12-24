@@ -97,6 +97,69 @@ void run_verification(ternary::MetalContext& ctx) {
     std::printf("All %d verification checks PASSED.\n\n", passed);
 }
 
+void run_perch_verification(ternary::MetalContext& ctx) {
+    using namespace ternary;
+    if (!ctx.has_mpp_tensor_ops()) return;
+    std::printf("--- Per-Channel MPP Verification (1 scale/row, BitNet b1.58 mode) ---\n");
+    const std::pair<std::size_t, std::size_t> shapes[] = {
+        {1005, 1000}, {1024, 1024}, {4096, 14336}
+    };
+    const KernelKind pch_kernels[] = {
+        KernelKind::GemmInt4MppPerCh,
+        KernelKind::GemmW4A8MppPerCh,
+        KernelKind::GemmW8A8MppPerCh
+    };
+    int passed = 0;
+    for (auto [N, K] : shapes) {
+        auto sw = generate_synthetic_weights(N, K, 77);
+        // Force uniform per-row scale across all k-blocks so CPU FP32 ref matches 1-scale/row contract
+        for (std::size_t n = 0; n < N; ++n) {
+            const uint16_t s0 = sw.scales_fp16[n * sw.num_k_blocks];
+            for (std::size_t b = 1; b < sw.num_k_blocks; ++b) {
+                sw.scales_fp16[n * sw.num_k_blocks + b] = s0;
+            }
+        }
+        auto packed = pack_all_layouts(sw.trits.data(), sw.scales_fp16.data(), N, K);
+        DualTernaryLinear layer(ctx, packed);
+        const std::vector<std::size_t> ms = (N == 4096) ? std::vector<std::size_t>{1, 4}
+                                                        : std::vector<std::size_t>{1, 17, 65};
+        for (std::size_t M : ms) {
+            auto X_host = generate_activations_fp16(M, K, 2026 + M);
+            std::vector<float> Y_ref(M * N, 0.0f);
+            cpu_reference_forward(X_host.data(), sw.trits.data(), sw.scales_fp16.data(), Y_ref.data(), M, N, K);
+            auto X_buf = ctx.allocate_buffer(X_host.size() * sizeof(uint16_t), X_host.data());
+            auto Y_buf = ctx.allocate_buffer(M * N * sizeof(uint16_t));
+            double ref_sq = 0.0;
+            for (float v : Y_ref) ref_sq += static_cast<double>(v) * static_cast<double>(v);
+            const double ref_rms = std::sqrt(ref_sq / static_cast<double>(Y_ref.size()));
+            for (KernelKind k : pch_kernels) {
+                layer.forward(X_buf.view(), Y_buf.view(), M, k);
+                const uint16_t* Y_gpu = static_cast<const uint16_t*>(Y_buf.data());
+                float max_abs = 0.0f;
+                double err_sq = 0.0;
+                for (std::size_t i = 0; i < M * N; ++i) {
+                    const float r = fp16_to_float(float_to_fp16(Y_ref[i]));
+                    const float g = fp16_to_float(Y_gpu[i]);
+                    const float d = std::fabs(g - r);
+                    max_abs = std::max(max_abs, d);
+                    err_sq += static_cast<double>(d) * static_cast<double>(d);
+                }
+                const double nrmse = (ref_rms > 0.0) ? (std::sqrt(err_sq / static_cast<double>(Y_ref.size())) / ref_rms) : 0.0;
+                const bool is_exact = (k == KernelKind::GemmInt4MppPerCh);
+                const bool ok = is_exact ? (max_abs < 3.0e-2f) : (nrmse < 0.01);
+                std::printf("  [VERIFY %-22s] [%4zux%-5zu, M=%-3zu] max_abs=%.5f nrmse=%.5f %s\n",
+                            kernel_kind_name(k), N, K, M, max_abs, nrmse, ok ? "PASS" : "FAIL");
+                if (!ok) {
+                    std::fprintf(stderr, "Per-channel verification FAILED for %s!\n", kernel_kind_name(k));
+                    std::exit(1);
+                }
+                ++passed;
+            }
+        }
+    }
+    std::printf("All %d per-channel verification checks PASSED.\n\n", passed);
+}
+
 void run_full_sweep(ternary::MetalContext& ctx, double bw_ceiling_gbps) {
     using namespace ternary;
     std::ofstream csv("results.csv");
@@ -154,9 +217,12 @@ void run_full_sweep(ternary::MetalContext& ctx, double bw_ceiling_gbps) {
             ring.push_back(pool.back().get());
         }
 
-        const std::size_t m_cross = ring[0]->calibrate_crossover(64);
+        const std::size_t m_cross = ring[0]->calibrate_crossover(64, &ring);
         for (auto* l : ring) l->set_m_crossover(m_cross);
-        std::printf("Ring slots: %d | Calibrated M* = %zu\n", ring_slots, m_cross);
+        DualTernaryLinear prod_probe(ctx, packed, auto_prefill, m_cross, KernelKind::GemvBase243Lut, LayoutMode::ProductionMinimal);
+        const double prod_bpw = (8.0 * static_cast<double>(prod_probe.allocated_weight_bytes())) / static_cast<double>(N * K);
+        std::printf("Ring slots: %d | Calibrated cold-DRAM M* = %zu | ProdMinimal footprint: %.2f MB (%.2f bpw)\n",
+                    ring_slots, m_cross, static_cast<double>(prod_probe.allocated_weight_bytes()) / 1e6, prod_bpw);
 
         auto X_buf = ctx.allocate_buffer(1024 * K * sizeof(uint16_t));
         auto Y_buf = ctx.allocate_buffer(1024 * N * sizeof(uint16_t));
@@ -208,6 +274,7 @@ int main() {
         std::printf("DRAM Read Ceiling: %.2f GB/s (1024 MB)\n\n", bw_1g);
 
         run_verification(ctx);
+        run_perch_verification(ctx);
         run_full_sweep(ctx, bw_1g);
         return 0;
     } catch (const std::exception& ex) {

@@ -10,9 +10,16 @@
 namespace ternary {
 
 enum class PrefillLayout : uint8_t {
-    TwoBit  = 0, // Pre-swizzled 2-bit (~2.10 bpw, Metal 3.1)
-    Int8    = 1, // Pre-swizzled int8  (~8.10 bpw, Metal 3.1)
-    Int4Mpp = 2, // Row-major int4b_format (~4.10 bpw, Metal 4.1 MPP tensor_ops)
+    TwoBit      = 0, // Pre-swizzled 2-bit (~2.10 bpw, Metal 3.1)
+    Int8        = 1, // Pre-swizzled int8  (~8.10 bpw, Metal 3.1)
+    Int4Mpp     = 2, // Row-major int4b_format (~4.10 bpw, block-160 exact, Metal 4 MPP)
+    W4A8Mpp     = 3, // Row-major int4b_format (~4.0 bpw, per-channel BitNet mode, Metal 4 MPP)
+    W8A8Mpp     = 4, // Row-major int8 (~8.0 bpw, per-channel BitNet mode, Metal 4 MPP)
+};
+
+enum class LayoutMode : uint8_t {
+    BenchmarkAll      = 0, // Allocate all layouts for comparative benchmarking
+    ProductionMinimal = 1, // Allocate only active decode + prefill layouts (~5.8 bpw for Base243+Int4Mpp)
 };
 
 enum class KernelKind : uint8_t {
@@ -101,7 +108,8 @@ public:
         const PackedWeights& packed,
         PrefillLayout        prefill_layout = PrefillLayout::TwoBit,
         std::size_t          m_crossover    = 16,
-        KernelKind           decode_kernel  = KernelKind::GemvBase243Mul
+        KernelKind           decode_kernel  = KernelKind::GemvBase243Mul,
+        LayoutMode           layout_mode    = LayoutMode::BenchmarkAll
     );
 
     // Allocate from an external arena slice or clone weights into a ring buffer for cold-DRAM bench
@@ -112,8 +120,11 @@ public:
     void        set_decode_kernel(KernelKind k) noexcept { decode_kernel_ = k; }
     void        set_prefill_layout(PrefillLayout l) noexcept { prefill_layout_ = l; }
 
-    // Effective weight + scale footprint (bytes) read by a single forward pass of the given kernel
+    // Effective weight + scale footprint (bytes) actually allocated/read by a single forward pass
     std::size_t active_weight_bytes(KernelKind kind, std::size_t M) const noexcept;
+
+    // Total GPU weight + scale bytes currently allocated by this DualTernaryLinear instance
+    std::size_t allocated_weight_bytes() const noexcept;
 
     // Encode into an open compute command encoder (zero CPU sync, composable for multi-layer graphs)
     void encode(
@@ -143,8 +154,11 @@ public:
         std::size_t       M
     ) const;
 
-    // Auto-tune crossover M* on current hardware via GPU timestamp micro-sweep
-    std::size_t calibrate_crossover(std::size_t max_m = 64);
+    // Auto-tune crossover M* on current hardware via GPU timestamp micro-sweep (single layer or cold ring)
+    std::size_t calibrate_crossover(
+        std::size_t                            max_m = 64,
+        const std::vector<DualTernaryLinear*>* cold_ring = nullptr
+    );
 
 private:
     MetalContext* ctx_            = nullptr;

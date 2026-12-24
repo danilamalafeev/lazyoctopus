@@ -114,6 +114,24 @@ struct MetalContext::Impl {
     id<MTLLibrary>      mpp_library      = nil;
     bool                offline_metallib = false;
     std::unordered_map<std::string, id<MTLComputePipelineState>> pipelines;
+    std::unordered_map<std::string, MPSMatrixMultiplication*>    mps_mm_cache;
+
+    MPSMatrixMultiplication* mps_matmul(std::size_t M, std::size_t N, std::size_t K) {
+        const std::string key = std::to_string(M) + "x" + std::to_string(N) + "x" + std::to_string(K);
+        auto it = mps_mm_cache.find(key);
+        if (it != mps_mm_cache.end()) return it->second;
+        MPSMatrixMultiplication* mm = [[MPSMatrixMultiplication alloc]
+            initWithDevice:device
+             transposeLeft:NO
+            transposeRight:YES
+                resultRows:M
+             resultColumns:N
+           interiorColumns:K
+                     alpha:1.0
+                      beta:0.0];
+        mps_mm_cache.emplace(key, mm);
+        return mm;
+    }
 
     id<MTLComputePipelineState> pipeline(const char* name) {
         auto it = pipelines.find(name);
@@ -163,6 +181,9 @@ MetalContext::MetalContext() : impl_(std::make_unique<Impl>()) {
         if (!impl_->library) {
             std::ifstream ifs(TERNARY_METAL_SRC_PATH);
             if (!ifs) {
+                ifs.open("shaders/kernels.metal");
+            }
+            if (!ifs) {
                 throw std::runtime_error(std::string("Cannot open shader source: ") + TERNARY_METAL_SRC_PATH);
             }
             std::stringstream ss;
@@ -186,19 +207,26 @@ MetalContext::MetalContext() : impl_(std::make_unique<Impl>()) {
         }
 
 #ifdef TERNARY_METAL_MPP_SRC_PATH
-        if (@available(macOS 27.0, *)) {
+        if (@available(macOS 26.0, *)) {
             std::ifstream mpp_ifs(TERNARY_METAL_MPP_SRC_PATH);
+            if (!mpp_ifs) {
+                mpp_ifs.open("shaders/kernels_mpp.metal");
+            }
             if (mpp_ifs) {
                 std::stringstream mpp_ss;
                 mpp_ss << mpp_ifs.rdbuf();
                 const std::string mpp_src = mpp_ss.str();
                 MTLCompileOptions* mpp_opts = [[MTLCompileOptions alloc] init];
-                mpp_opts.languageVersion = MTLLanguageVersion4_1;
+                if (@available(macOS 27.0, *)) {
+                    mpp_opts.languageVersion = MTLLanguageVersion4_1;
+                } else {
+                    mpp_opts.languageVersion = MTLLanguageVersion4_0;
+                }
                 NSString* ns_mpp = [NSString stringWithUTF8String:mpp_src.c_str()];
                 NSError* mpp_err = nil;
                 impl_->mpp_library = [impl_->device newLibraryWithSource:ns_mpp options:mpp_opts error:&mpp_err];
                 if (!impl_->mpp_library && mpp_err) {
-                    NSLog(@"Metal 4.1 MPP shader compile warning: %@", [mpp_err localizedDescription]);
+                    NSLog(@"Metal 4 MPP shader compile warning: %@", [mpp_err localizedDescription]);
                 }
             }
         }
@@ -301,7 +329,8 @@ DualTernaryLinear::DualTernaryLinear(
     const PackedWeights& packed,
     PrefillLayout        prefill_layout,
     std::size_t          m_crossover,
-    KernelKind           decode_kernel
+    KernelKind           decode_kernel,
+    LayoutMode           layout_mode
 )
     : ctx_(&ctx),
       N_(packed.N),
@@ -313,17 +342,34 @@ DualTernaryLinear::DualTernaryLinear(
       m_crossover_(m_crossover),
       prefill_layout_(prefill_layout),
       decode_kernel_(decode_kernel) {
-    w_base243_buf_     = ctx.allocate_buffer(packed.w_base243.size(), packed.w_base243.data());
-    w_2bit_decode_buf_ = ctx.allocate_buffer(packed.w_2bit_decode.size() * sizeof(uint32_t), packed.w_2bit_decode.data());
-    scales_decode_buf_ = ctx.allocate_buffer(packed.scales_decode.size() * sizeof(uint16_t), packed.scales_decode.data());
-    w_2bit_prefill_buf_= ctx.allocate_buffer(packed.w_2bit_prefill.size() * sizeof(uint32_t), packed.w_2bit_prefill.data());
-    w_int8_prefill_buf_= ctx.allocate_buffer(packed.w_int8_prefill.size(), packed.w_int8_prefill.data());
-    w_int4_mpp_buf_    = ctx.allocate_buffer(packed.w_int4_mpp.size(), packed.w_int4_mpp.data());
-    w_int8_mpp_buf_    = ctx.allocate_buffer(packed.w_int8_mpp.size(), packed.w_int8_mpp.data());
-    scales_prefill_buf_= ctx.allocate_buffer(packed.scales_prefill.size() * sizeof(uint16_t), packed.scales_prefill.data());
-    // Pre-allocate reusable INT8 activation quantization scratch for up to M=1024 (zero hot-path alloc)
-    x_q_buf_           = ctx.allocate_buffer(1024ULL * K_ * sizeof(int8_t));
-    x_scale_buf_       = ctx.allocate_buffer(1024ULL * sizeof(uint16_t));
+    const bool bench_all = (layout_mode == LayoutMode::BenchmarkAll);
+    const bool need_b243 = bench_all || decode_kernel != KernelKind::Gemv2Bit;
+    const bool need_2b_d = bench_all || decode_kernel == KernelKind::Gemv2Bit;
+    const bool need_2b_p = bench_all || prefill_layout == PrefillLayout::TwoBit;
+    const bool need_i8_p = bench_all || prefill_layout == PrefillLayout::Int8;
+    const bool need_i4_m = bench_all || prefill_layout == PrefillLayout::Int4Mpp || prefill_layout == PrefillLayout::W4A8Mpp;
+    const bool need_i8_m = bench_all || prefill_layout == PrefillLayout::W8A8Mpp;
+
+    if (need_b243) w_base243_buf_      = ctx.allocate_buffer(packed.w_base243.size(), packed.w_base243.data());
+    if (need_2b_d) w_2bit_decode_buf_  = ctx.allocate_buffer(packed.w_2bit_decode.size() * sizeof(uint32_t), packed.w_2bit_decode.data());
+    scales_decode_buf_                 = ctx.allocate_buffer(packed.scales_decode.size() * sizeof(uint16_t), packed.scales_decode.data());
+    if (need_2b_p) w_2bit_prefill_buf_ = ctx.allocate_buffer(packed.w_2bit_prefill.size() * sizeof(uint32_t), packed.w_2bit_prefill.data());
+    if (need_i8_p) w_int8_prefill_buf_ = ctx.allocate_buffer(packed.w_int8_prefill.size(), packed.w_int8_prefill.data());
+    if (need_i4_m) w_int4_mpp_buf_     = ctx.allocate_buffer(packed.w_int4_mpp.size(), packed.w_int4_mpp.data());
+    if (need_i8_m) w_int8_mpp_buf_     = ctx.allocate_buffer(packed.w_int8_mpp.size(), packed.w_int8_mpp.data());
+    scales_prefill_buf_                = ctx.allocate_buffer(packed.scales_prefill.size() * sizeof(uint16_t), packed.scales_prefill.data());
+    if (bench_all || prefill_layout == PrefillLayout::W4A8Mpp || prefill_layout == PrefillLayout::W8A8Mpp) {
+        x_q_buf_     = ctx.allocate_buffer(1024ULL * K_ * sizeof(int8_t));
+        x_scale_buf_ = ctx.allocate_buffer(1024ULL * sizeof(uint16_t));
+    }
+}
+
+std::size_t DualTernaryLinear::allocated_weight_bytes() const noexcept {
+    return w_base243_buf_.size_bytes() + w_2bit_decode_buf_.size_bytes() +
+           scales_decode_buf_.size_bytes() + w_2bit_prefill_buf_.size_bytes() +
+           w_int8_prefill_buf_.size_bytes() + w_int4_mpp_buf_.size_bytes() +
+           w_int8_mpp_buf_.size_bytes() + scales_prefill_buf_.size_bytes() +
+           w_fp16_ref_buf_.size_bytes();
 }
 
 void DualTernaryLinear::init_fp16_reference(const int8_t* W_trits, const uint16_t* scales_fp16) {
@@ -338,19 +384,26 @@ void DualTernaryLinear::init_fp16_reference(const int8_t* W_trits, const uint16_
     w_fp16_ref_buf_ = ctx_->allocate_buffer(w_fp16.size() * sizeof(uint16_t), w_fp16.data());
 }
 
+namespace {
+inline KernelKind resolve_prefill_kind(PrefillLayout l) noexcept {
+    switch (l) {
+        case PrefillLayout::TwoBit:  return KernelKind::Gemm2BitTiled;
+        case PrefillLayout::Int8:    return KernelKind::GemmInt8Tiled;
+        case PrefillLayout::Int4Mpp: return KernelKind::GemmInt4Mpp;
+        case PrefillLayout::W4A8Mpp: return KernelKind::GemmW4A8MppPerCh;
+        case PrefillLayout::W8A8Mpp: return KernelKind::GemmW8A8MppPerCh;
+    }
+    return KernelKind::Gemm2BitTiled;
+}
+} // namespace
+
 std::size_t DualTernaryLinear::active_weight_bytes(KernelKind kind, std::size_t M) const noexcept {
     if (kind == KernelKind::AutoRoute) {
-        if (M < m_crossover_) {
-            kind = decode_kernel_;
-        } else if (prefill_layout_ == PrefillLayout::Int4Mpp) {
-            kind = KernelKind::GemmInt4Mpp;
-        } else {
-            kind = (prefill_layout_ == PrefillLayout::TwoBit) ? KernelKind::Gemm2BitTiled : KernelKind::GemmInt8Tiled;
-        }
+        kind = (M < m_crossover_) ? decode_kernel_ : resolve_prefill_kind(prefill_layout_);
     }
     const std::size_t scale_bytes = N_ * num_k_blocks_ * sizeof(uint16_t);
     switch (kind) {
-        case KernelKind::Gemv2Bit:
+        case KernelKind::Gemv2Bit:         return (N_ * w2bit_row_u32_ * sizeof(uint32_t)) + scale_bytes;
         case KernelKind::Gemm2BitTiled:    return (N_ * K_padded_) / 4 + scale_bytes;
         case KernelKind::GemvBase243Mul:
         case KernelKind::GemvBase243Lut:
@@ -377,13 +430,7 @@ void DualTernaryLinear::encode(
 ) const {
     KernelKind kind = override_kind;
     if (kind == KernelKind::AutoRoute) {
-        if (M < m_crossover_) {
-            kind = decode_kernel_;
-        } else if (prefill_layout_ == PrefillLayout::Int4Mpp) {
-            kind = KernelKind::GemmInt4Mpp;
-        } else {
-            kind = (prefill_layout_ == PrefillLayout::TwoBit) ? KernelKind::Gemm2BitTiled : KernelKind::GemmInt8Tiled;
-        }
+        kind = (M < m_crossover_) ? decode_kernel_ : resolve_prefill_kind(prefill_layout_);
     }
 
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)compute_encoder;
@@ -540,15 +587,7 @@ void DualTernaryLinear::encode_mps_fp16(
     MPSMatrix* mat_w = [[MPSMatrix alloc] initWithBuffer:buf_w offset:0 descriptor:desc_w];
     MPSMatrix* mat_y = [[MPSMatrix alloc] initWithBuffer:buf_y offset:Y.offset descriptor:desc_y];
 
-    MPSMatrixMultiplication* mm = [[MPSMatrixMultiplication alloc]
-        initWithDevice:ctx_->impl()->device
-         transposeLeft:NO
-        transposeRight:YES
-            resultRows:M
-         resultColumns:N_
-       interiorColumns:K_
-                 alpha:1.0
-                  beta:0.0];
+    MPSMatrixMultiplication* mm = ctx_->impl()->mps_matmul(M, N_, K_);
     [mm encodeToCommandBuffer:cb leftMatrix:mat_x rightMatrix:mat_w resultMatrix:mat_y];
 }
 
@@ -618,18 +657,24 @@ double benchmark_kernel_batched_us(
     return median_of(samples);
 }
 
-std::size_t DualTernaryLinear::calibrate_crossover(std::size_t max_m) {
+std::size_t DualTernaryLinear::calibrate_crossover(
+    std::size_t                            max_m,
+    const std::vector<DualTernaryLinear*>* cold_ring
+) {
     MetalBuffer X = ctx_->allocate_buffer(max_m * K_ * sizeof(uint16_t));
     MetalBuffer Y = ctx_->allocate_buffer(max_m * N_ * sizeof(uint16_t));
-    const KernelKind prefill_k =
-        (prefill_layout_ == PrefillLayout::Int4Mpp) ? KernelKind::GemmInt4Mpp
-        : (prefill_layout_ == PrefillLayout::TwoBit ? KernelKind::Gemm2BitTiled : KernelKind::GemmInt8Tiled);
+    const KernelKind prefill_k = resolve_prefill_kind(prefill_layout_);
     std::vector<DualTernaryLinear*> single{this};
+    const std::vector<DualTernaryLinear*>& ring = (cold_ring && !cold_ring->empty()) ? *cold_ring : single;
 
     std::size_t best_crossover = max_m + 1;
     for (std::size_t m = 1; m <= max_m; m *= 2) {
-        const double t_dec = benchmark_kernel_batched_us(*ctx_, single, X.view(), Y.view(), m, decode_kernel_, 20, 2, 5);
-        const double t_pre = benchmark_kernel_batched_us(*ctx_, single, X.view(), Y.view(), m, prefill_k,      20, 2, 5);
+        const double t_dec_2b  = benchmark_kernel_batched_us(*ctx_, ring, X.view(), Y.view(), m, KernelKind::Gemv2Bit, 24, 2, 5);
+        const double t_dec_cur = (decode_kernel_ == KernelKind::Gemv2Bit)
+                                     ? t_dec_2b
+                                     : benchmark_kernel_batched_us(*ctx_, ring, X.view(), Y.view(), m, decode_kernel_, 24, 2, 5);
+        const double t_dec = std::min(t_dec_2b, t_dec_cur);
+        const double t_pre = benchmark_kernel_batched_us(*ctx_, ring, X.view(), Y.view(), m, prefill_k, 24, 2, 5);
         if (t_pre < t_dec) {
             best_crossover = m;
             break;
