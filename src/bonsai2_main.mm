@@ -274,6 +274,141 @@ static void enc_q35_attn(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, cons
     }
 }
 
+// ---------------- T04 prefix-state snapshot / restore ----------------
+// Binary snapshot of the complete prefill state of a token prefix: FullAttn KV caches
+// (positions 0..prefix_len-1), GDN conv + FP32 SSM state of the current slot, plus
+// prefix length / prompt ids / model-shape metadata. Single file, zero deps.
+#pragma pack(push, 1)
+struct PrefixHeader {
+    char     magic[8]; // "B2PFX001"
+    uint32_t version;  // 1
+    uint32_t num_layers, hidden, inter, nh, nkv, hd;
+    uint32_t nk, nv, dk, dv, conv_k, vocab, tie_emb, had_block, rotary_dim;
+    float    eps, rope_theta;
+    uint32_t prefix_len;
+    uint32_t max_seq;
+    uint32_t conv_dim;
+    uint32_t reserved;
+};
+#pragma pack(pop)
+static_assert(sizeof(PrefixHeader) == 96, "PrefixHeader must be 96 bytes");
+
+static void write_prefix_snapshot(const std::string& path, const Bq35Header& hdr,
+                                  const std::vector<Q35Layer>& layers, const std::vector<uint8_t>& flags,
+                                  const std::vector<uint32_t>& prompt_ids, uint32_t max_seq, uint32_t prefix_len) {
+    const uint32_t kd = hdr.nk * hdr.dk, vd = hdr.nv * hdr.dv, conv_dim = 2u * kd + vd;
+    PrefixHeader ph{};
+    std::memcpy(ph.magic, "B2PFX001", 8);
+    ph.version = 1u;
+    ph.num_layers = hdr.num_layers; ph.hidden = hdr.hidden; ph.inter = hdr.inter;
+    ph.nh = hdr.nh; ph.nkv = hdr.nkv; ph.hd = hdr.hd;
+    ph.nk = hdr.nk; ph.nv = hdr.nv; ph.dk = hdr.dk; ph.dv = hdr.dv; ph.conv_k = hdr.conv_k;
+    ph.vocab = hdr.vocab; ph.tie_emb = hdr.tie_emb; ph.had_block = hdr.had_block; ph.rotary_dim = hdr.rotary_dim;
+    ph.eps = hdr.eps; ph.rope_theta = hdr.rope_theta;
+    ph.prefix_len = prefix_len; ph.max_seq = max_seq; ph.conv_dim = conv_dim; ph.reserved = 0u;
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    if (!ofs) throw std::runtime_error("Cannot open prefix snapshot for write: " + path);
+    ofs.write(reinterpret_cast<const char*>(&ph), sizeof(ph));
+    ofs.write(reinterpret_cast<const char*>(flags.data()), std::streamsize(flags.size()));
+    ofs.write(reinterpret_cast<const char*>(prompt_ids.data()), std::streamsize(std::size_t(prefix_len) * 4u));
+    const std::size_t conv_st = std::size_t(3u) * conv_dim * 2u;
+    const std::size_t ssm_st  = std::size_t(hdr.nv) * hdr.dv * hdr.dk * 4u;
+    const std::size_t kv_row  = std::size_t(hdr.nkv) * hdr.hd * 2u;
+    for (uint32_t i = 0; i < hdr.num_layers; ++i) {
+        const auto& ly = layers[i];
+        if (flags[i] != 0) {
+            const char* cp = static_cast<const char*>(ly.conv_pool.contents) + std::size_t(ly.cur_slot) * conv_st;
+            ofs.write(cp, std::streamsize(conv_st));
+            const char* sp = static_cast<const char*>(ly.ssm_pool.contents) + std::size_t(ly.cur_slot) * ssm_st;
+            ofs.write(sp, std::streamsize(ssm_st));
+        } else {
+            ofs.write(static_cast<const char*>(ly.k_cache.contents), std::streamsize(kv_row * prefix_len));
+            ofs.write(static_cast<const char*>(ly.v_cache.contents), std::streamsize(kv_row * prefix_len));
+        }
+    }
+    ofs.flush();
+    if (!ofs) throw std::runtime_error("Write failed for prefix snapshot: " + path);
+}
+
+static double file_size_mb(const std::string& path) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    return f ? double(f.tellg()) / 1e6 : 0.0;
+}
+
+struct PrefixRestoreInfo {
+    uint32_t prefix_len = 0;
+    double load_ms = 0.0;
+    double file_mb = 0.0;
+};
+
+static PrefixRestoreInfo load_prefix_snapshot(const std::string& path, const Bq35Header& hdr,
+                                              std::vector<Q35Layer>& layers, const std::vector<uint8_t>& flags,
+                                              const std::vector<uint32_t>& prompt, uint32_t max_seq) {
+    const auto t0 = std::chrono::steady_clock::now();
+    PrefixRestoreInfo info;
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) throw std::runtime_error("Cannot open prefix snapshot: " + path);
+    PrefixHeader ph{};
+    ifs.read(reinterpret_cast<char*>(&ph), sizeof(ph));
+    if (!ifs) throw std::runtime_error("Truncated prefix snapshot header: " + path);
+    if (std::memcmp(ph.magic, "B2PFX001", 8) != 0) throw std::runtime_error("Bad prefix snapshot magic");
+    if (ph.version != 1u) throw std::runtime_error("Unsupported prefix snapshot version");
+    const uint32_t kd = hdr.nk * hdr.dk, vd = hdr.nv * hdr.dv, conv_dim = 2u * kd + vd;
+    if (ph.num_layers != hdr.num_layers || ph.hidden != hdr.hidden || ph.inter != hdr.inter ||
+        ph.nh != hdr.nh || ph.nkv != hdr.nkv || ph.hd != hdr.hd || ph.nk != hdr.nk || ph.nv != hdr.nv ||
+        ph.dk != hdr.dk || ph.dv != hdr.dv || ph.conv_k != hdr.conv_k || ph.vocab != hdr.vocab ||
+        ph.tie_emb != hdr.tie_emb || ph.had_block != hdr.had_block || ph.rotary_dim != hdr.rotary_dim ||
+        ph.conv_dim != conv_dim || ph.reserved != 0u ||
+        std::memcmp(&ph.eps, &hdr.eps, 4) != 0 || std::memcmp(&ph.rope_theta, &hdr.rope_theta, 4) != 0)
+        throw std::runtime_error("Prefix snapshot model/shape mismatch");
+    std::vector<uint8_t> sflags(hdr.num_layers);
+    ifs.read(reinterpret_cast<char*>(sflags.data()), std::streamsize(sflags.size()));
+    if (!ifs || sflags != flags) throw std::runtime_error("Prefix snapshot layer flag mismatch");
+    const uint32_t plen = ph.prefix_len;
+    if (plen == 0u) throw std::runtime_error("Prefix snapshot has empty prefix");
+    if (plen > max_seq) throw std::runtime_error("Prefix snapshot length exceeds --max-seq (prefix_len=" +
+                                                 std::to_string(plen) + ", max_seq=" + std::to_string(max_seq) + ")");
+    if (plen >= prompt.size()) throw std::runtime_error("Prompt must strictly extend the saved prefix (prefix_len=" +
+                                                        std::to_string(plen) + ", prompt=" + std::to_string(prompt.size()) + ")");
+    std::vector<uint32_t> saved(plen);
+    ifs.read(reinterpret_cast<char*>(saved.data()), std::streamsize(std::size_t(plen) * 4u));
+    if (!ifs) throw std::runtime_error("Truncated prefix snapshot token ids");
+    for (uint32_t i = 0; i < plen; ++i)
+        if (saved[i] != prompt[i])
+            throw std::runtime_error("Prompt does not begin with saved prefix tokens (mismatch at " + std::to_string(i) + ")");
+    const std::size_t conv_st = std::size_t(3u) * conv_dim * 2u;
+    const std::size_t ssm_st  = std::size_t(hdr.nv) * hdr.dv * hdr.dk * 4u;
+    const std::size_t kv_row  = std::size_t(hdr.nkv) * hdr.hd * 2u;
+    for (uint32_t i = 0; i < hdr.num_layers; ++i) {
+        auto& ly = layers[i];
+        if (flags[i] != 0) {
+            if (!ly.conv_pool || !ly.ssm_pool ||
+                std::size_t(ly.conv_pool.length) < conv_st || std::size_t(ly.ssm_pool.length) < ssm_st)
+                throw std::runtime_error("GDN state buffer too small for prefix snapshot");
+            std::memset(ly.conv_pool.contents, 0, ly.conv_pool.length);
+            std::memset(ly.ssm_pool.contents, 0, ly.ssm_pool.length);
+            ly.cur_slot = 0u;
+            ifs.read(static_cast<char*>(ly.conv_pool.contents), std::streamsize(conv_st));
+            ifs.read(static_cast<char*>(ly.ssm_pool.contents), std::streamsize(ssm_st));
+        } else {
+            const std::size_t kv_bytes = kv_row * plen;
+            if (!ly.k_cache || !ly.v_cache ||
+                std::size_t(ly.k_cache.length) < kv_bytes || std::size_t(ly.v_cache.length) < kv_bytes)
+                throw std::runtime_error("KV cache buffer too small for prefix snapshot");
+            ifs.read(static_cast<char*>(ly.k_cache.contents), std::streamsize(kv_bytes));
+            ifs.read(static_cast<char*>(ly.v_cache.contents), std::streamsize(kv_bytes));
+        }
+        if (!ifs) throw std::runtime_error("Truncated prefix snapshot state");
+    }
+    char extra = 0;
+    ifs.read(&extra, 1);
+    if (ifs.gcount() != 0) throw std::runtime_error("Prefix snapshot has trailing bytes (size mismatch)");
+    info.load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    info.file_mb = file_size_mb(path);
+    info.prefix_len = plen;
+    return info;
+}
+
 } // namespace
 
 int main(int argc, char** argv) { @autoreleasepool {
@@ -281,6 +416,7 @@ int main(int argc, char** argv) { @autoreleasepool {
         std::string model_path = "models/bonsai-2-4b.bq35";
         std::string mtp_path;
         std::string prompt_csv = "760,6511,314,9338,369";
+        std::string save_prefix_path, load_prefix_path;
         int max_new = 64; uint32_t max_seq = 1024, draft_k = 1;
         float temp = 0.0f, top_p = 0.9f, adapt_thresh = 2.0f; uint32_t seed = 42;
         bool profile = false, top5 = false;
@@ -300,7 +436,13 @@ int main(int argc, char** argv) { @autoreleasepool {
             else if (a == "--profile") profile = true;
             else if (a == "--top5") top5 = true;
             else if (a == "--async-depth" && i + 1 < argc) async_depth = std::max(1, std::atoi(argv[++i]));
+            else if (a == "--save-prefix" && i + 1 < argc) save_prefix_path = argv[++i];
+            else if (a == "--load-prefix" && i + 1 < argc) load_prefix_path = argv[++i];
         }
+        if (!save_prefix_path.empty() && !load_prefix_path.empty())
+            throw std::runtime_error("Use either --save-prefix or --load-prefix, not both");
+        if ((!save_prefix_path.empty() || !load_prefix_path.empty()) && !mtp_path.empty())
+            throw std::runtime_error("--save-prefix/--load-prefix are not supported together with --mtp");
         auto prompt = parse_ids(prompt_csv);
         if (prompt.empty()) throw std::runtime_error("Empty prompt");
 
@@ -867,8 +1009,35 @@ int main(int argc, char** argv) { @autoreleasepool {
                          rounds ? 100.0 * total_accepted / rounds : 0.0,
                          rounds ? double(dsteps) / rounds : 0.0);
         } else {
+            const uint32_t P = uint32_t(prompt.size());
+            uint32_t prefill_M = P, prefill_pos = 0u;
+            double prefix_load_ms = 0.0, prefix_file_mb = 0.0;
+            if (!load_prefix_path.empty()) {
+                PrefixRestoreInfo pi = load_prefix_snapshot(load_prefix_path, hdr, layers, flags, prompt, max_seq);
+                prefill_M = P - pi.prefix_len;
+                prefill_pos = pi.prefix_len;
+                prefix_load_ms = pi.load_ms;
+                prefix_file_mb = pi.file_mb;
+                std::memcpy(tok_buf.contents, prompt.data() + pi.prefix_len, std::size_t(prefill_M) * 4u);
+            }
             bool want_l = (temp > 0.0f) || top5;
-            uint32_t next_tok = run_step(uint32_t(prompt.size()), 0u, ttft_ms, want_l);
+            if (!save_prefix_path.empty()) {
+                double pf_ms = 0.0;
+                run_step(P, 0u, pf_ms, false);
+                write_prefix_snapshot(save_prefix_path, hdr, layers, flags, prompt, max_seq, P);
+                std::fprintf(stderr, "PREFIX saved pos=%u -> %s (%.1f MB) | prefill %.2f ms\n",
+                             P, save_prefix_path.c_str(), file_size_mb(save_prefix_path), pf_ms);
+                std::fprintf(stderr, "TTFT (%zu prompt tok): %.2f ms | Decode (0 tok): 0.00 ms/tok GPU (0.0 tok/s) | 0.00 ms/tok wall (0.0 tok/s)\n",
+                             prompt.size(), pf_ms);
+                return 0;
+            }
+            double prefill_gpu_ms = 0.0;
+            uint32_t next_tok = run_step(prefill_M, prefill_pos, prefill_gpu_ms, want_l);
+            ttft_ms = prefix_load_ms + prefill_gpu_ms;
+            if (!load_prefix_path.empty())
+                std::fprintf(stderr, "PREFIX restored pos=%u from %s (%.1f MB) in %.2f ms | suffix %u tok prefill %.2f ms | total TTFT %.2f ms\n",
+                             prefill_pos, load_prefix_path.c_str(), prefix_file_mb, prefix_load_ms,
+                             prefill_M, prefill_gpu_ms, ttft_ms);
             if (want_l) {
                 const float* lp = static_cast<const float*>(logits.contents);
                 if (top5) {
