@@ -2731,3 +2731,390 @@ kernel void embed_lookup_b243_q35(
         o4[jj] = (c - 1.0h) * s;
     }
 }
+
+// =============================================================================
+// Base-243 (BQ350002) multi-token (M=2..4) GEMV / pair / lm_head variants.
+// Same ascending-k half4 FMA chain and 8-lane group order as the 2bit_g128
+// m{2,3,4}, pair m{2,3}, lm_head_m* and top2 kernels -> bit-identical outputs.
+// =============================================================================
+#define B243_MT_APPLY(WW, XI) \
+    if (MT >= 1u) h0 = fma((WW), xp0[(XI)], h0); \
+    if (MT >= 2u) h1 = fma((WW), xp1[(XI)], h1); \
+    if (MT >= 3u) h2 = fma((WW), xp2[(XI)], h2); \
+    if (MT >= 4u) h3 = fma((WW), xp3[(XI)], h3);
+
+template <uint MT>
+inline void gemv_b243_row_mt(
+    device const half4* x4_blk, device const uint4* lut, device const float* GS_blk,
+    device const uint2* rowA, device const ushort* rowB, device const half* rowS,
+    device half* Y_blk, uint N_out, uint row, uint sl, uint ng, uint K4
+) {
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    device const half4* const xp0 = x4_blk;
+    device const half4* const xp1 = x4_blk + ((MT >= 2u) ? K4 : 0u);
+    device const half4* const xp2 = x4_blk + ((MT >= 3u) ? 2u * K4 : 0u);
+    device const half4* const xp3 = x4_blk + ((MT >= 4u) ? 3u * K4 : 0u);
+    if (row < N_out) {
+        for (uint g = sl; g < ng; g += 8u) {
+            const uint2 q0 = rowA[g * 3u + 0u];
+            const uint2 q1 = rowA[g * 3u + 1u];
+            const uint2 q2 = rowA[g * 3u + 2u];
+            const uint words[6] = { q0.x, q0.y, q1.x, q1.y, q2.x, q2.y };
+            const uint tail = uint(rowB[g]);
+            const uint xbase = g * 32u;
+            half4 h0 = 0.0h, h1 = 0.0h, h2 = 0.0h, h3 = 0.0h;
+            #pragma clang loop unroll(full)
+            for (uint wi = 0u; wi < 6u; ++wi) {
+                const uint u = words[wi];
+                const uchar4 b = as_type<uchar4>(u);
+                const uint4 L0 = lut[b.x], L1 = lut[b.y], L2 = lut[b.z], L3 = lut[b.w];
+                half4 w0, w1, w2, w3, w4;
+                b243_word4(L0, L1, L2, L3, w0, w1, w2, w3, w4);
+                const uint xi = xbase + wi * 5u;
+                B243_MT_APPLY(w0, xi + 0u)
+                B243_MT_APPLY(w1, xi + 1u)
+                B243_MT_APPLY(w2, xi + 2u)
+                B243_MT_APPLY(w3, xi + 3u)
+                B243_MT_APPLY(w4, xi + 4u)
+            }
+            {
+                const uint b0 = tail & 0xffu, b1 = (tail >> 8) & 0xffu;
+                const uint4 L0 = lut[b0], L1 = lut[b1];
+                const half4 lo0 = as_type<half4>(uint2(L0.x, L0.y));
+                const half hi0 = as_type<half>(ushort(L0.z & 0xffffu));
+                const half4 lo1 = as_type<half4>(uint2(L1.x, L1.y));
+                const half4 wt0 = lo0;
+                const half4 wt1 = half4(hi0, lo1.x, lo1.y, lo1.z);
+                B243_MT_APPLY(wt0, xbase + 30u)
+                B243_MT_APPLY(wt1, xbase + 31u)
+            }
+            const float sg = float(rowS[g]);
+            if (MT >= 1u) a0 += ((float(h0.x + h0.y) + float(h0.z + h0.w)) - GS_blk[g]) * sg;
+            if (MT >= 2u) a1 += ((float(h1.x + h1.y) + float(h1.z + h1.w)) - GS_blk[1u * ng + g]) * sg;
+            if (MT >= 3u) a2 += ((float(h2.x + h2.y) + float(h2.z + h2.w)) - GS_blk[2u * ng + g]) * sg;
+            if (MT >= 4u) a3 += ((float(h3.x + h3.y) + float(h3.z + h3.w)) - GS_blk[3u * ng + g]) * sg;
+        }
+    }
+    {
+        float v0 = a0, v1 = a1, v2 = a2, v3 = a3;
+        if (MT >= 1u) { v0 += simd_shuffle_xor(v0, 4u); v0 += simd_shuffle_xor(v0, 2u); v0 += simd_shuffle_xor(v0, 1u); }
+        if (MT >= 2u) { v1 += simd_shuffle_xor(v1, 4u); v1 += simd_shuffle_xor(v1, 2u); v1 += simd_shuffle_xor(v1, 1u); }
+        if (MT >= 3u) { v2 += simd_shuffle_xor(v2, 4u); v2 += simd_shuffle_xor(v2, 2u); v2 += simd_shuffle_xor(v2, 1u); }
+        if (MT >= 4u) { v3 += simd_shuffle_xor(v3, 4u); v3 += simd_shuffle_xor(v3, 2u); v3 += simd_shuffle_xor(v3, 1u); }
+        if (sl == 0u && row < N_out) {
+            if (MT >= 1u) Y_blk[row] = half(v0);
+            if (MT >= 2u) Y_blk[1u * N_out + row] = half(v1);
+            if (MT >= 3u) Y_blk[2u * N_out + row] = half(v2);
+            if (MT >= 4u) Y_blk[3u * N_out + row] = half(v3);
+        }
+    }
+}
+#undef B243_MT_APPLY
+
+#define DEF_B243_MT(nm, MT) \
+kernel void nm( \
+    device const half* X [[buffer(0)]], device const uint2* WA [[buffer(1)]], \
+    device const ushort* WB [[buffer(2)]], device const half* scales [[buffer(3)]], \
+    device half* Y [[buffer(4)]], device const float* GS [[buffer(5)]], \
+    constant Q35LinearParams& p [[buffer(6)]], device const uint4* lut [[buffer(7)]], \
+    uint sg_id [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], \
+    uint2 tg_pos [[threadgroup_position_in_grid]]) { \
+    const uint row = tg_pos.x * 8u + sg_id * 4u + (lane >> 3); \
+    const uint sl = lane & 7u; \
+    const uint ng = p.num_g; \
+    if (row >= p.N) return; \
+    gemv_b243_row_mt<MT>(reinterpret_cast<device const half4*>(X), lut, GS, \
+        WA + ulong(row) * (ng * 3u), WB + ulong(row) * ng, scales + ulong(row) * ng, \
+        Y, p.N, row, sl, ng, p.K >> 2); \
+}
+
+DEF_B243_MT(gemv_b243_q35_m2, 2u)
+DEF_B243_MT(gemv_b243_q35_m3, 3u)
+DEF_B243_MT(gemv_b243_q35_m4, 4u)
+
+template <uint MT>
+inline void gemv_b243_pair_mt_impl(
+    device const half4* x4, device const uint4* lut, device const float* GS,
+    device const uint2* WA1, device const ushort* WB1, device const half* S1, device half* Y1, uint N1,
+    device const uint2* WA2, device const ushort* WB2, device const half* S2, device half* Y2, uint N2,
+    uint ng, uint K4, uint row, uint sl
+) {
+    if (row < N1) {
+        gemv_b243_row_mt<MT>(x4, lut, GS, WA1 + ulong(row) * (ng * 3u), WB1 + ulong(row) * ng,
+                             S1 + ulong(row) * ng, Y1, N1, row, sl, ng, K4);
+    } else {
+        const uint r2 = row - N1;
+        gemv_b243_row_mt<MT>(x4, lut, GS, WA2 + ulong(r2) * (ng * 3u), WB2 + ulong(r2) * ng,
+                             S2 + ulong(r2) * ng, Y2, N2, r2, sl, ng, K4);
+    }
+}
+
+#define DEF_B243_PAIR(nm, MT) \
+kernel void nm( \
+    device const half* X [[buffer(0)]], \
+    device const uint2* WA1 [[buffer(1)]], device const ushort* WB1 [[buffer(2)]], \
+    device const half* S1 [[buffer(3)]], device half* Y1 [[buffer(4)]], \
+    device const uint2* WA2 [[buffer(5)]], device const ushort* WB2 [[buffer(6)]], \
+    device const half* S2 [[buffer(7)]], device half* Y2 [[buffer(8)]], \
+    device const float* GS [[buffer(9)]], constant Q35LinearParams& p [[buffer(10)]], \
+    constant uint& N2 [[buffer(11)]], device const uint4* lut [[buffer(12)]], \
+    uint sg_id [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], \
+    uint2 tg_pos [[threadgroup_position_in_grid]]) { \
+    const uint row = tg_pos.x * 8u + sg_id * 4u + (lane >> 3); \
+    const uint sl = lane & 7u; \
+    const uint N1 = p.N; \
+    if (row < N1 + N2) gemv_b243_pair_mt_impl<MT>(reinterpret_cast<device const half4*>(X), lut, GS, \
+        WA1, WB1, S1, Y1, N1, WA2, WB2, S2, Y2, N2, p.num_g, p.K >> 2, row, sl); \
+}
+
+DEF_B243_PAIR(gemv_b243_pair_q35_m2, 2u)
+DEF_B243_PAIR(gemv_b243_pair_q35_m3, 3u)
+
+#define B243_LM_APPLY(WW, XI) \
+    if (MT >= 1u) h0 = fma((WW), xp0[(XI)], h0); \
+    if (MT >= 2u) h1 = fma((WW), xp1[(XI)], h1); \
+    if (MT >= 3u) h2 = fma((WW), xp2[(XI)], h2); \
+    if (MT >= 4u) h3 = fma((WW), xp3[(XI)], h3);
+
+template <uint MT, uint SG>
+inline void lm_head_b243_mt_impl(
+    device const half* X, device const float* GS,
+    device const uint2* WA, device const ushort* WB, device const half* S,
+    device float* tv, device uint* ti, constant uint2& vp, device const uint4* lut,
+    threadgroup float* sv, threadgroup uint* si, uint tid, uint sg_id, uint lane, uint tg_id
+) {
+    constexpr uint RPT = SG * 4u;
+    const uint r = lane >> 3, sl = lane & 7u, v = tg_id * RPT + sg_id * 4u + r;
+    const uint ng = vp.y >> 7;
+    const uint K4 = vp.y >> 2;
+    float s0 = -INFINITY, s1 = -INFINITY, s2 = -INFINITY, s3 = -INFINITY;
+    if (v < vp.x) {
+        device const half4* const xp0 = reinterpret_cast<device const half4*>(X);
+        device const half4* const xp1 = xp0 + ((MT >= 2u) ? K4 : 0u);
+        device const half4* const xp2 = xp0 + ((MT >= 3u) ? 2u * K4 : 0u);
+        device const half4* const xp3 = xp0 + ((MT >= 4u) ? 3u * K4 : 0u);
+        device const uint2* rowA = WA + ulong(v) * (ng * 3u);
+        device const ushort* rowB = WB + ulong(v) * ng;
+        device const half* sr = S + ulong(v) * ng;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        for (uint g = sl; g < ng; g += 8u) {
+            const uint2 q0 = rowA[g * 3u + 0u];
+            const uint2 q1 = rowA[g * 3u + 1u];
+            const uint2 q2 = rowA[g * 3u + 2u];
+            const uint words[6] = { q0.x, q0.y, q1.x, q1.y, q2.x, q2.y };
+            const uint tail = uint(rowB[g]);
+            const uint xbase = g * 32u;
+            half4 h0 = 0.0h, h1 = 0.0h, h2 = 0.0h, h3 = 0.0h;
+            #pragma clang loop unroll(full)
+            for (uint wi = 0u; wi < 6u; ++wi) {
+                const uint u = words[wi];
+                const uchar4 b = as_type<uchar4>(u);
+                const uint4 L0 = lut[b.x], L1 = lut[b.y], L2 = lut[b.z], L3 = lut[b.w];
+                half4 w0, w1, w2, w3, w4;
+                b243_word4(L0, L1, L2, L3, w0, w1, w2, w3, w4);
+                const uint xi = xbase + wi * 5u;
+                B243_LM_APPLY(w0, xi + 0u)
+                B243_LM_APPLY(w1, xi + 1u)
+                B243_LM_APPLY(w2, xi + 2u)
+                B243_LM_APPLY(w3, xi + 3u)
+                B243_LM_APPLY(w4, xi + 4u)
+            }
+            {
+                const uint b0 = tail & 0xffu, b1 = (tail >> 8) & 0xffu;
+                const uint4 L0 = lut[b0], L1 = lut[b1];
+                const half4 lo0 = as_type<half4>(uint2(L0.x, L0.y));
+                const half hi0 = as_type<half>(ushort(L0.z & 0xffffu));
+                const half4 lo1 = as_type<half4>(uint2(L1.x, L1.y));
+                const half4 wt0 = lo0;
+                const half4 wt1 = half4(hi0, lo1.x, lo1.y, lo1.z);
+                B243_LM_APPLY(wt0, xbase + 30u)
+                B243_LM_APPLY(wt1, xbase + 31u)
+            }
+            const float sg = float(sr[g]);
+            if (MT >= 1u) a0 += ((float(h0.x + h0.y) + float(h0.z + h0.w)) - GS[g]) * sg;
+            if (MT >= 2u) a1 += ((float(h1.x + h1.y) + float(h1.z + h1.w)) - GS[1u * ng + g]) * sg;
+            if (MT >= 3u) a2 += ((float(h2.x + h2.y) + float(h2.z + h2.w)) - GS[2u * ng + g]) * sg;
+            if (MT >= 4u) a3 += ((float(h3.x + h3.y) + float(h3.z + h3.w)) - GS[3u * ng + g]) * sg;
+        }
+        if (MT >= 1u) { s0 = a0; s0 += simd_shuffle_xor(s0, 4u); s0 += simd_shuffle_xor(s0, 2u); s0 += simd_shuffle_xor(s0, 1u); }
+        if (MT >= 2u) { s1 = a1; s1 += simd_shuffle_xor(s1, 4u); s1 += simd_shuffle_xor(s1, 2u); s1 += simd_shuffle_xor(s1, 1u); }
+        if (MT >= 3u) { s2 = a2; s2 += simd_shuffle_xor(s2, 4u); s2 += simd_shuffle_xor(s2, 2u); s2 += simd_shuffle_xor(s2, 1u); }
+        if (MT >= 4u) { s3 = a3; s3 += simd_shuffle_xor(s3, 4u); s3 += simd_shuffle_xor(s3, 2u); s3 += simd_shuffle_xor(s3, 1u); }
+    }
+    if (sl == 0u) {
+        if (MT >= 1u) { sv[0u * RPT + sg_id * 4u + r] = s0; si[0u * RPT + sg_id * 4u + r] = v; }
+        if (MT >= 2u) { sv[1u * RPT + sg_id * 4u + r] = s1; si[1u * RPT + sg_id * 4u + r] = v; }
+        if (MT >= 3u) { sv[2u * RPT + sg_id * 4u + r] = s2; si[2u * RPT + sg_id * 4u + r] = v; }
+        if (MT >= 4u) { sv[3u * RPT + sg_id * 4u + r] = s3; si[3u * RPT + sg_id * 4u + r] = v; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint n_tgs = (vp.x + RPT - 1u) / RPT;
+    if (tid < MT) {
+        float bv = sv[tid * RPT]; uint bi = si[tid * RPT];
+        for (uint i = 1u; i < RPT; ++i)
+            if (sv[tid * RPT + i] > bv || (sv[tid * RPT + i] == bv && si[tid * RPT + i] < bi)) { bv = sv[tid * RPT + i]; bi = si[tid * RPT + i]; }
+        tv[ulong(tid) * n_tgs + tg_id] = bv; ti[ulong(tid) * n_tgs + tg_id] = bi;
+    }
+}
+#undef B243_LM_APPLY
+
+#define DEF_LM_MT_B243(nm, MT, SG) \
+kernel void nm(device const half* X[[buffer(0)]], device const uint2* WA[[buffer(1)]], \
+    device const ushort* WB[[buffer(2)]], device const half* S[[buffer(3)]], \
+    device float* tv[[buffer(4)]], device uint* ti[[buffer(5)]], \
+    device const float* GS[[buffer(6)]], constant uint2& vp[[buffer(7)]], device const uint4* lut[[buffer(8)]], \
+    uint tid[[thread_index_in_threadgroup]], uint sg[[simdgroup_index_in_threadgroup]], \
+    uint ln[[thread_index_in_simdgroup]], uint tg[[threadgroup_position_in_grid]]) { \
+    threadgroup float sv[MT * SG * 4u]; threadgroup uint si[MT * SG * 4u]; \
+    lm_head_b243_mt_impl<MT, SG>(X, GS, WA, WB, S, tv, ti, vp, lut, sv, si, tid, sg, ln, tg); }
+
+DEF_LM_MT_B243(lm_head_b243_m2_argmax_q35, 2u, 4u)
+DEF_LM_MT_B243(lm_head_b243_m3_argmax_q35, 3u, 2u)
+DEF_LM_MT_B243(lm_head_b243_m4_argmax_q35, 4u, 2u)
+
+// M=1 lm_head + per-TG top-2 (adaptive MTP margin), Base-243 weights.
+kernel void lm_head_b243_m1_top2_q35(
+    device const half*  x       [[buffer(0)]],
+    device const uint2* WA      [[buffer(1)]],
+    device const ushort* WB     [[buffer(2)]],
+    device const half*  scales  [[buffer(3)]],
+    device float*       tg_vals [[buffer(4)]],
+    device uint*        tg_idxs [[buffer(5)]],
+    device const float* GS      [[buffer(6)]],
+    constant uint2&     vp      [[buffer(7)]],
+    device const uint4* lut     [[buffer(8)]],
+    uint tid [[thread_index_in_threadgroup]], uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint tg_id [[threadgroup_position_in_grid]]
+) {
+    const uint r = lane >> 3, sl = lane & 7u, v = tg_id * 8u + sg_id * 4u + r;
+    float sum = -INFINITY;
+    if (v < vp.x) {
+        const uint ng = vp.y >> 7;
+        device const half4* x4 = reinterpret_cast<device const half4*>(x);
+        device const uint2* rowA = WA + ulong(v) * (ng * 3u);
+        device const ushort* rowB = WB + ulong(v) * ng;
+        device const half* sr = scales + ulong(v) * ng;
+        float acc = 0.0f;
+        for (uint g = sl; g < ng; g += 8u) {
+            const uint2 q0 = rowA[g * 3u + 0u];
+            const uint2 q1 = rowA[g * 3u + 1u];
+            const uint2 q2 = rowA[g * 3u + 2u];
+            const uint words[6] = { q0.x, q0.y, q1.x, q1.y, q2.x, q2.y };
+            const uint tail = uint(rowB[g]);
+            const uint xbase = g * 32u;
+            half4 h = 0.0h;
+            #pragma clang loop unroll(full)
+            for (uint wi = 0u; wi < 6u; ++wi) {
+                const uint u = words[wi];
+                const uchar4 b = as_type<uchar4>(u);
+                const uint4 L0 = lut[b.x], L1 = lut[b.y], L2 = lut[b.z], L3 = lut[b.w];
+                half4 w0, w1, w2, w3, w4;
+                b243_word4(L0, L1, L2, L3, w0, w1, w2, w3, w4);
+                const uint xi = xbase + wi * 5u;
+                h = fma(w0, x4[xi + 0u], h); h = fma(w1, x4[xi + 1u], h);
+                h = fma(w2, x4[xi + 2u], h); h = fma(w3, x4[xi + 3u], h);
+                h = fma(w4, x4[xi + 4u], h);
+            }
+            {
+                const uint b0 = tail & 0xffu, b1 = (tail >> 8) & 0xffu;
+                const uint4 L0 = lut[b0], L1 = lut[b1];
+                const half4 lo0 = as_type<half4>(uint2(L0.x, L0.y));
+                const half hi0 = as_type<half>(ushort(L0.z & 0xffffu));
+                const half4 lo1 = as_type<half4>(uint2(L1.x, L1.y));
+                h = fma(lo0, x4[xbase + 30u], h);
+                h = fma(half4(hi0, lo1.x, lo1.y, lo1.z), x4[xbase + 31u], h);
+            }
+            acc += ((float(h.x + h.y) + float(h.z + h.w)) - GS[g]) * float(sr[g]);
+        }
+        acc += simd_shuffle_xor(acc, 4u); acc += simd_shuffle_xor(acc, 2u); acc += simd_shuffle_xor(acc, 1u);
+        sum = acc;
+    }
+    threadgroup float sv[8]; threadgroup uint si[8];
+    if (sl == 0u) { sv[sg_id * 4u + r] = sum; si[sg_id * 4u + r] = v; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float b1 = -INFINITY, b2 = -INFINITY; uint i1 = 0xFFFFFFFFu, i2 = 0xFFFFFFFFu;
+        for (uint i = 0u; i < 8u; ++i) {
+            const float val = sv[i]; const uint idx = si[i];
+            if (val > b1 || (val == b1 && idx < i1)) { b2 = b1; i2 = i1; b1 = val; i1 = idx; }
+            else if (val > b2 || (val == b2 && idx < i2)) { b2 = val; i2 = idx; }
+        }
+        const uint n_tgs = (vp.x + 7u) / 8u;
+        tg_vals[tg_id] = b1; tg_idxs[tg_id] = i1;
+        tg_vals[n_tgs + tg_id] = b2; tg_idxs[n_tgs + tg_id] = i2;
+    }
+}
+
+// Full-vocab logits (--dump-logits / top5 / temp>0) with Base-243 weights.
+// Matches lm_head_gemv_2bit_g128_q35 exactly: same 32-lane group loop, same
+// h0/h1 even-odd chunk FMA order, same sx grouping, same simd_sum.
+kernel void lm_head_b243_logits_q35(
+    device const half*  x      [[buffer(0)]],
+    device const uint2* WA     [[buffer(1)]],
+    device const ushort* WB    [[buffer(2)]],
+    device const half*  scales [[buffer(3)]],
+    device float*       logits [[buffer(4)]],
+    constant uint2&     vp     [[buffer(5)]],
+    device const uint4* lut    [[buffer(6)]],
+    uint sg_id [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+    uint tg_id [[threadgroup_position_in_grid]]
+) {
+    const uint v = tg_id * 4u + sg_id;
+    if (v >= vp.x) return;
+    const uint ng = vp.y >> 7;
+    device const half4* x4 = reinterpret_cast<device const half4*>(x);
+    device const uint2* rowA = WA + ulong(v) * (ng * 3u);
+    device const ushort* rowB = WB + ulong(v) * ng;
+    device const half* sr = scales + ulong(v) * ng;
+    float acc = 0.0f;
+    for (uint g = lane; g < ng; g += 32u) {
+        const uint2 q0 = rowA[g * 3u + 0u];
+        const uint2 q1 = rowA[g * 3u + 1u];
+        const uint2 q2 = rowA[g * 3u + 2u];
+        const uint words[6] = { q0.x, q0.y, q1.x, q1.y, q2.x, q2.y };
+        const uint tail = uint(rowB[g]);
+        const uint xbase = g * 32u;
+        half4 h0 = 0.0h, h1 = 0.0h, sx = 0.0h;
+        uint ch = 0u;
+        #pragma clang loop unroll(full)
+        for (uint wi = 0u; wi < 6u; ++wi) {
+            const uint u = words[wi];
+            const uchar4 b = as_type<uchar4>(u);
+            const uint4 L0 = lut[b.x], L1 = lut[b.y], L2 = lut[b.z], L3 = lut[b.w];
+            half4 w0, w1, w2, w3, w4;
+            b243_word4(L0, L1, L2, L3, w0, w1, w2, w3, w4);
+            const half4 wv[5] = { w0, w1, w2, w3, w4 };
+            #pragma clang loop unroll(full)
+            for (uint t = 0u; t < 5u; ++t) {
+                const half4 xv = x4[xbase + ch];
+                if ((ch & 1u) == 0u) h0 = fma(wv[t], xv, h0); else h1 = fma(wv[t], xv, h1);
+                ++ch;
+            }
+        }
+        {
+            const uint b0 = tail & 0xffu, b1 = (tail >> 8) & 0xffu;
+            const uint4 L0 = lut[b0], L1 = lut[b1];
+            const half4 lo0 = as_type<half4>(uint2(L0.x, L0.y));
+            const half hi0 = as_type<half>(ushort(L0.z & 0xffffu));
+            const half4 lo1 = as_type<half4>(uint2(L1.x, L1.y));
+            const half4 wt0 = lo0;
+            const half4 wt1 = half4(hi0, lo1.x, lo1.y, lo1.z);
+            h0 = fma(wt0, x4[xbase + 30u], h0);
+            h1 = fma(wt1, x4[xbase + 31u], h1);
+        }
+        #pragma clang loop unroll(full)
+        for (uint hi = 0u; hi < 2u; ++hi) {
+            device const half4* xh = x4 + xbase + hi * 16u;
+            #pragma clang loop unroll(full)
+            for (uint c = 0u; c < 4u; ++c) {
+                const half4 x0 = xh[c * 4u + 0u], x1 = xh[c * 4u + 1u];
+                const half4 x2 = xh[c * 4u + 2u], x3 = xh[c * 4u + 3u];
+                sx += (x0 + x1) + (x2 + x3);
+            }
+        }
+        const half4 d = (h0 + h1) - sx;
+        acc += (float(d.x + d.y) + float(d.z + d.w)) * float(sr[g]);
+    }
+    const float sum = simd_sum(acc);
+    if (lane == 0u) logits[v] = sum;
+}

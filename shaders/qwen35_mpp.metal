@@ -715,3 +715,166 @@ kernel void q35_int8row_mpp_bm64_bn128(device const int8_t* Xq[[buffer(0)]], dev
     threadgroup uint4 B_tg4[(128 * 128) / 16];  // 16 KB array (two 8 KB buffers; 32 KB MPP total)
     q35_int8row_mpp_bm64_bn128_impl(Xq, SX, SMA, W, S, Y, p, B_tg4, tid, tg);
 }
+
+// -----------------------------------------------------------------------------
+// Base-243 (BQ350002) OTF W8A8 tile: same BM=64/BN=128/BK=64 double-buffered
+// layout and MMA/epilogue as q35_int8row_mpp_bm64_bn128_impl. Each thread
+// unpacks one N row's g128 group from 24B A (6 uint32) + 2B B (codes 0..2 in
+// base-243, 5 codes/byte) via a 256-entry device/L1 ulong LUT and the identical
+// SWAR int8 formula -> bit-identical B_tg bytes, MMA order and epilogue.
+// -----------------------------------------------------------------------------
+template <uint J>
+inline uint b243_mpp_byte(uint a0, uint a1, uint a2, uint a3, uint a4, uint a5, uint tail) {
+    if constexpr (J < 24u) {
+        constexpr uint Wi = J >> 2;
+        constexpr uint Bi = J & 3u;
+        uint w;
+        if constexpr (Wi == 0u) w = a0;
+        else if constexpr (Wi == 1u) w = a1;
+        else if constexpr (Wi == 2u) w = a2;
+        else if constexpr (Wi == 3u) w = a3;
+        else if constexpr (Wi == 4u) w = a4;
+        else w = a5;
+        return (w >> (8u * Bi)) & 0xffu;
+    } else if constexpr (J == 24u) {
+        return tail & 0xffu;
+    } else {
+        return (tail >> 8) & 0xffu;
+    }
+}
+
+// LUT entry layout (uint2, 8 bytes): .x = codes[0..3] bytes, .y = codes[1..4] bytes.
+// 32-bit-only join: 4-code word starting at digit D0 of a 5-code byte stream.
+template <uint D0>
+inline uint b243_mpp_join(uint2 L0, uint2 L1) {
+    if constexpr (D0 == 0u) return L0.x;
+    else if constexpr (D0 == 1u) return L0.y;
+    else if constexpr (D0 == 2u) return (L0.y >> 8) | (L1.x << 24);
+    else if constexpr (D0 == 3u) return (L0.y >> 16) | (L1.x << 16);
+    else return (L0.y >> 24) | (L1.x << 8);
+}
+
+inline uint b243_mpp_scale(uint cw, uint fu, uint kw) {
+    return ((cw * fu) + kw) ^ 0x80808080u;
+}
+
+struct B243U5 { uint a, b, c, d, e; };
+
+// 4 base-243 bytes (20 codes = 5 code words) -> 5 scaled int8-packed uint words.
+inline B243U5 b243_mpp_block4(uint2 L0, uint2 L1, uint2 L2, uint2 L3, uint fu, uint kw) {
+    B243U5 r;
+    r.a = b243_mpp_scale(L0.x, fu, kw);
+    r.b = b243_mpp_scale((L0.y >> 24) | (L1.x << 8), fu, kw);
+    r.c = b243_mpp_scale((L1.y >> 16) | (L2.x << 16), fu, kw);
+    r.d = b243_mpp_scale((L2.y >> 8) | (L3.x << 24), fu, kw);
+    r.e = b243_mpp_scale(L3.y, fu, kw);
+    return r;
+}
+
+inline void q35_b243_int8row_mpp_impl(
+    device const int8_t* Xq, device const half* SX, device const float* SMA,
+    device const uint* WA, device const ushort* WB, device const half* S,
+    device half* Y, constant Q35LinearParams& p, device const uint2* lut,
+    threadgroup uint4* B_tg4, uint tid, uint2 tgid
+) {
+    constexpr int BM = 64, BN = 128, BK = 64;
+    const int m0 = int(tgid.y * uint(BM));
+    const int n0 = int(tgid.x * uint(BN));
+    if (m0 >= int(p.M) || n0 >= int(p.N)) return;
+    threadgroup int8_t* B0 = reinterpret_cast<threadgroup int8_t*>(B_tg4);
+    threadgroup int8_t* B1 = B0 + 128 * 64;
+    auto tA = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device int8_t*>(Xq), dextents<int32_t, 2>(int(p.K), int(p.M)));
+    auto tB0 = tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline>(
+        B0, dextents<int32_t, 2>(BK, BN));
+    auto tB1 = tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline>(
+        B1, dextents<int32_t, 2>(BK, BN));
+    auto tY = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+        Y, dextents<int32_t, 2>(int(p.N), int(p.M)));
+    constexpr auto desc = matmul2d_descriptor(
+        BM, BN, BK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto mA0 = tA.slice(0, m0);
+    auto mY  = tY.slice(n0, m0);
+    auto acc = op.template get_destination_cooperative_tensor<decltype(mA0), decltype(tB0), int32_t>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i)
+        if (acc.is_valid_element(i)) acc[i] = 0;
+
+    const uint ng = p.num_g;
+    const uint row = tid;
+    const uint g_row = uint(n0) + row;
+    const bool valid_row = (g_row < p.N);
+    const float sma_row = valid_row ? fmax(float(SMA[g_row]), 1e-30f) : 1.0f;
+    const float inv_sma = 1.0f / sma_row;
+    threadgroup uint4* d0v = B_tg4 + row * 4u;
+    threadgroup uint4* d1v = B_tg4 + 512u + row * 4u;
+    const device uint* waRow = WA + ulong(g_row) * (ng * 6u);
+    const device ushort* wbRow = WB + ulong(g_row) * ng;
+    const device half* sRow = S + ulong(g_row) * ng;
+    for (uint g = 0u; g < ng; ++g) {
+        if (valid_row) {
+            const int f = int(clamp(rint(float(sRow[g]) * inv_sma), 0.0f, 127.0f));
+            const uint fu = uint(f);
+            const uint kw = 0x80808080u - fu * 0x01010101u;
+            const device uint2* wq = reinterpret_cast<const device uint2*>(waRow + g * 6u);
+            const uint2 q0 = wq[0], q1 = wq[1], q2 = wq[2];
+            const uint tail = uint(wbRow[g]);
+            // 6 x 4-byte blocks = 24 bytes / 120 codes (26 LUT loads total, 8 uint4 stores)
+            const uchar4 ba0 = as_type<uchar4>(q0.x), ba1 = as_type<uchar4>(q0.y);
+            const uchar4 ba2 = as_type<uchar4>(q1.x), ba3 = as_type<uchar4>(q1.y);
+            const uchar4 ba4 = as_type<uchar4>(q2.x), ba5 = as_type<uchar4>(q2.y);
+            B243U5 u = b243_mpp_block4(lut[ba0.x], lut[ba0.y], lut[ba0.z], lut[ba0.w], fu, kw);
+            d0v[0] = uint4(u.a, u.b, u.c, u.d);
+            uint c0 = u.e;
+            u = b243_mpp_block4(lut[ba1.x], lut[ba1.y], lut[ba1.z], lut[ba1.w], fu, kw);
+            d0v[1] = uint4(c0, u.a, u.b, u.c);
+            c0 = u.d; uint c1 = u.e;
+            u = b243_mpp_block4(lut[ba2.x], lut[ba2.y], lut[ba2.z], lut[ba2.w], fu, kw);
+            d0v[2] = uint4(c0, c1, u.a, u.b);
+            c0 = u.c; c1 = u.d; uint c2 = u.e;
+            u = b243_mpp_block4(lut[ba3.x], lut[ba3.y], lut[ba3.z], lut[ba3.w], fu, kw);
+            d0v[3] = uint4(c0, c1, c2, u.a);
+            d1v[0] = uint4(u.b, u.c, u.d, u.e);
+            u = b243_mpp_block4(lut[ba4.x], lut[ba4.y], lut[ba4.z], lut[ba4.w], fu, kw);
+            d1v[1] = uint4(u.a, u.b, u.c, u.d);
+            c0 = u.e;
+            u = b243_mpp_block4(lut[ba5.x], lut[ba5.y], lut[ba5.z], lut[ba5.w], fu, kw);
+            d1v[2] = uint4(c0, u.a, u.b, u.c);
+            const uint2 Lt0 = lut[tail & 0xffu];
+            const uint2 Lt1 = lut[(tail >> 8) & 0xffu];
+            const uint w30 = b243_mpp_scale(Lt0.x, fu, kw);
+            const uint w31 = b243_mpp_scale((Lt0.y >> 24) | (Lt1.x << 8), fu, kw);
+            d1v[3] = uint4(u.d, u.e, w30, w31);
+        } else {
+            d0v[0] = uint4(0u); d0v[1] = uint4(0u); d0v[2] = uint4(0u); d0v[3] = uint4(0u);
+            d1v[0] = uint4(0u); d1v[1] = uint4(0u); d1v[2] = uint4(0u); d1v[3] = uint4(0u);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto mA0s = tA.slice(int(g * 128u), m0);
+        op.run(mA0s, tB0, acc);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto mA1s = tA.slice(int(g * 128u + 64u), m0);
+        op.run(mA1s, tB1, acc);
+    }
+    auto out_h = op.template get_destination_cooperative_tensor<decltype(mA0), decltype(tB0), half>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) {
+            auto idx = acc.get_multidimensional_index(i);
+            const uint gn = min(uint(n0) + uint(idx[0]), p.N - 1u);
+            const uint gm = min(uint(m0) + uint(idx[1]), p.M - 1u);
+            out_h[i] = q35_scale_out_half(acc[i], float(SX[gm]), float(SMA[gn]));
+        }
+    }
+    out_h.store(mY);
+}
+
+kernel void q35_b243_int8row_mpp_bm64_bn128(device const int8_t* Xq[[buffer(0)]], device const half* SX[[buffer(1)]],
+    device const float* SMA[[buffer(2)]], device const uint* WA[[buffer(3)]], device const ushort* WB[[buffer(4)]],
+    device const half* S[[buffer(5)]], device half* Y[[buffer(6)]], constant Q35LinearParams& p[[buffer(7)]],
+    device const uint2* lut[[buffer(8)]],
+    uint tid[[thread_index_in_threadgroup]], uint2 tg[[threadgroup_position_in_grid]]) {
+    threadgroup uint4 B_tg4[(128 * 128) / 16];  // 16 KB array (two 8 KB buffers; 32 KB MPP total)
+    q35_b243_int8row_mpp_impl(Xq, SX, SMA, WA, WB, S, Y, p, lut, B_tg4, tid, tg);
+}

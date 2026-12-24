@@ -197,14 +197,24 @@ static inline void enc_mtp_forward(
     id<MTLComputePipelineState> p_attn_prep = nil,
     id<MTLComputePipelineState> p_split_mh1 = nil,
     id<MTLComputePipelineState> p_split_red32 = nil,
-    id<MTLBuffer> q_rot = nil, id<MTLBuffer> part = nil
+    id<MTLBuffer> q_rot = nil, id<MTLBuffer> part = nil,
+    id<MTLComputePipelineState> p_embed_b243 = nil,
+    id<MTLBuffer> emb_wa = nil, id<MTLBuffer> emb_wb = nil
 ) {
     // 1. Target Hadamard embed_lookup for m.tok_buf[0..M-1] -> m.emb_buf
     uint32_t ep[4] = {M, m.D, V, 0};
-    [e setComputePipelineState:p_embed];
-    [e setBuffer:m.tok_buf offset:0 atIndex:0]; [e setBuffer:emb_w offset:0 atIndex:1];
-    [e setBuffer:emb_s offset:0 atIndex:2]; [e setBuffer:m.emb_buf offset:0 atIndex:3];
-    [e setBytes:ep length:sizeof(ep) atIndex:4];
+    if (p_embed_b243 != nil) {
+        [e setComputePipelineState:p_embed_b243];
+        [e setBuffer:m.tok_buf offset:0 atIndex:0]; [e setBuffer:emb_wa offset:0 atIndex:1];
+        [e setBuffer:emb_wb offset:0 atIndex:2]; [e setBuffer:emb_s offset:0 atIndex:3];
+        [e setBuffer:m.emb_buf offset:0 atIndex:4];
+        [e setBytes:ep length:sizeof(ep) atIndex:5];
+    } else {
+        [e setComputePipelineState:p_embed];
+        [e setBuffer:m.tok_buf offset:0 atIndex:0]; [e setBuffer:emb_w offset:0 atIndex:1];
+        [e setBuffer:emb_s offset:0 atIndex:2]; [e setBuffer:m.emb_buf offset:0 atIndex:3];
+        [e setBytes:ep length:sizeof(ep) atIndex:4];
+    }
     [e dispatchThreadgroups:MTLSizeMake(((m.D / 16u) + 127u) / 128u, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     enc_fwht(e, m.emb_buf, emb_signs, m.emb_buf, gs_scratch, M, m.D, had_block, 1u);
 

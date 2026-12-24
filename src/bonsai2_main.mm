@@ -63,6 +63,7 @@ struct Q2Proj {
 };
 
 static id<MTLBuffer> g_b243_lut = nil;
+static id<MTLBuffer> g_b243_code_lut = nil;
 
 // 256-entry byte -> 5 trit-code halfs LUT (uint4: 4 halfs + 5th half in .z low16).
 static id<MTLBuffer> make_b243_lut(id<MTLDevice> dev) {
@@ -80,6 +81,24 @@ static id<MTLBuffer> make_b243_lut(id<MTLDevice> dev) {
     }
     id<MTLBuffer> buf = [dev newBufferWithLength:lut.size() * 2 options:MTLResourceStorageModeShared];
     std::memcpy(buf.contents, lut.data(), lut.size() * 2);
+    return buf;
+}
+
+// 256-entry byte -> uint2 code LUT: .x = codes[0..3], .y = codes[1..4] (0..2 bytes).
+static id<MTLBuffer> make_b243_code_lut(id<MTLDevice> dev) {
+    std::vector<uint32_t> lut(256 * 2, 0);
+    for (uint32_t b = 0; b < 256; ++b) {
+        uint32_t v = b;
+        uint32_t c[5];
+        for (int i = 0; i < 5; ++i) {
+            c[i] = (b < 243u) ? (v % 3u) : 0u;
+            v /= 3u;
+        }
+        lut[b * 2 + 0] = (c[0] & 0xffu) | ((c[1] & 0xffu) << 8) | ((c[2] & 0xffu) << 16) | ((c[3] & 0xffu) << 24);
+        lut[b * 2 + 1] = (c[1] & 0xffu) | ((c[2] & 0xffu) << 8) | ((c[3] & 0xffu) << 16) | ((c[4] & 0xffu) << 24);
+    }
+    id<MTLBuffer> buf = [dev newBufferWithLength:lut.size() * 4 options:MTLResourceStorageModeShared];
+    std::memcpy(buf.contents, lut.data(), lut.size() * 4);
     return buf;
 }
 
@@ -316,6 +335,11 @@ struct Q35Psos {
     id<MTLComputePipelineState> f16_dense_ab;
     id<MTLComputePipelineState> fused_norm_nb5, fused_fwht_nb5, fused_fwht_nb6, fused_swiglu_nb17;
     id<MTLComputePipelineState> q2_b243_m1 = nil, q2_b243_pair_m1 = nil, lm_arg_b243 = nil, embed_b243 = nil;
+    id<MTLComputePipelineState> q2_b243_m2 = nil, q2_b243_m3 = nil, q2_b243_m4 = nil;
+    id<MTLComputePipelineState> q2_b243_pair_m2 = nil, q2_b243_pair_m3 = nil;
+    id<MTLComputePipelineState> lm_arg_b243_m2 = nil, lm_arg_b243_m3 = nil, lm_arg_b243_m4 = nil;
+    id<MTLComputePipelineState> lm_b243 = nil, lm_top2_b243 = nil;
+    id<MTLComputePipelineState> q2_b243_int8_mpp = nil, q2_b243_int8_mpp128 = nil;
 };
 
 static id<MTLComputePipelineState> make_pso(id<MTLDevice> dev, id<MTLLibrary> lib, const char* nm) {
@@ -384,16 +408,63 @@ static void enc_q2(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MTLBuff
                    bool prefill_fp16 = false) {
     const uint32_t ng = pr.K >> 7;
     if (pr.b243) {
-        if (M != 1u)
-            throw std::runtime_error("BQ350002 Base-243 prototype supports M=1 only (got M=" + std::to_string(M) + ")");
-        Q35LinearParams lp{1u, pr.N, pr.K, ng};
-        [e setComputePipelineState:ps.q2_b243_m1];
-        [e setBuffer:x offset:0 atIndex:0]; [e setBuffer:pr.wa offset:0 atIndex:1];
-        [e setBuffer:pr.wb offset:0 atIndex:2]; [e setBuffer:pr.s offset:0 atIndex:3];
-        [e setBuffer:y offset:0 atIndex:4]; [e setBuffer:gs offset:0 atIndex:5];
-        [e setBytes:&lp length:sizeof(lp) atIndex:6];
-        [e setBuffer:g_b243_lut offset:0 atIndex:7];
-        [e dispatchThreadgroups:MTLSizeMake((pr.N + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        // Base-243 opt-in layout. M>=8 prefill: W8A8 int8 OTF MPP (bit-exact B_tg bytes).
+        if (M >= 8u) {
+            if (!prefill_fp16 && ps.q2_int8_mpp != nil && ps.q2_b243_int8_mpp != nil &&
+                ps.q2_quant != nil && (ng & 1u) == 0u && pr.sma != nil) {
+                uint32_t qp[4] = {M, pr.K, ng, 0u};
+                [e setComputePipelineState:ps.q2_quant];
+                [e setBuffer:x offset:0 atIndex:0];
+                [e setBuffer:xq offset:0 atIndex:1];
+                [e setBuffer:sx offset:0 atIndex:2];
+                [e setBytes:qp length:sizeof(qp) atIndex:3];
+                [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                Q35LinearParams lpi{M, pr.N, pr.K, ng};
+                [e setComputePipelineState:ps.q2_b243_int8_mpp];
+                [e setBuffer:xq offset:0 atIndex:0]; [e setBuffer:sx offset:0 atIndex:1];
+                [e setBuffer:pr.sma offset:0 atIndex:2];
+                [e setBuffer:pr.wa offset:0 atIndex:3]; [e setBuffer:pr.wb offset:0 atIndex:4];
+                [e setBuffer:pr.s offset:0 atIndex:5];
+                [e setBuffer:y offset:0 atIndex:6]; [e setBytes:&lpi length:sizeof(lpi) atIndex:7];
+                [e setBuffer:g_b243_code_lut offset:0 atIndex:8];
+                [e dispatchThreadgroups:MTLSizeMake((pr.N + 127u) / 128u, (M + 63u) / 64u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                return;
+            }
+            throw std::runtime_error("BQ350002 Base-243: prefill M>=8 requires W8A8 int8 MPP path (--prefill-fp16 unsupported)");
+        }
+        // M=1..7 decode/verify: m4 blocks + m1/m2/m3 remainder (same arithmetic order as v1).
+        const uint32_t full4 = M >> 2;
+        if (full4 > 0u) {
+            for (uint32_t mb = 0u; mb < full4; ++mb) {
+                const uint32_t m0 = mb * 4u;
+                Q35LinearParams lp{4u, pr.N, pr.K, ng};
+                [e setComputePipelineState:ps.q2_b243_m4];
+                [e setBuffer:x offset:NSUInteger(m0) * pr.K * 2 atIndex:0];
+                [e setBuffer:pr.wa offset:0 atIndex:1]; [e setBuffer:pr.wb offset:0 atIndex:2];
+                [e setBuffer:pr.s offset:0 atIndex:3];
+                [e setBuffer:y offset:NSUInteger(m0) * pr.N * 2 atIndex:4];
+                [e setBuffer:gs offset:NSUInteger(m0) * ng * 4 atIndex:5];
+                [e setBytes:&lp length:sizeof(lp) atIndex:6];
+                [e setBuffer:g_b243_lut offset:0 atIndex:7];
+                [e dispatchThreadgroups:MTLSizeMake((pr.N + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            }
+        }
+        const uint32_t rem = M & 3u;
+        if (rem > 0u) {
+            const uint32_t done = full4 * 4u;
+            const uint32_t n_tg = (pr.N + 7u) / 8u;
+            Q35LinearParams lp{rem, pr.N, pr.K, ng};
+            id<MTLComputePipelineState> p = (rem == 1u) ? ps.q2_b243_m1 : (rem == 2u) ? ps.q2_b243_m2 : ps.q2_b243_m3;
+            [e setComputePipelineState:p];
+            [e setBuffer:x offset:NSUInteger(done) * pr.K * 2 atIndex:0];
+            [e setBuffer:pr.wa offset:0 atIndex:1]; [e setBuffer:pr.wb offset:0 atIndex:2];
+            [e setBuffer:pr.s offset:0 atIndex:3];
+            [e setBuffer:y offset:NSUInteger(done) * pr.N * 2 atIndex:4];
+            [e setBuffer:gs offset:NSUInteger(done) * ng * 4 atIndex:5];
+            [e setBytes:&lp length:sizeof(lp) atIndex:6];
+            [e setBuffer:g_b243_lut offset:0 atIndex:7];
+            [e dispatchThreadgroups:MTLSizeMake(n_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        }
         return;
     }
     if (M >= 8u && ps.q2_mpp32 != nil) {
@@ -482,6 +553,17 @@ static void enc_q2_preq(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MT
                         const Q2Proj& pr, id<MTLBuffer> y, uint32_t M) {
     const uint32_t ng = pr.K >> 7;
     Q35LinearParams lpi{M, pr.N, pr.K, ng};
+    if (pr.b243) {
+        [e setComputePipelineState:ps.q2_b243_int8_mpp];
+        [e setBuffer:xq offset:0 atIndex:0]; [e setBuffer:sx offset:0 atIndex:1];
+        [e setBuffer:pr.sma offset:0 atIndex:2];
+        [e setBuffer:pr.wa offset:0 atIndex:3]; [e setBuffer:pr.wb offset:0 atIndex:4];
+        [e setBuffer:pr.s offset:0 atIndex:5];
+        [e setBuffer:y offset:0 atIndex:6]; [e setBytes:&lpi length:sizeof(lpi) atIndex:7];
+        [e setBuffer:g_b243_code_lut offset:0 atIndex:8];
+        [e dispatchThreadgroups:MTLSizeMake((pr.N + 127u) / 128u, (M + 63u) / 64u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return;
+    }
     [e setComputePipelineState:ps.q2_int8_mpp];
     [e setBuffer:xq offset:0 atIndex:0]; [e setBuffer:sx offset:0 atIndex:1];
     [e setBuffer:pr.sma offset:0 atIndex:2];
@@ -530,22 +612,29 @@ static void enc_q2_pair(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MT
                         id<MTLBuffer> xq, id<MTLBuffer> sx, const Q2Proj& pr1, id<MTLBuffer> y1,
                         const Q2Proj& pr2, id<MTLBuffer> y2, uint32_t M, bool prefill_fp16 = false) {
     if (pr1.b243 || pr2.b243) {
-        if (M != 1u || !pr1.b243 || !pr2.b243 || pr1.K != pr2.K)
-            throw std::runtime_error("BQ350002 Base-243 prototype: pair kernel supports M=1 matched projections only");
-        const uint32_t ng = pr1.K >> 7;
-        Q35LinearParams lp{M, pr1.N, pr1.K, ng};
-        uint32_t N2 = pr2.N;
-        const uint32_t n_tg = (pr1.N + pr2.N + 7u) / 8u;
-        [e setComputePipelineState:ps.q2_b243_pair_m1];
-        [e setBuffer:x offset:0 atIndex:0];
-        [e setBuffer:pr1.wa offset:0 atIndex:1]; [e setBuffer:pr1.wb offset:0 atIndex:2];
-        [e setBuffer:pr1.s offset:0 atIndex:3]; [e setBuffer:y1 offset:0 atIndex:4];
-        [e setBuffer:pr2.wa offset:0 atIndex:5]; [e setBuffer:pr2.wb offset:0 atIndex:6];
-        [e setBuffer:pr2.s offset:0 atIndex:7]; [e setBuffer:y2 offset:0 atIndex:8];
-        [e setBuffer:gs offset:0 atIndex:9]; [e setBytes:&lp length:sizeof(lp) atIndex:10];
-        [e setBytes:&N2 length:sizeof(N2) atIndex:11];
-        [e setBuffer:g_b243_lut offset:0 atIndex:12];
-        [e dispatchThreadgroups:MTLSizeMake(n_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        if (!pr1.b243 || !pr2.b243 || pr1.K != pr2.K)
+            throw std::runtime_error("BQ350002 Base-243: pair kernel requires matched Base-243 projections");
+        if (M >= 1u && M <= 3u) {
+            const uint32_t ng = pr1.K >> 7;
+            Q35LinearParams lp{M, pr1.N, pr1.K, ng};
+            uint32_t N2 = pr2.N;
+            const uint32_t n_tg = (pr1.N + pr2.N + 7u) / 8u;
+            id<MTLComputePipelineState> p = (M == 1u) ? ps.q2_b243_pair_m1
+                : (M == 2u) ? ps.q2_b243_pair_m2 : ps.q2_b243_pair_m3;
+            [e setComputePipelineState:p];
+            [e setBuffer:x offset:0 atIndex:0];
+            [e setBuffer:pr1.wa offset:0 atIndex:1]; [e setBuffer:pr1.wb offset:0 atIndex:2];
+            [e setBuffer:pr1.s offset:0 atIndex:3]; [e setBuffer:y1 offset:0 atIndex:4];
+            [e setBuffer:pr2.wa offset:0 atIndex:5]; [e setBuffer:pr2.wb offset:0 atIndex:6];
+            [e setBuffer:pr2.s offset:0 atIndex:7]; [e setBuffer:y2 offset:0 atIndex:8];
+            [e setBuffer:gs offset:0 atIndex:9]; [e setBytes:&lp length:sizeof(lp) atIndex:10];
+            [e setBytes:&N2 length:sizeof(N2) atIndex:11];
+            [e setBuffer:g_b243_lut offset:0 atIndex:12];
+            [e dispatchThreadgroups:MTLSizeMake(n_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            return;
+        }
+        enc_q2(e, ps, x, gs, xq, sx, pr1, y1, M, prefill_fp16);
+        enc_q2(e, ps, x, gs, xq, sx, pr2, y2, M, prefill_fp16);
         return;
     }
     if (!prefill_fp16 && M >= 1u && M <= 3u && pr1.K == pr2.K) {
@@ -1354,7 +1443,18 @@ int main(int argc, char** argv) { @autoreleasepool {
         ps.q2_b243_pair_m1 = make_pso(dev, lib, "gemv_b243_pair_q35_m1");
         ps.lm_arg_b243 = make_pso(dev, lib, "lm_head_b243_argmax_q35");
         ps.embed_b243 = make_pso(dev, lib, "embed_lookup_b243_q35");
+        ps.q2_b243_m2 = make_pso(dev, lib, "gemv_b243_q35_m2");
+        ps.q2_b243_m3 = make_pso(dev, lib, "gemv_b243_q35_m3");
+        ps.q2_b243_m4 = make_pso(dev, lib, "gemv_b243_q35_m4");
+        ps.q2_b243_pair_m2 = make_pso(dev, lib, "gemv_b243_pair_q35_m2");
+        ps.q2_b243_pair_m3 = make_pso(dev, lib, "gemv_b243_pair_q35_m3");
+        ps.lm_arg_b243_m2 = make_pso(dev, lib, "lm_head_b243_m2_argmax_q35");
+        ps.lm_arg_b243_m3 = make_pso(dev, lib, "lm_head_b243_m3_argmax_q35");
+        ps.lm_arg_b243_m4 = make_pso(dev, lib, "lm_head_b243_m4_argmax_q35");
+        ps.lm_b243 = make_pso(dev, lib, "lm_head_b243_logits_q35");
+        ps.lm_top2_b243 = make_pso(dev, lib, "lm_head_b243_m1_top2_q35");
         g_b243_lut = make_b243_lut(dev);
+        g_b243_code_lut = make_b243_code_lut(dev);
         {
             bool mpp_ok = false;
             std::string mpp_err_msg;
@@ -1380,6 +1480,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                             ps.q2_mpp256 = make_pso(dev, mlib, "q35_g128_mpp_bm256");
                             ps.q2_quant = make_pso(dev, mlib, "q35_quantize_x_row_int8");
                             ps.q2_int8_mpp = make_pso(dev, mlib, "q35_int8row_mpp_bm64_bn128");
+                            ps.q2_b243_int8_mpp = make_pso(dev, mlib, "q35_b243_int8row_mpp_bm64_bn128");
                             ps.attn_prefill_mpp = make_pso(dev, mlib, "qwen35_attn_prefill_mpp");
                             ps.f16_dense_ab = make_pso(dev, mlib, "q35_f16_dense_ab_mpp");
                             mpp_ok = (ps.q2_mpp32 != nil);
@@ -1415,8 +1516,7 @@ int main(int argc, char** argv) { @autoreleasepool {
         ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
         const bool b243_model = (std::memcmp(hdr.magic, "BQ350002", 8) == 0);
         if (!b243_model && std::memcmp(hdr.magic, "BQ350001", 8) != 0) throw std::runtime_error("Bad .bq35 magic");
-        if (b243_model && !mtp_path.empty()) throw std::runtime_error("BQ350002 Base-243 prototype: MTP path unsupported");
-        if (b243_model) std::fprintf(stderr, "Loaded BQ350002 (Base-243 5-trit decode prototype, M=1 path)\n");
+        if (b243_model) std::fprintf(stderr, "Loaded BQ350002 (Base-243 5-trit, full prefill/decode/MTP path)\n");
         std::vector<uint8_t> flags(hdr.num_layers);
         ifs.read(reinterpret_cast<char*>(flags.data()), flags.size());
 
@@ -1674,19 +1774,46 @@ int main(int argc, char** argv) { @autoreleasepool {
         auto enc_lm_arg_mt = [&](id<MTLComputeCommandEncoder> e, uint32_t M) {
             enc_fwht(e, ps, norm_buf, lm_signs, rot_buf, gs_buf, M, D, hdr.had_block, 0u);
             uint32_t vp[2] = {V, D};
-            id<MTLComputePipelineState> lmp = (M == 2u) ? ps.lm2 : (M == 3u) ? ps.lm3 : ps.lm4;
             const uint32_t rpt = (M == 2u) ? 16u : 8u;
             const uint32_t ntgs = (V + rpt - 1u) / rpt;
-            [e setComputePipelineState:lmp];
-            [e setBuffer:rot_buf offset:0 atIndex:0]; [e setBuffer:lm_h.w offset:0 atIndex:1];
-            [e setBuffer:lm_h.s offset:0 atIndex:2]; [e setBuffer:tg_v offset:0 atIndex:3];
-            [e setBuffer:tg_i offset:0 atIndex:4]; [e setBuffer:gs_buf offset:0 atIndex:5];
-            [e setBytes:vp length:sizeof(vp) atIndex:6];
+            if (lm_h.b243) {
+                id<MTLComputePipelineState> lmp = (M == 2u) ? ps.lm_arg_b243_m2 : (M == 3u) ? ps.lm_arg_b243_m3 : ps.lm_arg_b243_m4;
+                [e setComputePipelineState:lmp];
+                [e setBuffer:rot_buf offset:0 atIndex:0]; [e setBuffer:lm_h.wa offset:0 atIndex:1];
+                [e setBuffer:lm_h.wb offset:0 atIndex:2]; [e setBuffer:lm_h.s offset:0 atIndex:3];
+                [e setBuffer:tg_v offset:0 atIndex:4]; [e setBuffer:tg_i offset:0 atIndex:5];
+                [e setBuffer:gs_buf offset:0 atIndex:6]; [e setBytes:vp length:sizeof(vp) atIndex:7];
+                [e setBuffer:g_b243_lut offset:0 atIndex:8];
+            } else {
+                id<MTLComputePipelineState> lmp = (M == 2u) ? ps.lm2 : (M == 3u) ? ps.lm3 : ps.lm4;
+                [e setComputePipelineState:lmp];
+                [e setBuffer:rot_buf offset:0 atIndex:0]; [e setBuffer:lm_h.w offset:0 atIndex:1];
+                [e setBuffer:lm_h.s offset:0 atIndex:2]; [e setBuffer:tg_v offset:0 atIndex:3];
+                [e setBuffer:tg_i offset:0 atIndex:4]; [e setBuffer:gs_buf offset:0 atIndex:5];
+                [e setBytes:vp length:sizeof(vp) atIndex:6];
+            }
             [e dispatchThreadgroups:MTLSizeMake(ntgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(rpt * 8u, 1, 1)];
             [e setComputePipelineState:ps.arg_red_mt];
             [e setBuffer:tg_v offset:0 atIndex:0]; [e setBuffer:tg_i offset:0 atIndex:1];
             [e setBuffer:out_tok offset:0 atIndex:2]; [e setBytes:&ntgs length:sizeof(ntgs) atIndex:3];
             [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        };
+        auto enc_lm_full = [&](id<MTLComputeCommandEncoder> e, id<MTLBuffer> xb, NSUInteger xoff,
+                               id<MTLBuffer> ob, NSUInteger ooff) {
+            uint32_t vp[2] = {V, D};
+            if (lm_h.b243) {
+                [e setComputePipelineState:ps.lm_b243];
+                [e setBuffer:xb offset:xoff atIndex:0]; [e setBuffer:lm_h.wa offset:0 atIndex:1];
+                [e setBuffer:lm_h.wb offset:0 atIndex:2]; [e setBuffer:lm_h.s offset:0 atIndex:3];
+                [e setBuffer:ob offset:ooff atIndex:4]; [e setBytes:vp length:sizeof(vp) atIndex:5];
+                [e setBuffer:g_b243_lut offset:0 atIndex:6];
+            } else {
+                [e setComputePipelineState:ps.lm];
+                [e setBuffer:xb offset:xoff atIndex:0]; [e setBuffer:lm_h.w offset:0 atIndex:1];
+                [e setBuffer:lm_h.s offset:0 atIndex:2]; [e setBuffer:ob offset:ooff atIndex:3];
+                [e setBytes:vp length:sizeof(vp) atIndex:4];
+            }
+            [e dispatchThreadgroups:MTLSizeMake((V + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         };
 
         auto run_mtp = [&](uint32_t M, double& ms_out) -> uint32_t {
@@ -1702,7 +1829,8 @@ int main(int argc, char** argv) { @autoreleasepool {
                     [&](id<MTLComputeCommandEncoder> en, id<MTLBuffer> y, id<MTLBuffer> r, id<MTLBuffer> w, id<MTLBuffer> o, uint32_t m, uint32_t d, float ep) {
                         enc_norm(en, ps, y, r, w, o, m, d, ep);
                     },
-                    ps.attn_prep, ps.split_mh1, ps.split_reduce32, attn_qrot, attn_part);
+                    ps.attn_prep, ps.split_mh1, ps.split_reduce32, attn_qrot, attn_part,
+                    emb.b243 ? ps.embed_b243 : nil, emb.wa, emb.wb);
                 // Predict next token from last MTP output hidden (offset (M-1)*D*2)
                 const NSUInteger loff = NSUInteger(M - 1u) * D * 2;
                 [e setComputePipelineState:ps.fwht];
@@ -1714,28 +1842,42 @@ int main(int argc, char** argv) { @autoreleasepool {
                 uint32_t vp[2] = {V, D};
                 const bool want_l = (temp > 0.0f);
                 if (want_l) {
-                    [e setComputePipelineState:ps.lm];
-                    [e setBuffer:rot_buf offset:0 atIndex:0]; [e setBuffer:lm_h.w offset:0 atIndex:1];
-                    [e setBuffer:lm_h.s offset:0 atIndex:2]; [e setBuffer:logits offset:0 atIndex:3];
-                    [e setBytes:vp length:sizeof(vp) atIndex:4];
-                    [e dispatchThreadgroups:MTLSizeMake((V + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    enc_lm_full(e, rot_buf, 0, logits, 0);
                 } else if (adaptive_k) {
-                    [e setComputePipelineState:ps.lm_top2];
-                    [e setBuffer:rot_buf offset:0 atIndex:0]; [e setBuffer:lm_h.w offset:0 atIndex:1];
-                    [e setBuffer:lm_h.s offset:0 atIndex:2]; [e setBuffer:tg_v offset:0 atIndex:3];
-                    [e setBuffer:tg_i offset:0 atIndex:4]; [e setBuffer:gs_buf offset:0 atIndex:5];
-                    [e setBytes:vp length:sizeof(vp) atIndex:6];
+                    if (lm_h.b243) {
+                        [e setComputePipelineState:ps.lm_top2_b243];
+                        [e setBuffer:rot_buf offset:0 atIndex:0]; [e setBuffer:lm_h.wa offset:0 atIndex:1];
+                        [e setBuffer:lm_h.wb offset:0 atIndex:2]; [e setBuffer:lm_h.s offset:0 atIndex:3];
+                        [e setBuffer:tg_v offset:0 atIndex:4]; [e setBuffer:tg_i offset:0 atIndex:5];
+                        [e setBuffer:gs_buf offset:0 atIndex:6]; [e setBytes:vp length:sizeof(vp) atIndex:7];
+                        [e setBuffer:g_b243_lut offset:0 atIndex:8];
+                    } else {
+                        [e setComputePipelineState:ps.lm_top2];
+                        [e setBuffer:rot_buf offset:0 atIndex:0]; [e setBuffer:lm_h.w offset:0 atIndex:1];
+                        [e setBuffer:lm_h.s offset:0 atIndex:2]; [e setBuffer:tg_v offset:0 atIndex:3];
+                        [e setBuffer:tg_i offset:0 atIndex:4]; [e setBuffer:gs_buf offset:0 atIndex:5];
+                        [e setBytes:vp length:sizeof(vp) atIndex:6];
+                    }
                     [e dispatchThreadgroups:MTLSizeMake(lm_tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                     [e setComputePipelineState:ps.top2_red];
                     [e setBuffer:tg_v offset:0 atIndex:0]; [e setBuffer:tg_i offset:0 atIndex:1];
                     [e setBuffer:out_tok offset:0 atIndex:2]; [e setBytes:&lm_tgs length:sizeof(lm_tgs) atIndex:3];
                     [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 } else {
-                    [e setComputePipelineState:ps.lm_arg];
-                    [e setBuffer:rot_buf offset:0 atIndex:0]; [e setBuffer:lm_h.w offset:0 atIndex:1];
-                    [e setBuffer:lm_h.s offset:0 atIndex:2]; [e setBuffer:tg_v offset:0 atIndex:3];
-                    [e setBuffer:tg_i offset:0 atIndex:4]; [e setBuffer:gs_buf offset:0 atIndex:5];
-                    [e setBytes:vp length:sizeof(vp) atIndex:6];
+                    if (lm_h.b243) {
+                        [e setComputePipelineState:ps.lm_arg_b243];
+                        [e setBuffer:rot_buf offset:0 atIndex:0]; [e setBuffer:lm_h.wa offset:0 atIndex:1];
+                        [e setBuffer:lm_h.wb offset:0 atIndex:2]; [e setBuffer:lm_h.s offset:0 atIndex:3];
+                        [e setBuffer:tg_v offset:0 atIndex:4]; [e setBuffer:tg_i offset:0 atIndex:5];
+                        [e setBuffer:gs_buf offset:0 atIndex:6]; [e setBytes:vp length:sizeof(vp) atIndex:7];
+                        [e setBuffer:g_b243_lut offset:0 atIndex:8];
+                    } else {
+                        [e setComputePipelineState:ps.lm_arg];
+                        [e setBuffer:rot_buf offset:0 atIndex:0]; [e setBuffer:lm_h.w offset:0 atIndex:1];
+                        [e setBuffer:lm_h.s offset:0 atIndex:2]; [e setBuffer:tg_v offset:0 atIndex:3];
+                        [e setBuffer:tg_i offset:0 atIndex:4]; [e setBuffer:gs_buf offset:0 atIndex:5];
+                        [e setBytes:vp length:sizeof(vp) atIndex:6];
+                    }
                     [e dispatchThreadgroups:MTLSizeMake(lm_tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                     [e setComputePipelineState:ps.arg_red];
                     [e setBuffer:tg_v offset:0 atIndex:0]; [e setBuffer:tg_i offset:0 atIndex:1];
@@ -1797,8 +1939,6 @@ int main(int argc, char** argv) { @autoreleasepool {
             [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         };
         auto run_target_all = [&](uint32_t M, uint32_t pos, uint32_t snap_mode, bool all_toks, double& ms_out, bool want_logits_all = false) {
-            if (lm_h.b243 && (want_logits_all || (all_toks && M >= 2u && M <= 4u)))
-                throw std::runtime_error("BQ350002 Base-243 prototype: logits/MTP/verify paths unsupported (M=" + std::to_string(M) + ")");
             @autoreleasepool {
                 id<MTLCommandBuffer> cb = [q commandBuffer];
                 id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
@@ -1831,15 +1971,8 @@ int main(int argc, char** argv) { @autoreleasepool {
                 }
                 if (want_logits_all && M == 2u) {
                     enc_fwht(e, ps, norm_buf, lm_signs, rot_buf, gs_buf, 2u, D, hdr.had_block, 0u);
-                    uint32_t vp[2] = {V, D};
-                    [e setComputePipelineState:ps.lm];
-                    [e setBuffer:lm_h.w offset:0 atIndex:1]; [e setBuffer:lm_h.s offset:0 atIndex:2];
-                    [e setBytes:vp length:sizeof(vp) atIndex:4];
-                    for (uint32_t r = 0; r < 2u; ++r) {
-                        [e setBuffer:rot_buf offset:NSUInteger(r) * D * 2 atIndex:0];
-                        [e setBuffer:logits_m2 offset:NSUInteger(r) * V * 4 atIndex:3];
-                        [e dispatchThreadgroups:MTLSizeMake((V + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                    }
+                    for (uint32_t r = 0; r < 2u; ++r)
+                        enc_lm_full(e, rot_buf, NSUInteger(r) * D * 2, logits_m2, NSUInteger(r) * V * 4);
                 } else if (want_logits_all && !all_toks) {
                     const NSUInteger loff = NSUInteger(head_row) * D * 2;
                     Q35FwhtParams fp{1u, D, hdr.had_block, 0u, 1.0f / std::sqrt(float(hdr.had_block)), 0, 0, 0};
@@ -1848,12 +1981,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                     [e setBuffer:rot_buf offset:0 atIndex:2]; [e setBuffer:gs_buf offset:0 atIndex:3];
                     [e setBytes:&fp length:sizeof(fp) atIndex:4];
                     [e dispatchThreadgroups:MTLSizeMake(D / hdr.had_block, 1, 1) threadsPerThreadgroup:MTLSizeMake(hdr.had_block >> 2, 1, 1)];
-                    uint32_t vp[2] = {V, D};
-                    [e setComputePipelineState:ps.lm];
-                    [e setBuffer:rot_buf offset:0 atIndex:0]; [e setBuffer:lm_h.w offset:0 atIndex:1];
-                    [e setBuffer:lm_h.s offset:0 atIndex:2]; [e setBuffer:logits offset:0 atIndex:3];
-                    [e setBytes:vp length:sizeof(vp) atIndex:4];
-                    [e dispatchThreadgroups:MTLSizeMake((V + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    enc_lm_full(e, rot_buf, 0, logits, 0);
                 } else if (all_toks && M >= 2u && M <= 4u) enc_lm_arg_mt(e, M);
                 else {
                     const NSUInteger loff = NSUInteger(head_row) * D * 2;
@@ -1891,7 +2019,6 @@ int main(int argc, char** argv) { @autoreleasepool {
         };
 
         auto run_step = [&](uint32_t M, uint32_t pos, double& ms_out, bool want_logits) -> uint32_t {
-            if (lm_h.b243 && want_logits) throw std::runtime_error("BQ350002 Base-243 prototype: logits path unsupported");
             @autoreleasepool {
                 id<MTLCommandBuffer> cb = [q commandBuffer];
                 id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
@@ -1919,13 +2046,8 @@ int main(int argc, char** argv) { @autoreleasepool {
                 [e setBytes:&np length:sizeof(np) atIndex:4];
                 [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 enc_fwht(e, ps, norm_buf, lm_signs, rot_buf, gs_buf, 1u, D, hdr.had_block, 0u);
-                uint32_t vp[2] = {V, D};
                 if (want_logits) {
-                    [e setComputePipelineState:ps.lm];
-                    [e setBuffer:rot_buf offset:0 atIndex:0]; [e setBuffer:lm_h.w offset:0 atIndex:1];
-                    [e setBuffer:lm_h.s offset:0 atIndex:2]; [e setBuffer:logits offset:0 atIndex:3];
-                    [e setBytes:vp length:sizeof(vp) atIndex:4];
-                    [e dispatchThreadgroups:MTLSizeMake((V + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    enc_lm_full(e, rot_buf, 0, logits, 0);
                 } else {
                     enc_lm_arg_m1(e, rot_buf, gs_buf, out_tok, 0);
                 }
