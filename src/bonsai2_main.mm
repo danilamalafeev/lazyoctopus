@@ -1575,7 +1575,8 @@ int main(int argc, char** argv) { @autoreleasepool {
                     },
                     [&](id<MTLComputeCommandEncoder> en, id<MTLBuffer> y, id<MTLBuffer> r, id<MTLBuffer> w, id<MTLBuffer> o, uint32_t m, uint32_t d, float ep) {
                         enc_norm(en, ps, y, r, w, o, m, d, ep);
-                    });
+                    },
+                    ps.attn_prep, ps.split_mh1, ps.split_reduce32, attn_qrot, attn_part);
                 // Predict next token from last MTP output hidden (offset (M-1)*D*2)
                 const NSUInteger loff = NSUInteger(M - 1u) * D * 2;
                 [e setComputePipelineState:ps.fwht];

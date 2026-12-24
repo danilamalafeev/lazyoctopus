@@ -193,7 +193,11 @@ static inline void enc_mtp_forward(
     id<MTLBuffer> emb_w, id<MTLBuffer> emb_s, id<MTLBuffer> emb_signs, uint32_t V,
     uint32_t had_block, uint32_t rotary_dim, float eps, float rope_theta,
     id<MTLBuffer> gs_scratch, uint32_t M, uint32_t start_pos,
-    EncFwht&& enc_fwht, EncNorm&& enc_norm
+    EncFwht&& enc_fwht, EncNorm&& enc_norm,
+    id<MTLComputePipelineState> p_attn_prep = nil,
+    id<MTLComputePipelineState> p_split_mh1 = nil,
+    id<MTLComputePipelineState> p_split_red32 = nil,
+    id<MTLBuffer> q_rot = nil, id<MTLBuffer> part = nil
 ) {
     // 1. Target Hadamard embed_lookup for m.tok_buf[0..M-1] -> m.emb_buf
     uint32_t ep[4] = {M, m.D, V, 0};
@@ -222,17 +226,54 @@ static inline void enc_mtp_forward(
     const uint32_t o_stride = m.nh * 256u;
     struct AP { uint32_t M, nh, nkv, hd, rotary_dim, pos, max_seq, pad; float eps, theta, scale, pad2; };
     const float attn_scale = 1.0f / std::sqrt(float(m.hd));
-    if (M < 8u) {
-        [e setComputePipelineState:p_attn];
-        for (uint32_t i = 0; i < M; ++i) {
-            AP ap{1u, m.nh, m.nkv, m.hd, rotary_dim, start_pos + i, m.max_seq, 0u, eps, rope_theta, attn_scale, 0.0f};
+    // H8a: for long-context MTP draft steps use the head-group Split-KV path (32 splits, 6
+    // query heads/TG share K/V through L1) instead of the scalar qwen35_full_attn loop.
+    // Draft-only math (FP32 reduction order differs from full_attn; greedy target verify keeps
+    // exact output parity because every emitted token is confirmed by the target model).
+    const bool split_ok = (m.hd == 256u && m.nh == 6u * m.nkv && m.max_seq > 0u &&
+                           p_attn_prep != nil && p_split_mh1 != nil && p_split_red32 != nil &&
+                           q_rot != nil && part != nil);
+    auto enc_mtp_attn_one = [&](uint32_t i) {
+        const uint32_t cur_pos = start_pos + i;
+        if (split_ok && cur_pos >= 256u) {
+            AP ap{1u, m.nh, m.nkv, m.hd, rotary_dim, cur_pos, m.max_seq, 0u, eps, rope_theta, attn_scale, 0.0f};
+            [e setComputePipelineState:p_attn_prep];
             [e setBuffer:m.qkv_buf offset:NSUInteger(i) * qkv_stride * 2 atIndex:0];
             [e setBuffer:m.k_cache offset:0 atIndex:1]; [e setBuffer:m.v_cache offset:0 atIndex:2];
-            [e setBuffer:m.attn_buf offset:NSUInteger(i) * o_stride * 2 atIndex:3];
+            [e setBuffer:q_rot offset:0 atIndex:3];
             [e setBuffer:m.q_norm offset:0 atIndex:4]; [e setBuffer:m.k_norm offset:0 atIndex:5];
             [e setBytes:&ap length:sizeof(ap) atIndex:6];
             [e dispatchThreadgroups:MTLSizeMake(m.nh, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            const uint32_t nsplits = 32u;
+            [e setComputePipelineState:p_split_mh1];
+            [e setBuffer:q_rot offset:0 atIndex:0];
+            [e setBuffer:m.k_cache offset:0 atIndex:1]; [e setBuffer:m.v_cache offset:0 atIndex:2];
+            [e setBuffer:part offset:0 atIndex:3];
+            [e setBytes:&ap length:sizeof(ap) atIndex:4];
+            [e setBytes:&nsplits length:sizeof(nsplits) atIndex:5];
+            [e dispatchThreadgroups:MTLSizeMake(m.nkv, nsplits, 1) threadsPerThreadgroup:MTLSizeMake(192, 1, 1)];
+            [e setComputePipelineState:p_split_red32];
+            [e setBuffer:part offset:0 atIndex:0];
+            [e setBuffer:m.qkv_buf offset:NSUInteger(i) * qkv_stride * 2 atIndex:1];
+            [e setBuffer:m.attn_buf offset:NSUInteger(i) * o_stride * 2 atIndex:2];
+            const uint32_t nh = m.nh, mv = 1u, stride = qkv_stride;
+            [e setBytes:&nh length:sizeof(nh) atIndex:3];
+            [e setBytes:&mv length:sizeof(mv) atIndex:4];
+            [e setBytes:&stride length:sizeof(stride) atIndex:5];
+            [e dispatchThreadgroups:MTLSizeMake(m.nh, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            return;
         }
+        [e setComputePipelineState:p_attn];
+        AP ap{1u, m.nh, m.nkv, m.hd, rotary_dim, cur_pos, m.max_seq, 0u, eps, rope_theta, attn_scale, 0.0f};
+        [e setBuffer:m.qkv_buf offset:NSUInteger(i) * qkv_stride * 2 atIndex:0];
+        [e setBuffer:m.k_cache offset:0 atIndex:1]; [e setBuffer:m.v_cache offset:0 atIndex:2];
+        [e setBuffer:m.attn_buf offset:NSUInteger(i) * o_stride * 2 atIndex:3];
+        [e setBuffer:m.q_norm offset:0 atIndex:4]; [e setBuffer:m.k_norm offset:0 atIndex:5];
+        [e setBytes:&ap length:sizeof(ap) atIndex:6];
+        [e dispatchThreadgroups:MTLSizeMake(m.nh, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    };
+    if (M < 8u) {
+        for (uint32_t i = 0; i < M; ++i) enc_mtp_attn_one(i);
         enc_q4(e, p_q4, p_q4_m2, m.attn_buf, m.o_proj, m.proj_buf, M);
 
         // 5. Fused residual + post_norm -> Q4 Gate+Up -> SwiGLU -> Q4 Down -> Fused residual + shared_head_norm
@@ -267,16 +308,7 @@ static inline void enc_mtp_forward(
     const bool even_m = ((M & 1u) == 0u);
     const uint32_t t0 = even_m ? (M - 2u) : (M - 1u);
     const uint32_t tn = even_m ? 2u : 1u;
-    [e setComputePipelineState:p_attn];
-    for (uint32_t i = t0; i < M; ++i) {
-        AP ap{1u, m.nh, m.nkv, m.hd, rotary_dim, start_pos + i, m.max_seq, 0u, eps, rope_theta, attn_scale, 0.0f};
-        [e setBuffer:m.qkv_buf offset:NSUInteger(i) * qkv_stride * 2 atIndex:0];
-        [e setBuffer:m.k_cache offset:0 atIndex:1]; [e setBuffer:m.v_cache offset:0 atIndex:2];
-        [e setBuffer:m.attn_buf offset:NSUInteger(i) * o_stride * 2 atIndex:3];
-        [e setBuffer:m.q_norm offset:0 atIndex:4]; [e setBuffer:m.k_norm offset:0 atIndex:5];
-        [e setBytes:&ap length:sizeof(ap) atIndex:6];
-        [e dispatchThreadgroups:MTLSizeMake(m.nh, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-    }
+    for (uint32_t i = t0; i < M; ++i) enc_mtp_attn_one(i);
     auto enc_tail_gemv = [&](id<MTLBuffer> x, NSUInteger x_row, const Q4Proj& pr, id<MTLBuffer> y, NSUInteger y_row) {
         struct LP { uint32_t M, N, K, num_g; };
         if (even_m) {
