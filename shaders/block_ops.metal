@@ -109,6 +109,22 @@ kernel void rmsnorm_f16(
     }
 }
 
+// Group-128 activation sums for NOSX multi-row GEMV: GS[m*ng + g] = sum of X[m, g*128..+127].
+kernel void gs_g128_f16(
+    device const half*      X  [[buffer(0)]],
+    device float*           GS [[buffer(1)]],
+    constant BlockOpParams& p  [[buffer(2)]],
+    uint2                   tg [[threadgroup_position_in_grid]],
+    uint                    lane [[thread_index_in_simdgroup]]
+) {
+    const uint g = tg.x, m = tg.y;
+    const uint ng = p.D >> 7;
+    if (m >= p.M || g >= ng) return;
+    const half4 xv = reinterpret_cast<device const half4*>(X + ulong(m) * ulong(p.D))[g * 32u + lane];
+    float s = simd_sum(float(xv.x) + float(xv.y) + float(xv.z) + float(xv.w));
+    if (lane == 0u) GS[ulong(m) * ulong(ng) + g] = s;
+}
+
 // -----------------------------------------------------------------------------
 // 2. rmsnorm_quantize_int8 (fused RMSNorm + symmetric per-row INT8 quantize)
 //    Two L1-cached passes without any D limit; half4/char4 when (D & 3) == 0.
@@ -1624,6 +1640,181 @@ kernel void lm_head_gemv_2bit_g128(
     }
     const float sum = simd_sum(acc);
     if (lane == 0u) logits[v] = sum;
+}
+
+// Multi-row LM head: reads vocabulary weights ONCE for M activation rows (M <= 8 per pass).
+// Per-row arithmetic matches lm_head_gemv_2bit_g128 exactly; writes float logits [M, V].
+struct LmHeadMG128Params {
+    uint M;
+    uint V;
+    uint D;
+    uint pad;
+};
+
+// Compile-time-M variant: weight unpack/masks computed once and shared across all M rows.
+// Per-row accumulation order is identical to lm_head_gemv_2bit_g128 (bit-exact logits).
+template <uint MT>
+inline void lm_head_g128_mt_impl(
+    device const half*   x,
+    device const uint4*  W_q2,
+    device const half*   scales,
+    device float*        logits,
+    constant LmHeadMG128Params& p,
+    uint v,
+    uint lane
+) {
+    const uint V = p.V, D = p.D;
+    const uint num_g = D >> 7;
+    const uint stride4 = num_g * 32u;
+    device const half4* x4 = reinterpret_cast<device const half4*>(x);
+    device const uint4* w4 = W_q2 + ulong(v) * (num_g * 2u);
+    device const half*  sr = scales + ulong(v) * num_g;
+    float acc[MT];
+    #pragma clang loop unroll(full)
+    for (uint m = 0u; m < MT; ++m) acc[m] = 0.0f;
+    for (uint g = lane; g < num_g; g += 32u) {
+        const uint4 r0 = w4[g * 2u + 0u];
+        const uint4 r1 = w4[g * 2u + 1u];
+        const float sg = float(sr[g]);
+        half4 h0[MT], h1[MT], sx[MT];
+        #pragma clang loop unroll(full)
+        for (uint m = 0u; m < MT; ++m) { h0[m] = half4(0.0h); h1[m] = half4(0.0h); sx[m] = half4(0.0h); }
+        #pragma clang loop unroll(full)
+        for (uint c = 0u; c < 4u; ++c) {
+            const uint u0 = r0[c];
+            const half4 a0 = half4(as_type<uchar4>((u0 >> 0u) & 0x03030303u));
+            const half4 a1 = half4(as_type<uchar4>((u0 >> 2u) & 0x03030303u));
+            const half4 a2 = half4(as_type<uchar4>((u0 >> 4u) & 0x03030303u));
+            const half4 a3 = half4(as_type<uchar4>((u0 >> 6u) & 0x03030303u));
+            #pragma clang loop unroll(full)
+            for (uint m = 0u; m < MT; ++m) {
+                device const half4* xp = x4 + ulong(m) * stride4 + g * 32u + c * 4u;
+                const half4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
+                h0[m] = fma(a0, x0, h0[m]);
+                h1[m] = fma(a1, x1, h1[m]);
+                h0[m] = fma(a2, x2, h0[m]);
+                h1[m] = fma(a3, x3, h1[m]);
+                sx[m] += (x0 + x1) + (x2 + x3);
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint c = 0u; c < 4u; ++c) {
+            const uint u1 = r1[c];
+            const half4 a0 = half4(as_type<uchar4>((u1 >> 0u) & 0x03030303u));
+            const half4 a1 = half4(as_type<uchar4>((u1 >> 2u) & 0x03030303u));
+            const half4 a2 = half4(as_type<uchar4>((u1 >> 4u) & 0x03030303u));
+            const half4 a3 = half4(as_type<uchar4>((u1 >> 6u) & 0x03030303u));
+            #pragma clang loop unroll(full)
+            for (uint m = 0u; m < MT; ++m) {
+                device const half4* xp = x4 + ulong(m) * stride4 + g * 32u + 16u + c * 4u;
+                const half4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
+                h0[m] = fma(a0, x0, h0[m]);
+                h1[m] = fma(a1, x1, h1[m]);
+                h0[m] = fma(a2, x2, h0[m]);
+                h1[m] = fma(a3, x3, h1[m]);
+                sx[m] += (x0 + x1) + (x2 + x3);
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint m = 0u; m < MT; ++m) {
+            const half4 d = (h0[m] + h1[m]) - sx[m];
+            acc[m] += (float(d.x + d.y) + float(d.z + d.w)) * sg;
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (uint m = 0u; m < MT; ++m) {
+        const float sum = simd_sum(acc[m]);
+        if (lane == 0u) logits[ulong(m) * ulong(V) + v] = sum;
+    }
+}
+
+#define DEF_LM_HEAD_MT(NAME, MT)                                                            \
+kernel void NAME(                                                                           \
+    device const half*      x      [[buffer(0)]],                                           \
+    device const uint4*     W_q2   [[buffer(1)]],                                           \
+    device const half*      scales [[buffer(2)]],                                           \
+    device float*           logits [[buffer(3)]],                                           \
+    constant LmHeadMG128Params& p [[buffer(4)]],                                            \
+    uint                    sg_id  [[simdgroup_index_in_threadgroup]],                       \
+    uint                    lane   [[thread_index_in_simdgroup]],                            \
+    uint                    tg_id  [[threadgroup_position_in_grid]]                          \
+) {                                                                                         \
+    const uint v = tg_id * 4u + sg_id;                                                      \
+    if (v >= p.V) return;                                                                    \
+    lm_head_g128_mt_impl<MT>(x, W_q2, scales, logits, p, v, lane);                          \
+}
+
+DEF_LM_HEAD_MT(lm_head_gemv_2bit_g128_m2, 2u)
+DEF_LM_HEAD_MT(lm_head_gemv_2bit_g128_m3, 3u)
+DEF_LM_HEAD_MT(lm_head_gemv_2bit_g128_m4, 4u)
+DEF_LM_HEAD_MT(lm_head_gemv_2bit_g128_m5, 5u)
+#undef DEF_LM_HEAD_MT
+
+kernel void lm_head_gemv_2bit_g128_m(
+    device const half*      x      [[buffer(0)]], // [M, D]
+    device const uint4*     W_q2   [[buffer(1)]], // [V, D/64] uint4
+    device const half*      scales [[buffer(2)]], // [V, D/128] half
+    device float*           logits [[buffer(3)]], // [M, V]
+    constant LmHeadMG128Params& p [[buffer(4)]],
+    uint                    sg_id  [[simdgroup_index_in_threadgroup]],
+    uint                    lane   [[thread_index_in_simdgroup]],
+    uint                    tg_id  [[threadgroup_position_in_grid]]
+) {
+    const uint v = tg_id * 4u + sg_id;
+    const uint V = p.V, D = p.D;
+    if (v >= V) return;
+    const uint num_g = D >> 7;
+    const uint stride4 = num_g * 32u; // half4 elements per activation row
+    device const half4*  x4 = reinterpret_cast<device const half4*>(x);
+    device const uint4*  w4 = W_q2 + ulong(v) * (num_g * 2u);
+    device const half*   sr = scales + ulong(v) * num_g;
+    for (uint mb = 0u; mb < p.M; mb += 8u) {
+        const uint mc = min(8u, p.M - mb);
+        float acc[8];
+        #pragma clang loop unroll(full)
+        for (uint m = 0u; m < 8u; ++m) acc[m] = 0.0f;
+        for (uint g = lane; g < num_g; g += 32u) {
+            const uint4 r0 = w4[g * 2u + 0u];
+            const uint4 r1 = w4[g * 2u + 1u];
+            const float sg = float(sr[g]);
+            #pragma clang loop unroll(full)
+            for (uint m = 0u; m < 8u; ++m) {
+                if (m < mc) {
+                    device const half4* xp = x4 + (mb + m) * stride4 + g * 32u;
+                    half4 h0 = half4(0.0h), h1 = half4(0.0h), sx = half4(0.0h);
+                    #pragma clang loop unroll(full)
+                    for (uint c = 0u; c < 4u; ++c) {
+                        const uint u0 = r0[c];
+                        const half4 x0 = xp[c*4+0], x1 = xp[c*4+1], x2 = xp[c*4+2], x3 = xp[c*4+3];
+                        h0 = fma(half4(as_type<uchar4>((u0 >> 0) & 0x03030303u)), x0, h0);
+                        h1 = fma(half4(as_type<uchar4>((u0 >> 2) & 0x03030303u)), x1, h1);
+                        h0 = fma(half4(as_type<uchar4>((u0 >> 4) & 0x03030303u)), x2, h0);
+                        h1 = fma(half4(as_type<uchar4>((u0 >> 6) & 0x03030303u)), x3, h1);
+                        sx += (x0 + x1) + (x2 + x3);
+                    }
+                    #pragma clang loop unroll(full)
+                    for (uint c = 0u; c < 4u; ++c) {
+                        const uint u1 = r1[c];
+                        const half4 x0 = xp[16+c*4+0], x1 = xp[16+c*4+1], x2 = xp[16+c*4+2], x3 = xp[16+c*4+3];
+                        h0 = fma(half4(as_type<uchar4>((u1 >> 0) & 0x03030303u)), x0, h0);
+                        h1 = fma(half4(as_type<uchar4>((u1 >> 2) & 0x03030303u)), x1, h1);
+                        h0 = fma(half4(as_type<uchar4>((u1 >> 4) & 0x03030303u)), x2, h0);
+                        h1 = fma(half4(as_type<uchar4>((u1 >> 6) & 0x03030303u)), x3, h1);
+                        sx += (x0 + x1) + (x2 + x3);
+                    }
+                    const half4 d = (h0 + h1) - sx;
+                    acc[m] += (float(d.x + d.y) + float(d.z + d.w)) * sg;
+                }
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint m = 0u; m < 8u; ++m) {
+            if (m < mc) {
+                const float sum = simd_sum(acc[m]);
+                if (lane == 0u) logits[ulong(mb + m) * ulong(V) + v] = sum;
+            }
+        }
+    }
 }
 
 kernel void lm_head_gemv_2bit_g128_argmax(

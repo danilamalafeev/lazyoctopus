@@ -65,6 +65,8 @@ const char* kernel_kind_name(KernelKind kind) noexcept {
         case KernelKind::Gemv2BitPerCh:        return "gemv_2bit_perch";
         case KernelKind::Gemv2BitG128:         return "gemv_2bit_g128";
         case KernelKind::GemmInt4MppG128:      return "gemm_int4_mpp_g128";
+        case KernelKind::Gemv2BitG128M:        return "gemv_2bit_g128_mt";
+        case KernelKind::Gemv2BitG128MNoSx:    return "gemv_2bit_g128_m_nosx";
     }
     return "unknown";
 }
@@ -557,7 +559,7 @@ void DualTernaryLinear::encode(
     }
 
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)compute_encoder;
-    if (!pso) {
+    if (!pso && kind != KernelKind::Gemv2BitG128M) {
         pso = ctx_->impl()->pipeline(kernel_kind_name(kind));
     }
 
@@ -581,6 +583,23 @@ void DualTernaryLinear::encode(
             S_view = scales_decode_buf_.view();
             grid   = MTLSizeMake((N_padded_ + 15) / 16, (M + 7) / 8, 1);
             break;
+        case KernelKind::Gemv2BitG128M: {
+            W_view = w_2bit_decode_buf_.view();
+            S_view = scales_decode_buf_.view();
+            const char* nm = (M == 2) ? "gemv_2bit_g128_mt2"
+                           : (M == 3) ? "gemv_2bit_g128_mt3"
+                           : (M == 5) ? "gemv_2bit_g128_mt5" : nullptr;
+            if (nm != nullptr) {
+                pso  = (__bridge id<MTLComputePipelineState>)ctx_->get_pipeline(nm);
+                grid = MTLSizeMake((N_padded_ + 15) / 16, 1, 1);
+                tg   = MTLSizeMake(64, 1, 1);
+            } else {
+                pso  = (__bridge id<MTLComputePipelineState>)pso_decode_;
+                grid = MTLSizeMake((N_padded_ + 15) / 16, (M + 7) / 8, 1);
+                tg   = MTLSizeMake(128, 1, 1);
+            }
+            break;
+        }
         case KernelKind::GemmInt4MppG128: {
             const bool use_bm64 = (M > 48);
             pso    = ctx_->impl()->pipeline(use_bm64 ? "gemm_2bit_g128_mpp_otf_bm64" : "gemm_2bit_g128_mpp_otf_bm32");
@@ -831,6 +850,42 @@ void DualTernaryLinear::encode_g128_m1_nosx(
     [enc setBuffer:(__bridge id<MTLBuffer>)grp_sum.mtl_buffer offset:grp_sum.offset atIndex:4];
     [enc setBytes:&params length:sizeof(params) atIndex:5];
     [enc dispatchThreadgroups:MTLSizeMake((N_ + 15u) / 16u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+}
+
+void DualTernaryLinear::encode_g128_m_nosx(
+    void*             compute_encoder,
+    const BufferView& X,
+    const BufferView& Y,
+    const BufferView& grp_sum,
+    std::size_t       M
+) const {
+    const char* nm = (M == 2) ? "gemv_2bit_g128_m_nosx2"
+                   : (M == 3) ? "gemv_2bit_g128_m_nosx3"
+                   : (M == 4) ? "gemv_2bit_g128_m_nosx4"
+                   : (M == 5) ? "gemv_2bit_g128_m_nosx5" : nullptr;
+    if (nm == nullptr) {
+        encode(compute_encoder, X, Y, M, KernelKind::Gemv2BitG128);
+        return;
+    }
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)compute_encoder;
+    LinearParamsGPU params{
+        static_cast<uint32_t>(M),
+        static_cast<uint32_t>(N_),
+        static_cast<uint32_t>(K_),
+        static_cast<uint32_t>(N_padded_),
+        static_cast<uint32_t>(K_padded_),
+        static_cast<uint32_t>(num_k_blocks_),
+        static_cast<uint32_t>(w2bit_row_u32_),
+        0u
+    };
+    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)ctx_->get_pipeline(nm)];
+    [enc setBuffer:(__bridge id<MTLBuffer>)X.mtl_buffer offset:X.offset atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)w_2bit_decode_buf_.view().mtl_buffer offset:0 atIndex:1];
+    [enc setBuffer:(__bridge id<MTLBuffer>)scales_decode_buf_.view().mtl_buffer offset:0 atIndex:2];
+    [enc setBuffer:(__bridge id<MTLBuffer>)Y.mtl_buffer offset:Y.offset atIndex:3];
+    [enc setBuffer:(__bridge id<MTLBuffer>)grp_sum.mtl_buffer offset:grp_sum.offset atIndex:4];
+    [enc setBytes:&params length:sizeof(params) atIndex:5];
+    [enc dispatchThreadgroups:MTLSizeMake((N_padded_ + 15u) / 16u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 }
 
 void DualTernaryLinear::record_m1_icb(
