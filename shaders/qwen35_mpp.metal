@@ -716,6 +716,7 @@ kernel void q35_int8row_mpp_bm64_bn128(device const int8_t* Xq[[buffer(0)]], dev
     q35_int8row_mpp_bm64_bn128_impl(Xq, SX, SMA, W, S, Y, p, B_tg4, tid, tg);
 }
 
+
 // -----------------------------------------------------------------------------
 // Base-243 (BQ350002) OTF W8A8 tile: same BM=64/BN=128/BK=64 double-buffered
 // layout and MMA/epilogue as q35_int8row_mpp_bm64_bn128_impl. Each thread
@@ -883,4 +884,126 @@ kernel void q35_b243_int8row_mpp_bm64_bn128(device const int8_t* Xq[[buffer(0)]]
     uint tid[[thread_index_in_threadgroup]], uint2 tg[[threadgroup_position_in_grid]]) {
     threadgroup uint4 B_tg4[(128 * 128) / 16];  // 16 KB array (two 8 KB buffers; 32 KB MPP total)
     q35_b243_int8row_mpp_impl(Xq, SX, SMA, WA, WB, S, Y, p, lut, B_tg4, tid, tg);
+}
+
+// -----------------------------------------------------------------------------
+// H1d (w5_prefill_l2scratch): per-N-slab device int8 scratch unpack + pure
+// device-tensor W8A8 MPP GEMM.
+// Unpack a slab of nslab N-rows x K weights OTF into a reusable cache-hot
+// int8 device scratch buffer [nslab, K] (one buffer reused across slabs), then
+// run zero-branch device-tensor matmul2d over all M tiles reading scratch. The
+// unpacked int8 bytes are bit-identical to the OTF threadgroup tile, the int32
+// MMA accumulation is exact and order-independent, and the epilogue keeps the
+// same f32((acc*SX))*SMA volatile-split order -> exact output parity.
+// -----------------------------------------------------------------------------
+struct Q35SlabParams { int M, N, K, ng, nslab, nbase; };
+
+kernel void q35_unpack1_slab(device const uint4* W[[buffer(0)]], device const half* S[[buffer(1)]],
+    device const float* SMA[[buffer(2)]], device uint4* out[[buffer(3)]], constant Q35SlabParams& p[[buffer(4)]],
+    uint tid[[thread_index_in_threadgroup]], uint2 tgid[[threadgroup_position_in_grid]]) {
+    const uint ng = uint(p.ng);
+    const uint ng8 = ng * 8u;
+    const uint jobs = uint(p.nslab) * ng8;
+    const uint job = tgid.x * 256u + tid;
+    if (job >= jobs) return;
+    const uint row = job / ng8;
+    const uint rem = job - row * ng8;
+    const uint g = rem >> 3;
+    const uint g_row = uint(p.nbase) + row;
+    const float sma_row = fmax(float(SMA[g_row]), 1e-30f);
+    const float inv_sma = 1.0f / sma_row;
+    const int f = int(clamp(rint(float(S[ulong(g_row) * ng + g]) * inv_sma), 0.0f, 127.0f));
+    const uint fu = uint(f);
+    const uint kw = 0x80808080u - fu * 0x01010101u;
+    const device uint* W32 = reinterpret_cast<const device uint*>(W);
+    const uint u = W32[ulong(g_row) * ng8 + rem];
+    out[job] = uint4(q35_unpack4_fast(u, 0u, fu, kw), q35_unpack4_fast(u, 2u, fu, kw),
+                     q35_unpack4_fast(u, 4u, fu, kw), q35_unpack4_fast(u, 6u, fu, kw));
+}
+
+kernel void q35_unpack2_slab(device const uint* WA[[buffer(0)]], device const ushort* WB[[buffer(1)]],
+    device const half* S[[buffer(2)]], device const uint2* lut[[buffer(3)]], device const float* SMA[[buffer(4)]],
+    device uint4* out[[buffer(5)]], constant Q35SlabParams& p[[buffer(6)]],
+    uint tid[[thread_index_in_threadgroup]], uint2 tgid[[threadgroup_position_in_grid]]) {
+    const uint jobs = uint(p.nslab) * uint(p.ng);
+    const uint job = tgid.x * 256u + tid;
+    if (job >= jobs) return;
+    const uint ng = uint(p.ng);
+    const uint row = job / ng;
+    const uint g = job - row * ng;
+    const uint g_row = uint(p.nbase) + row;
+    const float sma_row = fmax(float(SMA[g_row]), 1e-30f);
+    const float inv_sma = 1.0f / sma_row;
+    const int f = int(clamp(rint(float(S[ulong(g_row) * ng + g]) * inv_sma), 0.0f, 127.0f));
+    const uint fu = uint(f);
+    const uint kw = 0x80808080u - fu * 0x01010101u;
+    const device uint* waRow = WA + ulong(g_row) * (ng * 6u);
+    const device ushort* wbRow = WB + ulong(g_row) * ng;
+    const device uint2* wq = reinterpret_cast<const device uint2*>(waRow + g * 6u);
+    const uint2 q0 = wq[0], q1 = wq[1], q2 = wq[2];
+    const uint tail = uint(wbRow[g]);
+    const uchar4 ba0 = as_type<uchar4>(q0.x), ba1 = as_type<uchar4>(q0.y);
+    const uchar4 ba2 = as_type<uchar4>(q1.x), ba3 = as_type<uchar4>(q1.y);
+    const uchar4 ba4 = as_type<uchar4>(q2.x), ba5 = as_type<uchar4>(q2.y);
+    const ulong k16 = ulong(p.K) >> 4;
+    device uint4* dst = out + ulong(row) * k16 + ulong(g) * 8ul;
+    B243U5 u = b243_mpp_block4(lut[ba0.x], lut[ba0.y], lut[ba0.z], lut[ba0.w], fu, kw);
+    dst[0] = uint4(u.a, u.b, u.c, u.d);
+    uint c0 = u.e;
+    u = b243_mpp_block4(lut[ba1.x], lut[ba1.y], lut[ba1.z], lut[ba1.w], fu, kw);
+    dst[1] = uint4(c0, u.a, u.b, u.c);
+    c0 = u.d; uint c1 = u.e;
+    u = b243_mpp_block4(lut[ba2.x], lut[ba2.y], lut[ba2.z], lut[ba2.w], fu, kw);
+    dst[2] = uint4(c0, c1, u.a, u.b);
+    c0 = u.c; c1 = u.d; uint c2 = u.e;
+    u = b243_mpp_block4(lut[ba3.x], lut[ba3.y], lut[ba3.z], lut[ba3.w], fu, kw);
+    dst[3] = uint4(c0, c1, c2, u.a);
+    dst[4] = uint4(u.b, u.c, u.d, u.e);
+    u = b243_mpp_block4(lut[ba4.x], lut[ba4.y], lut[ba4.z], lut[ba4.w], fu, kw);
+    dst[5] = uint4(u.a, u.b, u.c, u.d);
+    c0 = u.e;
+    u = b243_mpp_block4(lut[ba5.x], lut[ba5.y], lut[ba5.z], lut[ba5.w], fu, kw);
+    dst[6] = uint4(c0, u.a, u.b, u.c);
+    const uint2 Lt0 = lut[tail & 0xffu];
+    const uint2 Lt1 = lut[(tail >> 8) & 0xffu];
+    const uint w30 = b243_mpp_scale(Lt0.x, fu, kw);
+    const uint w31 = b243_mpp_scale((Lt0.y >> 24) | (Lt1.x << 8), fu, kw);
+    dst[7] = uint4(u.d, u.e, w30, w31);
+}
+
+kernel void q35_int8_slab_gemm_bm64_bn128(device const int8_t* Xq[[buffer(0)]], device const half* SX[[buffer(1)]],
+    device const float* SMA[[buffer(2)]], device const int8_t* B[[buffer(3)]],
+    device half* Y[[buffer(4)]], constant Q35SlabParams& p[[buffer(5)]], uint2 tgid[[threadgroup_position_in_grid]]) {
+    constexpr int BM = 64, BN = 128;
+    const int m0 = int(tgid.y * uint(BM));
+    const int n0l = int(tgid.x * uint(BN));
+    if (m0 >= p.M || n0l >= p.nslab) return;
+    const int n0g = p.nbase + n0l;
+    auto tA = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device int8_t*>(Xq), dextents<int32_t, 2>(p.K, p.M));
+    auto tB = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device int8_t*>(B), dextents<int32_t, 2>(p.K, p.nslab),
+        metal::array<int32_t, 2>{1, p.K});
+    auto tY = tensor<device half, dextents<int32_t, 2>, tensor_inline>(Y, dextents<int32_t, 2>(p.N, p.M));
+    constexpr auto desc = matmul2d_descriptor(
+        BM, BN, static_cast<int>(dynamic_extent), false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto mA = tA.slice(0, m0);
+    auto mB = tB.slice(0, n0l);
+    auto mY = tY.slice(n0g, m0);
+    auto acc = op.get_destination_cooperative_tensor<decltype(mA), decltype(mB), int32_t>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) if (acc.is_valid_element(i)) acc[i] = 0;
+    op.run(mA, mB, acc);
+    auto out_h = op.get_destination_cooperative_tensor<decltype(mA), decltype(mB), half>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < out_h.get_capacity(); ++i) {
+        if (out_h.is_valid_element(i)) {
+            auto idx = acc.get_multidimensional_index(i);
+            const uint gn = min(uint(n0g) + uint(idx[0]), uint(p.N) - 1u);
+            const uint gm = min(uint(m0) + uint(idx[1]), uint(p.M) - 1u);
+            out_h[i] = q35_scale_out_half(acc[i], float(SX[gm]), float(SMA[gn]));
+        }
+    }
+    out_h.store(mY);
 }

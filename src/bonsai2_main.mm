@@ -52,6 +52,7 @@ struct Q35FwhtParams   { uint32_t M, D, block, inverse; float inv_sqrt_b; uint32
 struct Q35GdnParams    { uint32_t M, nk, nv, dk, dv, conv_k; float eps; uint32_t pad; };
 struct Q35AttnParams   { uint32_t M, nh, nkv, hd, rotary_dim, pos, max_seq, pad; float eps, theta, scale, pad2; };
 struct Q35FusedParams  { uint32_t M, D, flags, pad; float inv_sqrt_b, eps, pad2, pad3; };
+struct Q35SlabParams   { int32_t M, N, K, ng, nslab, nbase; };
 
 struct Q2Proj {
     uint32_t N = 0, K = 0;
@@ -65,6 +66,48 @@ struct Q2Proj {
 
 static id<MTLBuffer> g_b243_lut = nil;
 static id<MTLBuffer> g_b243_code_lut = nil;
+// H1d: reusable cache-hot single int8 device scratch buffer for the per-N-slab
+// unpack + device-tensor W8A8 GEMM path (bounded extra RAM <= cap; serialized
+// unpack->gemm reuses the same buffer so it stays cache-resident, ~2x faster
+// unpack than ping-pong double buffering).
+struct SlabCtx {
+    id<MTLBuffer> b[2] = {nil, nil};
+    uint32_t cap = 0u;
+    uint32_t min_m = 1024u;
+    bool enabled = false;
+};
+static SlabCtx g_slab;
+// Choose a slab width (multiple of 128, <= cap/K) that keeps the per-dispatch
+// tile grid (nslab/128) * ceil(M/64) a multiple of the 20-core wave (so the
+// device GEMM has no wave-quantization loss); returns false if no such slab
+// fits under cap with >=95% wave efficiency.
+static inline bool q35_slab_plan(uint32_t N, uint32_t K, uint32_t M, uint32_t cap, uint32_t& nslab) {
+    if (K == 0u || cap == 0u) return false;
+    uint32_t maxn = (cap / K) & ~127u;
+    if (maxn < 128u) return false;
+    if (maxn > N) maxn = N;
+    const uint32_t mt = (M + 63u) / 64u;
+    uint32_t a = 20u, b = mt;
+    while (b != 0u) { const uint32_t t = a % b; a = b; b = t; }
+    const uint32_t req_n = (20u / a) * 128u;
+    uint32_t best = 0u;
+    if (req_n <= maxn) {
+        // prefer the smallest wave-aligned slab that fits: its scratch buffer stays cache-hot,
+        // making the unpack ~2x faster than larger (or ping-pong) buffers.
+        best = req_n;
+        if (best > N) best = (N / req_n) * req_n;
+        if (best == 0u) best = req_n;
+    } else {
+        best = maxn;
+        const uint32_t nt = (best + 127u) / 128u;
+        const uint64_t tiles = uint64_t(nt) * uint64_t(mt);
+        const uint64_t waves = (tiles + 19u) / 20u;
+        if (tiles * 100u < waves * 20u * 95u) return false;
+    }
+    if (best < 128u) return false;
+    nslab = best;
+    return true;
+}
 
 // 256-entry byte -> 5 trit-code halfs LUT (uint4: 4 halfs + 5th half in .z low16).
 static id<MTLBuffer> make_b243_lut(id<MTLDevice> dev) {
@@ -345,6 +388,7 @@ struct Q35Psos {
     id<MTLComputePipelineState> lm_arg_b243_m2_r2 = nil, lm_arg_b243_m3_r2 = nil;
     id<MTLComputePipelineState> q2_b243_int8_mpp = nil, q2_b243_int8_mpp128 = nil;
     id<MTLComputePipelineState> gdn_rec_split = nil, gdn_gate_norm = nil;
+    id<MTLComputePipelineState> q2_slab_gemm = nil, q2_unpack1 = nil, q2_unpack2 = nil;
 };
 
 static id<MTLComputePipelineState> make_pso(id<MTLDevice> dev, id<MTLLibrary> lib, const char* nm) {
@@ -413,6 +457,56 @@ static bool b243_r2_enabled() {
     static const bool on = !(e != nullptr && e[0] == '0' && e[1] == '\0');
     return on;
 }
+static inline bool q35_slab_ok(const Q35Psos& ps, const Q2Proj& pr, uint32_t M) {
+    if (!g_slab.enabled || ps.q2_slab_gemm == nil) return false;
+    // v1 (2bit_g128) OTF W8A8 is already at ~55.4 TOP/s; the int8 scratch write
+    // cost (1 byte/weight per chunk) + doubled L2 B traffic offset the unpack
+    // savings for v1 (measured <= +1%, below the +2% bar), so the slab path is
+    // only enabled for the opt-in Base-243 (BQ350002) layout, whose LUT unpack
+    // is ~15% slower OTF and fully amortized by the slab path (v2 prefill 1.16x,
+    // reaching exact v1 prefill parity with bit-identical outputs).
+    if (!pr.b243) return false;
+    if (M < g_slab.min_m) return false;
+    if (pr.sma == nil || pr.N == 0u || (pr.N & 127u) != 0u || (((pr.K >> 7) & 1u) != 0u)) return false;
+    if (pr.b243 ? (ps.q2_unpack2 == nil) : (ps.q2_unpack1 == nil)) return false;
+    uint32_t nslab = 0u;
+    if (!q35_slab_plan(pr.N, pr.K, M, g_slab.cap, nslab)) return false;
+    return true;
+}
+
+static void enc_slab_gemm_path(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MTLBuffer> xq,
+                               id<MTLBuffer> sx, const Q2Proj& pr, id<MTLBuffer> y, uint32_t M) {
+    const uint32_t ng = pr.K >> 7;
+    uint32_t nslab = 0u;
+    if (!q35_slab_plan(pr.N, pr.K, M, g_slab.cap, nslab)) return;
+    const uint32_t ns = (pr.N + nslab - 1u) / nslab;
+    id<MTLComputePipelineState> unp = pr.b243 ? ps.q2_unpack2 : ps.q2_unpack1;
+    for (uint32_t s = 0u; s < ns; ++s) {
+        const uint32_t base = s * nslab;
+        const uint32_t n = std::min(nslab, pr.N - base);
+        id<MTLBuffer> dst = g_slab.b[0];  // single cache-hot slab buffer (serialized unpack->gemm)
+        Q35SlabParams sp{int32_t(M), int32_t(pr.N), int32_t(pr.K), int32_t(ng), int32_t(n), int32_t(base)};
+        [e setComputePipelineState:unp];
+        if (pr.b243) {
+            [e setBuffer:pr.wa offset:0 atIndex:0]; [e setBuffer:pr.wb offset:0 atIndex:1];
+            [e setBuffer:pr.s offset:0 atIndex:2]; [e setBuffer:g_b243_code_lut offset:0 atIndex:3];
+            [e setBuffer:pr.sma offset:0 atIndex:4]; [e setBuffer:dst offset:0 atIndex:5];
+            [e setBytes:&sp length:sizeof(sp) atIndex:6];
+        } else {
+            [e setBuffer:pr.w offset:0 atIndex:0]; [e setBuffer:pr.s offset:0 atIndex:1];
+            [e setBuffer:pr.sma offset:0 atIndex:2]; [e setBuffer:dst offset:0 atIndex:3];
+            [e setBytes:&sp length:sizeof(sp) atIndex:4];
+        }
+        const uint32_t jobs = n * ng * 8u;  // coalesced unpack: 1 uint (16 codes) -> 1 uint4 per thread
+        [e dispatchThreadgroups:MTLSizeMake((jobs + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [e setComputePipelineState:ps.q2_slab_gemm];
+        [e setBuffer:xq offset:0 atIndex:0]; [e setBuffer:sx offset:0 atIndex:1];
+        [e setBuffer:pr.sma offset:0 atIndex:2]; [e setBuffer:dst offset:0 atIndex:3];
+        [e setBuffer:y offset:0 atIndex:4]; [e setBytes:&sp length:sizeof(sp) atIndex:5];
+        [e dispatchThreadgroups:MTLSizeMake((n + 127u) / 128u, (M + 63u) / 64u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+}
+
 static void enc_q2(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MTLBuffer> x, id<MTLBuffer> gs,
                    id<MTLBuffer> xq, id<MTLBuffer> sx, const Q2Proj& pr, id<MTLBuffer> y, uint32_t M,
                    bool prefill_fp16 = false) {
@@ -429,6 +523,7 @@ static void enc_q2(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MTLBuff
                 [e setBuffer:sx offset:0 atIndex:2];
                 [e setBytes:qp length:sizeof(qp) atIndex:3];
                 [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                if (q35_slab_ok(ps, pr, M)) { enc_slab_gemm_path(e, ps, xq, sx, pr, y, M); return; }
                 Q35LinearParams lpi{M, pr.N, pr.K, ng};
                 [e setComputePipelineState:ps.q2_b243_int8_mpp];
                 [e setBuffer:xq offset:0 atIndex:0]; [e setBuffer:sx offset:0 atIndex:1];
@@ -490,6 +585,7 @@ static void enc_q2(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MTLBuff
             [e setBuffer:sx offset:0 atIndex:2];
             [e setBytes:qp length:sizeof(qp) atIndex:3];
             [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            if (q35_slab_ok(ps, pr, M)) { enc_slab_gemm_path(e, ps, xq, sx, pr, y, M); return; }
             Q35LinearParams lpi{M, pr.N, pr.K, ng};
             [e setComputePipelineState:ps.q2_int8_mpp];
             [e setBuffer:xq offset:0 atIndex:0]; [e setBuffer:sx offset:0 atIndex:1];
@@ -566,6 +662,7 @@ static void enc_q2(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MTLBuff
 static void enc_q2_preq(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MTLBuffer> xq, id<MTLBuffer> sx,
                         const Q2Proj& pr, id<MTLBuffer> y, uint32_t M) {
     const uint32_t ng = pr.K >> 7;
+    if (q35_slab_ok(ps, pr, M)) { enc_slab_gemm_path(e, ps, xq, sx, pr, y, M); return; }
     Q35LinearParams lpi{M, pr.N, pr.K, ng};
     if (pr.b243) {
         [e setComputePipelineState:ps.q2_b243_int8_mpp];
@@ -1967,6 +2064,9 @@ int main(int argc, char** argv) { @autoreleasepool {
                             ps.q2_quant = make_pso(dev, mlib, "q35_quantize_x_row_int8");
                             ps.q2_int8_mpp = make_pso(dev, mlib, "q35_int8row_mpp_bm64_bn128");
                             ps.q2_b243_int8_mpp = make_pso(dev, mlib, "q35_b243_int8row_mpp_bm64_bn128");
+                            ps.q2_slab_gemm = make_pso(dev, mlib, "q35_int8_slab_gemm_bm64_bn128");
+                            ps.q2_unpack1 = make_pso(dev, mlib, "q35_unpack1_slab");
+                            ps.q2_unpack2 = make_pso(dev, mlib, "q35_unpack2_slab");
                             ps.attn_prefill_mpp = make_pso(dev, mlib, "qwen35_attn_prefill_mpp");
                             ps.f16_dense_ab = make_pso(dev, mlib, "q35_f16_dense_ab_mpp");
                             mpp_ok = (ps.q2_mpp32 != nil);
@@ -1983,6 +2083,7 @@ int main(int argc, char** argv) { @autoreleasepool {
             } else {
                 ps.q2_mpp32 = ps.q2_mpp64 = ps.q2_mpp128 = ps.q2_mpp128_256 = nil;
                 ps.q2_mpp256_256 = ps.q2_mpp256 = ps.q2_quant = ps.q2_int8_mpp = nil;
+                ps.q2_b243_int8_mpp = ps.q2_slab_gemm = ps.q2_unpack1 = ps.q2_unpack2 = nil;
                 ps.attn_prefill_mpp = nil;
                 ps.f16_dense_ab = nil;
                 std::fprintf(stderr,
@@ -2125,6 +2226,24 @@ int main(int argc, char** argv) { @autoreleasepool {
         id<MTLBuffer> tg_v = mk(std::size_t(lm_mt_mult) * lm_tgs * 4);
         id<MTLBuffer> tg_i = mk(std::size_t(lm_mt_mult) * lm_tgs * 4);
         id<MTLBuffer> logits_m2 = (!mtp_path.empty() && temp > 0.0f) ? mk(std::size_t(2u) * V * 4) : nil;
+        // H1d: device int8 scratch for the per-N-slab unpack + device GEMM prefill path.
+        {
+            long cap_mb = 12;
+            long min_m = 1024;
+            const char* ec = std::getenv("BONSAI2_SLAB_CAP_MB");
+            const char* em = std::getenv("BONSAI2_SLAB_MIN_M");
+            const char* ed = std::getenv("BONSAI2_SLAB");
+            if (ec) cap_mb = std::max(1L, std::atol(ec));
+            if (em) min_m = std::max(8L, std::atol(em));
+            if (!ed || std::atoi(ed) != 0) {
+                g_slab.cap = uint32_t(cap_mb) * 1024u * 1024u;
+                g_slab.min_m = uint32_t(min_m);
+                const MTLResourceOptions ro = MTLResourceStorageModeShared | MTLResourceCPUCacheModeDefaultCache;
+                g_slab.b[0] = [dev newBufferWithLength:g_slab.cap options:ro];
+                g_slab.b[1] = nil;
+                g_slab.enabled = (ps.q2_slab_gemm != nil && g_slab.b[0] != nil);
+            }
+        }
         t_after_work = load_now_s();
         MtpHead mtp;
         if (!mtp_path.empty()) {
