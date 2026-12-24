@@ -1186,6 +1186,13 @@ kernel void gdn_recurrent_norm_q35(
 
     threadgroup float y_tg[128];
     threadgroup float sg_ss[8];
+    // W5: normalized q/k are identical for every warp/row-group in the TG (same head), so
+    // warp 0 normalizes q and warp 1 normalizes k into threadgroup memory; all warps then
+    // load their 8 float4 slices from TG instead of each of 8 warps redoing 8 global half4
+    // loads + norm reduction + 8 float4 scales (~95 warp-instr/warp/token saved). Arithmetic
+    // and 8-lane xor reduction order are identical to the per-warp version -> bit-identical q/k.
+    threadgroup float qk_tg[256];
+    threadgroup float4* qk_tg4 = reinterpret_cast<threadgroup float4*>(qk_tg);
 
     // 8-lane/row recurrence geometry + register-resident state: each warp is 4 row-groups of
     // 8 lanes; a lane owns 4 strided float4 chunks of dk=128 (float4 indices gl, 8+gl, 16+gl,
@@ -1206,24 +1213,32 @@ kernel void gdn_recurrent_norm_q35(
     }
     for (uint m = 0u; m < p.M; ++m) {
         device const half* row = qkv_conv + ulong(m) * conv_dim;
-        device const half4* qh = reinterpret_cast<device const half4*>(row + hk * 128u);
-        device const half4* kh = reinterpret_cast<device const half4*>(row + kd + hk * 128u);
-        const float4 q0 = float4(qh[gl]);
-        const float4 q1 = float4(qh[8u + gl]);
-        const float4 q2 = float4(qh[16u + gl]);
-        const float4 q3 = float4(qh[24u + gl]);
-        const float4 k0 = float4(kh[gl]);
-        const float4 k1 = float4(kh[8u + gl]);
-        const float4 k2 = float4(kh[16u + gl]);
-        const float4 k3 = float4(kh[24u + gl]);
-        float q_ss = dot(q0, q0) + dot(q1, q1) + dot(q2, q2) + dot(q3, q3);
-        float k_ss = dot(k0, k0) + dot(k1, k1) + dot(k2, k2) + dot(k3, k3);
-        q_ss += simd_shuffle_xor(q_ss, 4u); q_ss += simd_shuffle_xor(q_ss, 2u); q_ss += simd_shuffle_xor(q_ss, 1u);
-        k_ss += simd_shuffle_xor(k_ss, 4u); k_ss += simd_shuffle_xor(k_ss, 2u); k_ss += simd_shuffle_xor(k_ss, 1u);
-        const float qs = (inv_s * inv_s) * rsqrt(q_ss / 128.0f + rms_eps);
-        const float ks = inv_s * rsqrt(k_ss / 128.0f + rms_eps);
-        const float4 q0s = q0 * qs, q1s = q1 * qs, q2s = q2 * qs, q3s = q3 * qs;
-        const float4 k0s = k0 * ks, k1s = k1 * ks, k2s = k2 * ks, k3s = k3 * ks;
+        if (sgid < 2u) {
+            const bool isk = (sgid == 1u);
+            device const half4* h = reinterpret_cast<device const half4*>(row + (isk ? kd : 0u) + hk * 128u);
+            const float4 q0 = float4(h[gl]);
+            const float4 q1 = float4(h[8u + gl]);
+            const float4 q2 = float4(h[16u + gl]);
+            const float4 q3 = float4(h[24u + gl]);
+            float ss = dot(q0, q0) + dot(q1, q1) + dot(q2, q2) + dot(q3, q3);
+            ss += simd_shuffle_xor(ss, 4u); ss += simd_shuffle_xor(ss, 2u); ss += simd_shuffle_xor(ss, 1u);
+            const float s = isk ? (inv_s * rsqrt(ss / 128.0f + rms_eps))
+                                : ((inv_s * inv_s) * rsqrt(ss / 128.0f + rms_eps));
+            if (grp == 0u) {
+                threadgroup float4* dst = qk_tg4 + (isk ? 32u : 0u);
+                dst[gl] = q0 * s; dst[8u + gl] = q1 * s;
+                dst[16u + gl] = q2 * s; dst[24u + gl] = q3 * s;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float4 q0s = qk_tg4[gl];
+        const float4 q1s = qk_tg4[8u + gl];
+        const float4 q2s = qk_tg4[16u + gl];
+        const float4 q3s = qk_tg4[24u + gl];
+        const float4 k0s = qk_tg4[32u + gl];
+        const float4 k1s = qk_tg4[40u + gl];
+        const float4 k2s = qk_tg4[48u + gl];
+        const float4 k3s = qk_tg4[56u + gl];
 
         const float ax = float(a_buf[ulong(m) * p.nv + hv]) + dt_b;
         const float sp = (ax > 20.0f) ? ax : log(1.0f + exp(ax));
@@ -1285,6 +1300,173 @@ kernel void gdn_recurrent_norm_q35(
             so_r[16u + gl] = S2[it]; so_r[24u + gl] = S3[it];
         }
     }
+}
+
+// 9b. W5: row-split GDN recurrence for prefill (snap_mode == 0, M <= chunk). Two TGs per head
+// (64 dv rows each -> 32 state floats/thread, 96 TGs total), double-buffered qk/gb threadgroup
+// slots (one barrier/token), q/k normalized once by warp0/warp1, g/beta once by warp2, and a
+// two-phase k-then-q state loop that drops k slices before loading q slices (lower live regs).
+// Per-row recurrence math is unchanged -> each row's raw y is bit-identical to
+// gdn_recurrent_norm_q35; raw y (FP32) is written to rot_buf scratch and gdn_gate_norm_q35
+// applies the exact same RMSNormGated arithmetic afterwards.
+kernel void gdn_recurrent_split_q35(
+    device const half*     qkv_conv [[buffer(0)]],
+    device const half*     a_buf    [[buffer(1)]],
+    device const half*     b_buf    [[buffer(2)]],
+    device const float*    A_log    [[buffer(3)]],
+    device const float*    dt_bias  [[buffer(4)]],
+    device float*          y_out    [[buffer(5)]],
+    device float*          S_pool   [[buffer(6)]],
+    constant Q35GdnParams& p        [[buffer(7)]],
+    constant uint4&        s_out    [[buffer(8)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint hv = tgid.x >> 1, side = tgid.x & 1u;
+    if (hv >= p.nv || side > 1u || p.dk != 128u || p.dv != 128u) return;
+    const uint kd = p.nk * 128u;
+    const uint vd = p.nv * 128u;
+    const uint conv_dim = 2u * kd + vd;
+    const uint hk = hv / (p.nv / p.nk);
+    const float inv_s = rsqrt(128.0f);
+    const float rms_eps = 1e-6f * (inv_s * inv_s);
+    const float A_exp = exp(A_log[hv]);
+    const float dt_b  = dt_bias[hv];
+    const uint s_in = p.pad & 0xFFFFu;
+    const ulong slot_st4 = ulong(p.nv) * 128u * 32u;
+    const ulong hv_off4  = ulong(hv) * 128u * 32u;
+    device float4* pool4 = reinterpret_cast<device float4*>(S_pool);
+    device const float4* Si = pool4 + ulong(s_in) * slot_st4 + hv_off4;
+    threadgroup float qk_tg[2 * 256];
+    threadgroup float4* qk_tg4 = reinterpret_cast<threadgroup float4*>(qk_tg);
+    threadgroup float gb_tg[4];
+    const uint grp = lane >> 3;
+    const uint gl  = lane & 7u;
+    const uint row_base = side * 64u;
+    float4 S0[2], S1[2], S2[2], S3[2];
+    #pragma clang loop unroll(full)
+    for (uint it = 0u; it < 2u; ++it) {
+        const uint r = row_base + ((it * 8u) + sgid) * 4u + grp;
+        device const float4* si_r = Si + ulong(r) * 32u;
+        S0[it] = si_r[gl]; S1[it] = si_r[8u + gl];
+        S2[it] = si_r[16u + gl]; S3[it] = si_r[24u + gl];
+    }
+    uint buf = 0u;
+    for (uint m = 0u; m < p.M; ++m, buf ^= 1u) {
+        device const half* row = qkv_conv + ulong(m) * conv_dim;
+        threadgroup float4* qk_cur = qk_tg4 + (buf ? 64u : 0u);
+        if (sgid < 2u) {
+            const bool isk = (sgid == 1u);
+            device const half4* h = reinterpret_cast<device const half4*>(row + (isk ? kd : 0u) + hk * 128u);
+            const float4 q0 = float4(h[gl]);
+            const float4 q1 = float4(h[8u + gl]);
+            const float4 q2 = float4(h[16u + gl]);
+            const float4 q3 = float4(h[24u + gl]);
+            float ss = dot(q0, q0) + dot(q1, q1) + dot(q2, q2) + dot(q3, q3);
+            ss += simd_shuffle_xor(ss, 4u); ss += simd_shuffle_xor(ss, 2u); ss += simd_shuffle_xor(ss, 1u);
+            const float s = isk ? (inv_s * rsqrt(ss / 128.0f + rms_eps))
+                                : ((inv_s * inv_s) * rsqrt(ss / 128.0f + rms_eps));
+            if (grp == 0u) {
+                threadgroup float4* dst = qk_cur + (isk ? 32u : 0u);
+                dst[gl] = q0 * s; dst[8u + gl] = q1 * s;
+                dst[16u + gl] = q2 * s; dst[24u + gl] = q3 * s;
+            }
+        }
+        else if (sgid == 2u && lane == 0u) {
+            const float ax = float(a_buf[ulong(m) * p.nv + hv]) + dt_b;
+            const float sp = (ax > 20.0f) ? ax : log(1.0f + exp(ax));
+            gb_tg[buf * 2u + 0u] = exp(-A_exp * sp);
+            gb_tg[buf * 2u + 1u] = 1.0f / (1.0f + exp(-float(b_buf[ulong(m) * p.nv + hv])));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float4 k0s = qk_cur[32u + gl];
+        const float4 k1s = qk_cur[40u + gl];
+        const float4 k2s = qk_cur[48u + gl];
+        const float4 k3s = qk_cur[56u + gl];
+        const float g = gb_tg[buf * 2u + 0u];
+        const float beta = gb_tg[buf * 2u + 1u];
+        device const half* v_row = row + 2u * kd + hv * 128u;
+        #pragma clang loop unroll(full)
+        for (uint it = 0u; it < 2u; ++it) {
+            const uint r = row_base + ((it * 8u) + sgid) * 4u + grp;
+            float4 s0 = S0[it] * g;
+            float4 s1 = S1[it] * g;
+            float4 s2 = S2[it] * g;
+            float4 s3 = S3[it] * g;
+            float kv_mem = dot(s0, k0s) + dot(s1, k1s) + dot(s2, k2s) + dot(s3, k3s);
+            kv_mem += simd_shuffle_xor(kv_mem, 4u); kv_mem += simd_shuffle_xor(kv_mem, 2u); kv_mem += simd_shuffle_xor(kv_mem, 1u);
+            const float delta = (float(v_row[r]) - kv_mem) * beta;
+            S0[it] = fma(k0s, delta, s0); S1[it] = fma(k1s, delta, s1);
+            S2[it] = fma(k2s, delta, s2); S3[it] = fma(k3s, delta, s3);
+        }
+        const float4 q0s = qk_cur[gl];
+        const float4 q1s = qk_cur[8u + gl];
+        const float4 q2s = qk_cur[16u + gl];
+        const float4 q3s = qk_cur[24u + gl];
+        #pragma clang loop unroll(full)
+        for (uint it = 0u; it < 2u; ++it) {
+            const uint r = row_base + ((it * 8u) + sgid) * 4u + grp;
+            float yr = dot(S0[it], q0s) + dot(S1[it], q1s) + dot(S2[it], q2s) + dot(S3[it], q3s);
+            yr += simd_shuffle_xor(yr, 4u); yr += simd_shuffle_xor(yr, 2u); yr += simd_shuffle_xor(yr, 1u);
+            if (gl == 0u) y_out[ulong(m) * vd + ulong(hv) * 128u + r] = yr;
+        }
+    }
+    device float4* So = pool4 + ulong(s_out[0]) * slot_st4 + hv_off4;
+    #pragma clang loop unroll(full)
+    for (uint it = 0u; it < 2u; ++it) {
+        const uint r = row_base + ((it * 8u) + sgid) * 4u + grp;
+        device float4* so_r = So + ulong(r) * 32u;
+        so_r[gl] = S0[it]; so_r[8u + gl] = S1[it];
+        so_r[16u + gl] = S2[it]; so_r[24u + gl] = S3[it];
+    }
+}
+
+// 9c. W5: GDN RMSNormGated epilogue for row-split recurrence. grid = (nv, M), tg = (128,1,1).
+// Reads FP32 raw y, z_buf, norm_w; reproduces the baseline sumsq reduction tree order
+// (row-group it 0..3 accumulation, (v0+v1)+(v2+v3) per SG, (s0+s1)+(s2+s3) across SGs).
+kernel void gdn_gate_norm_q35(
+    device const float*    y_in    [[buffer(0)]], // [M, nv*dv]
+    device const half*     z_buf   [[buffer(1)]], // [M, nv*dv]
+    device const half*     norm_w  [[buffer(2)]], // [dv]
+    device half*           out     [[buffer(3)]], // [M, nv*dv]
+    constant Q35GdnParams& p       [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint hv = tgid.x, m = tgid.y;
+    if (hv >= p.nv || m >= p.M || p.dv != 128u) return;
+    const uint vd = p.nv * 128u;
+    const ulong off = ulong(m) * vd + ulong(hv) * 128u;
+    threadgroup float y_tg[128];
+    threadgroup float y_ss[1];
+    const float yv = y_in[off + tid];
+    y_tg[tid] = yv;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32u) {
+        const uint sj = tid >> 2;
+        const uint grp = tid & 3u;
+        float v = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint it = 0u; it < 4u; ++it) {
+            const uint r = ((it * 8u) + sj) * 4u + grp;
+            const float yr = y_tg[r];
+            v += yr * yr;
+        }
+        v += simd_shuffle_xor(v, 1u);
+        v += simd_shuffle_xor(v, 2u);
+        v += simd_shuffle_xor(v, 16u);
+        v += simd_shuffle_xor(v, 4u);
+        v += simd_shuffle_xor(v, 8u);
+        if (tid == 0u) y_ss[0] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float y_ir = rsqrt(y_ss[0] / 128.0f + p.eps);
+    const float yv2 = yv * y_ir * float(norm_w[tid]);
+    const float zv = float(z_buf[off + tid]);
+    out[off + tid] = half(yv2 * (zv / (1.0f + exp(-zv))));
 }
 
 // 10. Qwen3.5 Gated Full Attention (hd=256, q_proj=[nh, 2*256] -> (Q, gate), partial RoPE=64)
