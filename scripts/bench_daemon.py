@@ -99,7 +99,45 @@ SUITES = {
         "primary": "gpu_tok_s",
         "secondary": "wall_tok_s",
     },
+    "bonsai2_pp8192": {
+        "kind": "bonsai",
+        "primary": "prefill_tok_s",
+        "secondary": "gpu_tok_s",
+    },
+    "bonsai2_pos8192_base": {
+        "kind": "bonsai",
+        "primary": "gpu_tok_s",
+        "secondary": "wall_tok_s",
+    },
+    "bonsai2_pos8192_mtp": {
+        "kind": "bonsai",
+        "primary": "gpu_tok_s",
+        "secondary": "wall_tok_s",
+    },
+    "ternary_8b_base": {
+        "kind": "ternary",
+        "primary": "gpu_tok_s",
+        "secondary": "wall_tok_s",
+    },
+    "ternary_8b_specdec_k2": {
+        "kind": "ternary",
+        "primary": "gpu_tok_s",
+        "secondary": "wall_tok_s",
+    },
+    "ternary_8b_specdec_k3": {
+        "kind": "ternary",
+        "primary": "gpu_tok_s",
+        "secondary": "wall_tok_s",
+    },
+    "ternary_8b_specdec_k4": {
+        "kind": "ternary",
+        "primary": "gpu_tok_s",
+        "secondary": "wall_tok_s",
+    },
 }
+
+MODEL_8B = "models/ternary-bonsai-8b.loct"
+MODEL_17B = "models/ternary-bonsai-1.7b.loct"
 
 
 def now_iso() -> str:
@@ -141,6 +179,21 @@ def suite_args(suite: str) -> list[str]:
     if suite == "bonsai2_pos4096_mtp":
         return ["--model", MODEL_27B, "--mtp", MTP_27B, "--draft-k", "0",
                 "--prompt-ids", prompt_csv(4096), "--max-new", "32", "--max-seq", "6144"]
+    if suite == "bonsai2_pp8192":
+        return ["--model", MODEL_27B, "--prompt-ids", prompt_csv(8192),
+                "--max-new", "8", "--max-seq", "12288"]
+    if suite == "bonsai2_pos8192_base":
+        return ["--model", MODEL_27B, "--prompt-ids", prompt_csv(8192),
+                "--max-new", "32", "--max-seq", "12288"]
+    if suite == "bonsai2_pos8192_mtp":
+        return ["--model", MODEL_27B, "--mtp", MTP_27B, "--draft-k", "0",
+                "--prompt-ids", prompt_csv(8192), "--max-new", "32", "--max-seq", "12288"]
+    if suite == "ternary_8b_base":
+        return ["--model", MODEL_8B, "--max-new", "64", "--max-seq", "1024"]
+    if suite in ("ternary_8b_specdec_k2", "ternary_8b_specdec_k3", "ternary_8b_specdec_k4"):
+        k = suite.rsplit("k", 1)[1]
+        return ["--model", MODEL_8B, "--draft-model", MODEL_17B, "--spec-k", k,
+                "--max-new", "64", "--max-seq", "1024"]
     raise ValueError(f"Unknown suite: {suite}")
 
 
@@ -350,6 +403,7 @@ class BenchDaemon:
                 "pairs": pairs,
                 "unit_gates": bool(payload.get("unit_gates", False)),
                 "validate": bool(payload.get("validate", False)),
+                "primary_metric": str(payload.get("primary_metric") or "").strip(),
                 "submitted_at": now_iso(),
                 "result": None,
                 "error": "",
@@ -452,6 +506,14 @@ class BenchDaemon:
         spec = SUITES[suite]
         primary = spec["primary"]
         secondary = spec["secondary"]
+        override = str(job.get("primary_metric") or "").strip()
+        if override:
+            if override == secondary:
+                primary, secondary = secondary, primary
+            else:
+                primary = override
+                if secondary == primary:
+                    secondary = spec["primary"]
 
         with self.lock:
             cached = self.parity_cache.get(suite)

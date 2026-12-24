@@ -49,6 +49,8 @@ def main() -> int:
     ap.add_argument("--unit-gates", action="store_true")
     ap.add_argument("--validate", action="store_true")
     ap.add_argument("--worktree", default="")
+    ap.add_argument("--primary-metric", default="",
+                    help="optional primary metric override (e.g. wall_tok_s)")
     ap.add_argument("--url", default="http://127.0.0.1:8765")
     ap.add_argument("--timeout", type=float, default=1800.0)
     ap.add_argument("--poll", type=float, default=1.0)
@@ -63,6 +65,7 @@ def main() -> int:
         "unit_gates": args.unit_gates,
         "validate": args.validate,
         "worktree": args.worktree or default_worktree(),
+        "primary_metric": args.primary_metric,
     }
     try:
         sub = http_json("POST", base_url + "/submit", payload)
