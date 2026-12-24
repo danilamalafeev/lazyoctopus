@@ -1348,8 +1348,16 @@ int main(int argc, char** argv) { @autoreleasepool {
             }
             std::vector<uint32_t> snap_prompt;
             bool snap_valid = false;
+            // T25 (c): pending async GPU snapshot copy (prompt-state blit committed
+            // right after prefill, before decode mutates the active GDN slot). Host
+            // reads of snaps (restore_snapshot) must join it first.
+            id<MTLCommandBuffer> snap_cb = nil;
+            auto wait_snap = [&]() {
+                if (snap_cb) { [snap_cb waitUntilCompleted]; snap_cb = nil; }
+            };
 
             auto reset_gdn_state = [&]() {
+                wait_snap();  // host memset of GDN slots must not race a pending snapshot blit
                 for (auto& ly : layers) {
                     if (!ly.is_linear) continue;
                     ly.cur_slot = 0u;
@@ -1358,6 +1366,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                 }
             };
             auto restore_snapshot = [&](uint32_t len) {
+                wait_snap();
                 for (uint32_t i = 0; i < hdr.num_layers; ++i) {
                     auto& ly = layers[i];
                     auto& sn = snaps[i];
@@ -1372,20 +1381,39 @@ int main(int argc, char** argv) { @autoreleasepool {
                     }
                 }
             };
+            // T25 (c): non-blocking snapshot. Copies the exact same byte ranges as the
+            // former host memcpy (~187 MB: 48 GDN conv+SSM slots + 16 FullAttn KV rows
+            // 0..P-1) with a GPU blit command buffer committed immediately after the
+            // prefill CB and BEFORE any decode CB (same FIFO queue => pre-decode GDN/KV
+            // state, no race with decode mutation). The host returns without waiting so
+            // SSE headers/role/first token are not stalled by ~187 MB of memcpy; the
+            // copy is joined before any host read of snaps (restore_snapshot).
             auto save_snapshot = [&](const std::vector<uint32_t>& pids) {
+                wait_snap();
                 const uint32_t len = uint32_t(pids.size());
-                for (uint32_t i = 0; i < hdr.num_layers; ++i) {
-                    auto& ly = layers[i];
-                    auto& sn = snaps[i];
-                    if (ly.is_linear) {
-                        ly.cur_slot = 0u;
-                        std::memcpy(sn.conv.contents, ly.conv_pool.contents, conv_slot_bytes);
-                        std::memcpy(sn.ssm.contents, ly.ssm_pool.contents, ssm_slot_bytes);
-                    } else {
-                        const std::size_t kv_bytes = std::size_t(len) * hdr.nkv * hdr.hd * 2u;
-                        std::memcpy(sn.k.contents, ly.k_cache.contents, kv_bytes);
-                        std::memcpy(sn.v.contents, ly.v_cache.contents, kv_bytes);
+                @autoreleasepool {
+                    id<MTLCommandBuffer> cb = [q commandBuffer];
+                    id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+                    for (uint32_t i = 0; i < hdr.num_layers; ++i) {
+                        auto& ly = layers[i];
+                        auto& sn = snaps[i];
+                        if (ly.is_linear) {
+                            ly.cur_slot = 0u;
+                            [be copyFromBuffer:ly.conv_pool sourceOffset:0 toBuffer:sn.conv
+                                destinationOffset:0 size:conv_slot_bytes];
+                            [be copyFromBuffer:ly.ssm_pool sourceOffset:0 toBuffer:sn.ssm
+                                destinationOffset:0 size:ssm_slot_bytes];
+                        } else {
+                            const std::size_t kv_bytes = std::size_t(len) * hdr.nkv * hdr.hd * 2u;
+                            [be copyFromBuffer:ly.k_cache sourceOffset:0 toBuffer:sn.k
+                                destinationOffset:0 size:kv_bytes];
+                            [be copyFromBuffer:ly.v_cache sourceOffset:0 toBuffer:sn.v
+                                destinationOffset:0 size:kv_bytes];
+                        }
                     }
+                    [be endEncoding];
+                    [cb commit];
+                    snap_cb = cb;
                 }
                 snap_prompt = pids;
                 snap_valid = true;
@@ -1777,6 +1805,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                 }
                 ::close(cfd);
             }
+            wait_snap();
             ::close(srv);
             return 0;
         }
