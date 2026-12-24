@@ -1179,7 +1179,16 @@ int main(int argc, char** argv) {
         }
         const MetalBuffer& lm_f16_ref = (hdr.tie_word_embeddings == 0 && eff_lm_mode == 0) ? lm_f16_buf : embed_buf;
 
-        const PrefillLayout pl = ctx.has_mpp_tensor_ops() ? PrefillLayout::W4A8Mpp : PrefillLayout::TwoBit;
+        const bool mpp_ok = ctx.has_mpp_tensor_ops();
+        if (mpp_ok) {
+            std::fprintf(stderr, "Metal 4.x MPP prefill ENABLED on '%s' (kernels_mpp.metal)\n", ctx.device_name().c_str());
+        } else {
+            std::fprintf(stderr,
+                "Warning: Metal 4.x MPP prefill unavailable on '%s'; falling back to Metal 3.1 2-bit prefill "
+                "(requires macOS 26+ [Metal 4.1 on macOS 27+] and an Apple M5-family GPU).\n",
+                ctx.device_name().c_str());
+        }
+        const PrefillLayout pl = mpp_ok ? PrefillLayout::W4A8Mpp : PrefillLayout::TwoBit;
         std::vector<std::unique_ptr<TernaryTransformerBlock>> layers;
         std::vector<MetalBuffer> k_caches, v_caches;
         layers.reserve(hdr.num_layers);

@@ -53,6 +53,8 @@ else()
     set(TERNARY_HAS_OFFLINE_METALLIB 0)
 endif()
 
+message(STATUS "Metal 4.x MPP shaders (kernels_mpp.metal, qwen35_mpp.metal) compile at runtime and require macOS 26+ (Metal 4.1 on macOS 27+) and an Apple M5-family GPU; otherwise Metal 3.1 fallback is used")
+
 add_library(ternary_metal STATIC
     src/packer.cpp
     src/dual_linear.mm
