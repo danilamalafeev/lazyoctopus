@@ -5,8 +5,9 @@ __pycache__/
 *.air
 *.metallib
 *.loct
-models/
-.bench_base/
-.worktrees/
-.research/
+models
+.bench_base
+.worktrees
+.research
+logs/
 /tmp/probe_*
