@@ -29,7 +29,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.0-stage8"
+VERSION = "1.1-stage9"
 BINARIES = ("bonsai2_llm", "ternary_llm", "ternary_bench", "ternary_block_bench")
 MODEL_27B = "models/bonsai-2.5-27b.bq35"
 MTP_27B = "models/bonsai-2.5-27b-mtp.bm2"
@@ -79,6 +79,21 @@ SUITES = {
         "primary": "gpu_tok_s",
         "secondary": "wall_tok_s",
     },
+    "bonsai2_pp4096": {
+        "kind": "bonsai",
+        "primary": "prefill_tok_s",
+        "secondary": "gpu_tok_s",
+    },
+    "bonsai2_pp300_parity": {
+        "kind": "bonsai",
+        "primary": "prefill_tok_s",
+        "secondary": "gpu_tok_s",
+    },
+    "bonsai2_long_mtp": {
+        "kind": "bonsai",
+        "primary": "gpu_tok_s",
+        "secondary": "wall_tok_s",
+    },
 }
 
 
@@ -109,6 +124,15 @@ def suite_args(suite: str) -> list[str]:
     if suite == "bonsai2_long_decode":
         return ["--model", MODEL_27B, "--prompt-ids", prompt_csv(1024),
                 "--max-new", "32", "--max-seq", "2048"]
+    if suite == "bonsai2_pp4096":
+        return ["--model", MODEL_27B, "--prompt-ids", prompt_csv(4096),
+                "--max-new", "8", "--max-seq", "6144"]
+    if suite == "bonsai2_pp300_parity":
+        return ["--model", MODEL_27B, "--prompt-ids", prompt_csv(300),
+                "--max-new", "8", "--max-seq", "1024"]
+    if suite == "bonsai2_long_mtp":
+        return ["--model", MODEL_27B, "--mtp", MTP_27B, "--draft-k", "0",
+                "--prompt-ids", prompt_csv(2048), "--max-new", "32", "--max-seq", "4096"]
     raise ValueError(f"Unknown suite: {suite}")
 
 

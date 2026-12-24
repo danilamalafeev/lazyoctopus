@@ -17,7 +17,8 @@
   - MCP `bench_manager` (`python3 scripts/bench_mcp.py`) or CLI `python3 scripts/bench_submit.py`.
   - Daemon: `python3 scripts/bench_daemon.py --cooldown 3.0` on `127.0.0.1:8765`.
   - Suites: `unit_gates`, `bonsai2_short_mtp`, `bonsai2_m4_mtp`, `bonsai2_pp512`, `bonsai2_pp2048`,
-    `bonsai2_long_decode`. The daemon runs shader validation on `.metal` changes, exact parity gate,
+    `bonsai2_long_decode`, `bonsai2_pp4096`, `bonsai2_pp300_parity`, `bonsai2_long_mtp`. The daemon runs
+    shader validation on `.metal` changes, exact parity gate,
     interleaved A/B medians, thermal drift, and returns `KEEP` only at speedup ≥ `1.02` with parity.
 - Build only with `./scripts/quiet_build.sh` (prints `BUILD_OK (Xs)` or first error lines). Keep context clean.
 - Log every hypothesis with `log_experiment` (`POST /experiment/log`) → `.research/experiments/exp_NNN_<slug>.md`.

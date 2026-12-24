@@ -39,7 +39,8 @@ TOOLS = [
             "properties": {
                 "suite": {"type": "string", "enum": [
                     "unit_gates", "bonsai2_short_mtp", "bonsai2_m4_mtp",
-                    "bonsai2_pp512", "bonsai2_pp2048", "bonsai2_long_decode"]},
+                    "bonsai2_pp512", "bonsai2_pp2048", "bonsai2_long_decode",
+                    "bonsai2_pp4096", "bonsai2_pp300_parity", "bonsai2_long_mtp"]},
                 "note": {"type": "string"},
                 "agent": {"type": "string"},
                 "pairs": {"type": "integer", "minimum": 0, "default": 3},
