@@ -1139,7 +1139,7 @@ int main(int argc, char** argv) { @autoreleasepool {
             @autoreleasepool {
                 id<MTLCommandBuffer> cb = [q commandBuffer];
                 id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
-                enc_mtp_forward(e, mtp, ps.embed, ps.cat2, ps.q4, ps.q4_m2, ps.full_attn, ps.swiglu,
+                enc_mtp_forward(e, mtp, ps.embed, ps.cat2, ps.q4, ps.q4_m2, ps.full_attn, ps.swiglu, ps.attn_kv, ps.fused_add_rms,
                     emb.w, emb.s, emb_signs, V, hdr.had_block, hdr.rotary_dim, hdr.eps, hdr.rope_theta,
                     gs_buf, M, mtp.mtp_pos,
                     [&](id<MTLComputeCommandEncoder> en, id<MTLBuffer> x, id<MTLBuffer> sg, id<MTLBuffer> o, id<MTLBuffer> gs, uint32_t m, uint32_t d, uint32_t b, uint32_t inv) {
