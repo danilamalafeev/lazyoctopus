@@ -143,7 +143,7 @@ static uint32_t sample_residual(const ProbDist& p, const ProbDist& q, std::mt199
 struct Q35Psos {
     id<MTLComputePipelineState> fwht, rms, fused_add_rms, dense_mv, swiglu, embed, q2_m1, q2_m2, q2_m3, q2_m4;
     id<MTLComputePipelineState> lm, lm_arg, arg_red, lm_top2, top2_red, lm2, lm3, lm4, arg_red_mt, q4, q4_m2, cat2;
-    id<MTLComputePipelineState> gdn_conv, gdn_rec, full_attn, attn_kv, attn_prefill;
+    id<MTLComputePipelineState> gdn_conv, gdn_rec, full_attn, attn_kv, attn_prefill, attn_prefill16;
     id<MTLComputePipelineState> attn_prep, split_stage1, split_reduce;
     id<MTLComputePipelineState> q2_mpp32, q2_mpp64, q2_mpp128, q2_mpp128_256, q2_mpp256_256, q2_mpp256;
 };
@@ -254,13 +254,15 @@ static void enc_q35_attn(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, cons
         [e setBuffer:ly.k_norm offset:0 atIndex:3];
         [e setBytes:&ap length:sizeof(ap) atIndex:4];
         [e dispatchThreadgroups:MTLSizeMake(hdr.nkv, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        [e setComputePipelineState:ps.attn_prefill];
+        const bool use_bq16 = (hdr.hd == 256u && hdr.rotary_dim == 64u && ps.attn_prefill16 != nil);
+        [e setComputePipelineState:use_bq16 ? ps.attn_prefill16 : ps.attn_prefill];
         [e setBuffer:qkv offset:0 atIndex:0];
         [e setBuffer:ly.k_cache offset:0 atIndex:1]; [e setBuffer:ly.v_cache offset:0 atIndex:2];
         [e setBuffer:attn_out offset:0 atIndex:3];
         [e setBuffer:ly.q_norm offset:0 atIndex:4]; [e setBuffer:ly.k_norm offset:0 atIndex:5];
         [e setBytes:&ap length:sizeof(ap) atIndex:6];
-        [e dispatchThreadgroups:MTLSizeMake(hdr.nh, (M + 3u) / 4u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        const uint32_t bq = use_bq16 ? 8u : 4u;
+        [e dispatchThreadgroups:MTLSizeMake(hdr.nh, (M + bq - 1u) / bq, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         return;
     }
     if (M == 1u && hdr.hd == 256u && hdr.nkv > 0u && pos >= 256u) {
@@ -795,6 +797,7 @@ int main(int argc, char** argv) { @autoreleasepool {
             make_pso(dev, lib, "gdn_conv_silu_q35"), make_pso(dev, lib, "gdn_recurrent_norm_q35"),
             make_pso(dev, lib, "qwen35_full_attn"),
             make_pso(dev, lib, "qwen35_attn_kv_prolog"), make_pso(dev, lib, "qwen35_full_attn_prefill"),
+            make_pso(dev, lib, "qwen35_full_attn_prefill_tiled"),
             make_pso(dev, lib, "qwen35_attn_prep_m1"),
             make_pso(dev, lib, "qwen35_split_kv_stage1"),
             make_pso(dev, lib, "qwen35_split_kv_reduce"),

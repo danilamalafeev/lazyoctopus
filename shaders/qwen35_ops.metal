@@ -911,6 +911,178 @@ kernel void qwen35_full_attn_prefill(
 }
 #undef Q35_PREFILL_BQ
 
+// 10c. Tiled causal prefill BQ=8 / BK=8, HALF-WARP 16-lane-per-query mapping
+//      (hd=256, rotary_dim=64): 4 warps; each warp splits into two 16-lane halves,
+//      each half owns one query (16 dims/lane = 4 float4). 16-lane xor reductions cut
+//      score-reduction cost (4 shuffle+add vs 10 for full-warp simd_sum) and both
+//      queries' softmax run in parallel across the two halves. K/V 8-row tiles (8 KB)
+//      staged in TG and shared by all 8 queries; block online softmax (1 rescale per 8 keys).
+//      grid = (nh, ceil(M/8), 1), tg = (128, 1, 1).
+#define Q35_PFBQ 8u
+#define Q35_PFBK 8u
+static inline float q35_hsum16(float v) {
+    v += simd_shuffle_xor(v, 8u);
+    v += simd_shuffle_xor(v, 4u);
+    v += simd_shuffle_xor(v, 2u);
+    v += simd_shuffle_xor(v, 1u);
+    return v;
+}
+kernel void qwen35_full_attn_prefill_tiled(
+    device const half*     QKV     [[buffer(0)]],
+    device const half*     K_cache [[buffer(1)]],
+    device const half*     V_cache [[buffer(2)]],
+    device half*           O       [[buffer(3)]],
+    device const half*     q_norm  [[buffer(4)]],
+    device const half*     k_norm  [[buffer(5)]],
+    constant Q35AttnParams& p      [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]]
+) {
+    const uint h = tgid.x, m0 = tgid.y * Q35_PFBQ;
+    if (h >= p.nh || m0 >= p.M || p.hd != 256u || p.rotary_dim != 64u) return;
+    const uint hd = 256u, rdim = 64u;
+    const uint q_tot = p.nh * 512u, kv_dim = p.nkv * 256u, qkv_stride = q_tot + 2u * kv_dim;
+    const uint kv_group = p.nh / p.nkv, kv_h = h / kv_group;
+    const float scale_log2e = p.scale * 1.4426950408889634f;
+    const uint jn = min(Q35_PFBQ, p.M - m0);
+    const uint half_id = lane >> 4;
+    const uint ll = lane & 15u;
+    const uint j = sgid * 2u + half_id;
+    const bool jvalid = (j < jn);
+    const uint mrow = m0 + (jvalid ? j : 0u);
+
+    threadgroup half k_tg[Q35_PFBK * 256u];
+    threadgroup half v_tg[Q35_PFBK * 256u];
+    threadgroup half4* k4tg = reinterpret_cast<threadgroup half4*>(k_tg);
+    threadgroup half4* v4tg = reinterpret_cast<threadgroup half4*>(v_tg);
+
+    // Phase 1: Q RMSNorm + partial RoPE (all lanes execute reductions uniformly).
+    device const half4* qn4 = reinterpret_cast<device const half4*>(q_norm);
+    const float4 qw0 = float4(qn4[ll * 4u + 0u]), qw1 = float4(qn4[ll * 4u + 1u]);
+    const float4 qw2 = float4(qn4[ll * 4u + 2u]), qw3 = float4(qn4[ll * 4u + 3u]);
+    device const half4* qs4 = reinterpret_cast<device const half4*>(QKV + ulong(mrow) * qkv_stride + h * 512u);
+    float4 x0 = float4(qs4[ll * 4u + 0u]), x1 = float4(qs4[ll * 4u + 1u]);
+    float4 x2 = float4(qs4[ll * 4u + 2u]), x3 = float4(qs4[ll * 4u + 3u]);
+    const float qss = q35_hsum16(dot(x0, x0) + dot(x1, x1) + dot(x2, x2) + dot(x3, x3));
+    const float q_ir = rsqrt(qss / 256.0f + p.eps);
+    x0 *= q_ir * qw0; x1 *= q_ir * qw1; x2 *= q_ir * qw2; x3 *= q_ir * qw3;
+    // RoPE partner = lane xor 2 (ll ^ 2: dims 0..15 <-> 32..47, 16..31 <-> 48..63).
+    float4 xp0 = float4(simd_shuffle_xor(x0.x, 2u), simd_shuffle_xor(x0.y, 2u), simd_shuffle_xor(x0.z, 2u), simd_shuffle_xor(x0.w, 2u));
+    float4 xp1 = float4(simd_shuffle_xor(x1.x, 2u), simd_shuffle_xor(x1.y, 2u), simd_shuffle_xor(x1.z, 2u), simd_shuffle_xor(x1.w, 2u));
+    float4 xp2 = float4(simd_shuffle_xor(x2.x, 2u), simd_shuffle_xor(x2.y, 2u), simd_shuffle_xor(x2.z, 2u), simd_shuffle_xor(x2.w, 2u));
+    float4 xp3 = float4(simd_shuffle_xor(x3.x, 2u), simd_shuffle_xor(x3.y, 2u), simd_shuffle_xor(x3.z, 2u), simd_shuffle_xor(x3.w, 2u));
+    if (ll < 4u) {
+        const uint ibase = (ll & 1u) * 16u;
+        const float freq = float(p.pos + mrow);
+        float cc[16], ss[16];
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < 16u; ++r) {
+            const float th = pow(p.theta, -float((ibase + r) * 2u) / float(rdim));
+            ss[r] = sincos(freq * th, cc[r]);
+        }
+        float4
+            a0 = x0, a1 = x1, a2 = x2, a3 = x3;
+        if (ll < 2u) {
+            a0 = float4(x0.x*cc[0]-xp0.x*ss[0], x0.y*cc[1]-xp0.y*ss[1], x0.z*cc[2]-xp0.z*ss[2], x0.w*cc[3]-xp0.w*ss[3]);
+            a1 = float4(x1.x*cc[4]-xp1.x*ss[4], x1.y*cc[5]-xp1.y*ss[5], x1.z*cc[6]-xp1.z*ss[6], x1.w*cc[7]-xp1.w*ss[7]);
+            a2 = float4(x2.x*cc[8]-xp2.x*ss[8], x2.y*cc[9]-xp2.y*ss[9], x2.z*cc[10]-xp2.z*ss[10], x2.w*cc[11]-xp2.w*ss[11]);
+            a3 = float4(x3.x*cc[12]-xp3.x*ss[12], x3.y*cc[13]-xp3.y*ss[13], x3.z*cc[14]-xp3.z*ss[14], x3.w*cc[15]-xp3.w*ss[15]);
+        } else {
+            a0 = float4(xp0.x*ss[0]+x0.x*cc[0], xp0.y*ss[1]+x0.y*cc[1], xp0.z*ss[2]+x0.z*cc[2], xp0.w*ss[3]+x0.w*cc[3]);
+            a1 = float4(xp1.x*ss[4]+x1.x*cc[4], xp1.y*ss[5]+x1.y*cc[5], xp1.z*ss[6]+x1.z*cc[6], xp1.w*ss[7]+x1.w*cc[7]);
+            a2 = float4(xp2.x*ss[8]+x2.x*cc[8], xp2.y*ss[9]+x2.y*cc[9], xp2.z*ss[10]+x2.z*cc[10], xp2.w*ss[11]+x2.w*cc[11]);
+            a3 = float4(xp3.x*ss[12]+x3.x*cc[12], xp3.y*ss[13]+x3.y*cc[13], xp3.z*ss[14]+x3.z*cc[14], xp3.w*ss[15]+x3.w*cc[15]);
+        }
+        x0 = a0; x1 = a1; x2 = a2; x3 = a3;
+    }
+    const float4 qx0 = x0 * scale_log2e, qx1 = x1 * scale_log2e;
+    const float4 qx2 = x2 * scale_log2e, qx3 = x3 * scale_log2e;
+    float4 a0 = float4(0.0f), a1 = float4(0.0f), a2 = float4(0.0f), a3 = float4(0.0f);
+    float mi = -INFINITY, li = 0.0f;
+
+    const uint t_end_tg = min(p.pos + m0 + jn, p.max_seq);
+    const uint n_tiles = (t_end_tg + Q35_PFBK - 1u) / Q35_PFBK;
+    device const half* kb_base = K_cache + ulong(kv_h) * hd;
+    device const half* vb_base = V_cache + ulong(kv_h) * hd;
+    for (uint ti = 0u; ti < n_tiles; ++ti) {
+        const uint tb = ti * Q35_PFBK;
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < 4u; ++r) {
+            const uint idx = tid + r * 128u;
+            const uint tr = idx >> 6;
+            const uint c = idx & 63u;
+            const uint t = tb + tr;
+            half4 kv = half4(0.0h), vv = half4(0.0h);
+            if (t < t_end_tg) {
+                kv = reinterpret_cast<device const half4*>(kb_base + ulong(t) * kv_dim)[c];
+                vv = reinterpret_cast<device const half4*>(vb_base + ulong(t) * kv_dim)[c];
+            }
+            k4tg[idx] = kv;
+            v4tg[idx] = vv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float sc[Q35_PFBK];
+        #pragma clang loop unroll(full)
+        for (uint k = 0u; k < Q35_PFBK; ++k) {
+            const float4 kf0 = float4(k4tg[(k * 64u) + ll * 4u + 0u]);
+            const float4 kf1 = float4(k4tg[(k * 64u) + ll * 4u + 1u]);
+            const float4 kf2 = float4(k4tg[(k * 64u) + ll * 4u + 2u]);
+            const float4 kf3 = float4(k4tg[(k * 64u) + ll * 4u + 3u]);
+            const float ds = q35_hsum16(dot(qx0, kf0) + dot(qx1, kf1) + dot(qx2, kf2) + dot(qx3, kf3));
+            const uint t = tb + k;
+            const bool valid = jvalid && (t < t_end_tg) && (t <= p.pos + mrow);
+            sc[k] = valid ? ds : -INFINITY;
+        }
+        float mx = -INFINITY;
+        #pragma clang loop unroll(full)
+        for (uint k = 0u; k < Q35_PFBK; ++k) mx = max(mx, sc[k]);
+        if (jvalid && mx > -INFINITY) {
+            const float nm = max(mi, mx);
+            const float al = (li == 0.0f) ? 0.0f : exp2(mi - nm);
+            a0 *= al; a1 *= al; a2 *= al; a3 *= al; li *= al;
+            float lsum = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint k = 0u; k < Q35_PFBK; ++k) {
+                const float pv = (sc[k] == -INFINITY) ? 0.0f : exp2(sc[k] - nm);
+                lsum += pv;
+                sc[k] = pv;
+            }
+            li += lsum;
+            mi = nm;
+        } else {
+            #pragma clang loop unroll(full)
+            for (uint k = 0u; k < Q35_PFBK; ++k) sc[k] = 0.0f;
+        }
+        #pragma clang loop unroll(full)
+        for (uint k = 0u; k < Q35_PFBK; ++k) {
+            const float pv = sc[k];
+            const float4 vf0 = float4(v4tg[(k * 64u) + ll * 4u + 0u]);
+            const float4 vf1 = float4(v4tg[(k * 64u) + ll * 4u + 1u]);
+            const float4 vf2 = float4(v4tg[(k * 64u) + ll * 4u + 2u]);
+            const float4 vf3 = float4(v4tg[(k * 64u) + ll * 4u + 3u]);
+            a0 = fma(pv, vf0, a0); a1 = fma(pv, vf1, a1);
+            a2 = fma(pv, vf2, a2); a3 = fma(pv, vf3, a3);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (jvalid) {
+        const float il = (li > 0.0f) ? (1.0f / li) : 0.0f;
+        device const half4* gs4 = reinterpret_cast<device const half4*>(QKV + ulong(mrow) * qkv_stride + h * 512u + 256u);
+        device half4* oh4 = reinterpret_cast<device half4*>(O + ulong(mrow) * (p.nh * hd) + ulong(h) * hd);
+        const float4 g0 = float4(gs4[ll * 4u + 0u]), g1 = float4(gs4[ll * 4u + 1u]);
+        const float4 g2 = float4(gs4[ll * 4u + 2u]), g3 = float4(gs4[ll * 4u + 3u]);
+        oh4[ll * 4u + 0u] = half4((a0 * il) / (1.0f + exp(-g0)));
+        oh4[ll * 4u + 1u] = half4((a1 * il) / (1.0f + exp(-g1)));
+        oh4[ll * 4u + 2u] = half4((a2 * il) / (1.0f + exp(-g2)));
+        oh4[ll * 4u + 3u] = half4((a3 * il) / (1.0f + exp(-g3)));
+    }
+}
+#undef Q35_PFBQ
+#undef Q35_PFBK
+
 kernel void argmax_reduce_q35(
     device const float* tg_vals [[buffer(0)]], device const uint* tg_idxs [[buffer(1)]],
     device uint* out_tok [[buffer(2)]], constant uint& count [[buffer(3)]],
