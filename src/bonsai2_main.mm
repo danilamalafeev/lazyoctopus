@@ -144,7 +144,7 @@ struct Q35Psos {
     id<MTLComputePipelineState> fwht, rms, fused_add_rms, dense_mv, swiglu, embed, q2_m1, q2_m2, q2_m3, q2_m4;
     id<MTLComputePipelineState> lm, lm_arg, arg_red, lm_top2, top2_red, lm2, lm3, lm4, arg_red_mt, q4, q4_m2, cat2;
     id<MTLComputePipelineState> gdn_conv, gdn_rec, full_attn, attn_kv, attn_prefill;
-    id<MTLComputePipelineState> attn_prep, split_stage1, split_reduce;
+    id<MTLComputePipelineState> attn_prep, split_stage1, split_stage1_b2, split_stage1_b3, split_stage1_b4, split_reduce;
     id<MTLComputePipelineState> q2_mpp32, q2_mpp64, q2_mpp128, q2_mpp128_256, q2_mpp256_256, q2_mpp256;
 };
 
@@ -274,12 +274,14 @@ static void enc_q35_attn(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, cons
         [e setBytes:&ap length:sizeof(ap) atIndex:6];
         [e dispatchThreadgroups:MTLSizeMake(hdr.nh, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-        [e setComputePipelineState:ps.split_stage1];
+        [e setComputePipelineState:(M == 1u) ? ps.split_stage1
+                              : (M == 2u) ? ps.split_stage1_b2
+                              : (M == 3u) ? ps.split_stage1_b3 : ps.split_stage1_b4];
         [e setBuffer:q_rot offset:0 atIndex:0];
         [e setBuffer:ly.k_cache offset:0 atIndex:1]; [e setBuffer:ly.v_cache offset:0 atIndex:2];
         [e setBuffer:part offset:0 atIndex:3];
         [e setBytes:&ap length:sizeof(ap) atIndex:4];
-        [e dispatchThreadgroups:MTLSizeMake(hdr.nh, 16, M) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [e dispatchThreadgroups:MTLSizeMake(hdr.nh, 16, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
         [e setComputePipelineState:ps.split_reduce];
         [e setBuffer:part offset:0 atIndex:0];
@@ -799,6 +801,9 @@ int main(int argc, char** argv) { @autoreleasepool {
             make_pso(dev, lib, "qwen35_attn_kv_prolog"), make_pso(dev, lib, "qwen35_full_attn_prefill"),
             make_pso(dev, lib, "qwen35_attn_prep_m1"),
             make_pso(dev, lib, "qwen35_split_kv_stage1"),
+            make_pso(dev, lib, "qwen35_split_kv_stage1_b2"),
+            make_pso(dev, lib, "qwen35_split_kv_stage1_b3"),
+            make_pso(dev, lib, "qwen35_split_kv_stage1_b4"),
             make_pso(dev, lib, "qwen35_split_kv_reduce"),
             nil, nil, nil, nil, nil, nil,
         };

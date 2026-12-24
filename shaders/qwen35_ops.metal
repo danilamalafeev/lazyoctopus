@@ -1315,6 +1315,140 @@ kernel void qwen35_split_kv_stage1(
     }
 }
 
+// 17a. Shared-K/V single-pass batched Split-KV stage1 for M=2..4: one TG per (head, split)
+//      scans K/V cache once and updates MT online-softmax accumulators with per-query causal bounds.
+template <uint MT>
+static void q35_split_kv_stage1_batched_impl(
+    device const half*      q_rot,
+    device const half*      K_cache,
+    device const half*      V_cache,
+    device float*           part,
+    constant Q35AttnParams& p,
+    uint3 tgid, uint lane, uint sgid,
+    threadgroup float* sg_m, threadgroup float* sg_l, threadgroup float* sg_acc
+) {
+    const uint h = tgid.x, split_id = tgid.y;
+    if (h >= p.nh || p.hd != 256u || p.nkv == 0u || p.M != MT) return;
+    uint seqm[MT];
+    #pragma clang loop unroll(full)
+    for (uint mm = 0u; mm < MT; ++mm)
+        seqm[mm] = (p.max_seq > 0u) ? min(p.pos + mm + 1u, p.max_seq) : 0u;
+    const uint seq_max = seqm[MT - 1u];
+    const uint chunk = (seq_max + 15u) >> 4;
+    const uint t_start = split_id * chunk;
+    const uint t_end = min(seq_max, t_start + chunk);
+    if (t_start >= t_end) {
+        if (sgid == 0u && lane == 0u) {
+            #pragma clang loop unroll(full)
+            for (uint mm = 0u; mm < MT; ++mm) {
+                device float* op = part + ((ulong(mm) * p.nh + ulong(h)) * 16u + ulong(split_id)) * 260u;
+                op[256u] = -INFINITY; op[257u] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    const uint kv_dim = p.nkv * 256u, kv_h = h / (p.nh / p.nkv);
+    const float scale_log2e = p.scale * 1.4426950408889634f;
+    float4 q0[MT], q1[MT];
+    #pragma clang loop unroll(full)
+    for (uint mm = 0u; mm < MT; ++mm) {
+        device const half4* qr4 = reinterpret_cast<device const half4*>(
+            q_rot + (ulong(mm) * p.nh + ulong(h)) * 256u);
+        q0[mm] = float4(qr4[lane]) * scale_log2e;
+        q1[mm] = float4(qr4[32u + lane]) * scale_log2e;
+    }
+    device const half* kb = K_cache + ulong(kv_h) * 256u;
+    device const half* vb = V_cache + ulong(kv_h) * 256u;
+    float4 a0[MT], a1[MT];
+    float mi[MT], li[MT];
+    #pragma clang loop unroll(full)
+    for (uint mm = 0u; mm < MT; ++mm) {
+        a0[mm] = 0.0f; a1[mm] = 0.0f; mi[mm] = -INFINITY; li[mm] = 0.0f;
+    }
+    for (uint t = t_start + sgid; t < t_end; t += 4u) {
+        device const half4* k4 = reinterpret_cast<device const half4*>(kb + ulong(t) * kv_dim);
+        device const half4* v4 = reinterpret_cast<device const half4*>(vb + ulong(t) * kv_dim);
+        const float4 k0 = float4(k4[lane]), k1 = float4(k4[32u + lane]);
+        const float4 v0 = float4(v4[lane]), v1 = float4(v4[32u + lane]);
+        #pragma clang loop unroll(full)
+        for (uint mm = 0u; mm < MT; ++mm) {
+            if (t < seqm[mm]) {
+                const float score = simd_sum(dot(q0[mm], k0) + dot(q1[mm], k1));
+                const float mn = max(mi[mm], score);
+                const float al = (li[mm] == 0.0f) ? 0.0f : exp2(mi[mm] - mn);
+                const float pv = exp2(score - mn);
+                li[mm] = li[mm] * al + pv; mi[mm] = mn;
+                a0[mm] = a0[mm] * al + pv * v0; a1[mm] = a1[mm] * al + pv * v1;
+            }
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (uint mm = 0u; mm < MT; ++mm) {
+        if (lane == 0u) { sg_m[mm * 4u + sgid] = mi[mm]; sg_l[mm * 4u + sgid] = li[mm]; }
+    }
+    threadgroup float4* s4 = reinterpret_cast<threadgroup float4*>(sg_acc);
+    #pragma clang loop unroll(full)
+    for (uint mm = 0u; mm < MT; ++mm) {
+        s4[mm * 256u + sgid * 64u + lane]       = a0[mm];
+        s4[mm * 256u + sgid * 64u + 32u + lane] = a1[mm];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgid == 0u) {
+        #pragma clang loop unroll(full)
+        for (uint mm = 0u; mm < MT; ++mm) {
+            const uint base = mm * 4u;
+            const float gm = max(max(sg_m[base], sg_m[base + 1u]), max(sg_m[base + 2u], sg_m[base + 3u]));
+            const float w0 = (sg_l[base] > 0.0f) ? exp2(sg_m[base] - gm) : 0.0f;
+            const float w1 = (sg_l[base + 1u] > 0.0f) ? exp2(sg_m[base + 1u] - gm) : 0.0f;
+            const float w2 = (sg_l[base + 2u] > 0.0f) ? exp2(sg_m[base + 2u] - gm) : 0.0f;
+            const float w3 = (sg_l[base + 3u] > 0.0f) ? exp2(sg_m[base + 3u] - gm) : 0.0f;
+            const float gl = w0 * sg_l[base] + w1 * sg_l[base + 1u] + w2 * sg_l[base + 2u] + w3 * sg_l[base + 3u];
+            device float* out_p = part + ((ulong(mm) * p.nh + ulong(h)) * 16u + ulong(split_id)) * 260u;
+            const uint sb = mm * 256u;
+            device float4* op4 = reinterpret_cast<device float4*>(out_p);
+            op4[lane]       = w0 * s4[sb + lane]           + w1 * s4[sb + 64u + lane]
+                            + w2 * s4[sb + 128u + lane]    + w3 * s4[sb + 192u + lane];
+            op4[32u + lane] = w0 * s4[sb + 32u + lane]     + w1 * s4[sb + 96u + lane]
+                            + w2 * s4[sb + 160u + lane]    + w3 * s4[sb + 224u + lane];
+            if (lane == 0u) { out_p[256u] = gm; out_p[257u] = gl; }
+        }
+    }
+}
+
+kernel void qwen35_split_kv_stage1_b2(
+    device const half* q_rot [[buffer(0)]], device const half* K_cache [[buffer(1)]],
+    device const half* V_cache [[buffer(2)]], device float* part [[buffer(3)]],
+    constant Q35AttnParams& p [[buffer(4)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]], uint sgid [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float sg_m[2 * 4], sg_l[2 * 4], sg_acc[2 * 4 * 256];
+    q35_split_kv_stage1_batched_impl<2>(q_rot, K_cache, V_cache, part, p, tgid, lane, sgid, sg_m, sg_l, sg_acc);
+}
+
+kernel void qwen35_split_kv_stage1_b3(
+    device const half* q_rot [[buffer(0)]], device const half* K_cache [[buffer(1)]],
+    device const half* V_cache [[buffer(2)]], device float* part [[buffer(3)]],
+    constant Q35AttnParams& p [[buffer(4)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]], uint sgid [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float sg_m[3 * 4], sg_l[3 * 4], sg_acc[3 * 4 * 256];
+    q35_split_kv_stage1_batched_impl<3>(q_rot, K_cache, V_cache, part, p, tgid, lane, sgid, sg_m, sg_l, sg_acc);
+}
+
+kernel void qwen35_split_kv_stage1_b4(
+    device const half* q_rot [[buffer(0)]], device const half* K_cache [[buffer(1)]],
+    device const half* V_cache [[buffer(2)]], device float* part [[buffer(3)]],
+    constant Q35AttnParams& p [[buffer(4)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]], uint sgid [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float sg_m[4 * 4], sg_l[4 * 4], sg_acc[4 * 4 * 256];
+    q35_split_kv_stage1_batched_impl<4>(q_rot, K_cache, V_cache, part, p, tgid, lane, sgid, sg_m, sg_l, sg_acc);
+}
+
 kernel void qwen35_split_kv_reduce(
     device const float* part [[buffer(0)]],
     device const half*  QKV  [[buffer(1)]],
