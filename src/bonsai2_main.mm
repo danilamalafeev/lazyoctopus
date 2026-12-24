@@ -313,10 +313,51 @@ static void enc_q35_attn(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, cons
 // Binary snapshot of the complete prefill state of a token prefix: FullAttn KV caches
 // (positions 0..prefix_len-1), GDN conv + FP32 SSM state of the current slot, plus
 // prefix length / prompt ids / model-shape metadata. Single file, zero deps.
+static uint64_t fnv1a64(uint64_t h, const void* data, std::size_t n) {
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    for (std::size_t i = 0; i < n; ++i) { h ^= uint64_t(p[i]); h *= 1099511628211ULL; }
+    return h;
+}
+
+// Deterministic lightweight model checkpoint identity: BQ35 header bytes + file size
+// + five fixed 512 KiB sample windows spread across the weight file (~2.5 MB read,
+// independent of total file size). Cheap relative to loading the 7 GB model.
+static uint64_t model_fingerprint(const std::string& model_path, const Bq35Header& hdr) {
+    std::ifstream f(model_path, std::ios::binary | std::ios::ate);
+    if (!f) throw std::runtime_error("Cannot open model for fingerprint: " + model_path);
+    const std::streamoff sz = f.tellg();
+    if (sz <= 0) throw std::runtime_error("Empty model file for fingerprint: " + model_path);
+    const uint64_t fsize = uint64_t(sz);
+    uint64_t h = 14695981039346656037ULL;
+    h = fnv1a64(h, &hdr, sizeof(hdr));
+    h = fnv1a64(h, &fsize, sizeof(fsize));
+    const uint64_t win = 512u * 1024u;
+    const uint64_t offs[5] = {0u, fsize / 4u, fsize / 2u, (fsize * 3u) / 4u,
+                              (fsize > win) ? (fsize - win) : 0u};
+    std::vector<char> buf;
+    buf.resize(std::size_t(win));
+    for (uint64_t off : offs) {
+        const uint64_t avail = (fsize > off) ? std::min<uint64_t>(win, fsize - off) : 0u;
+        f.clear();
+        f.seekg(std::streamoff(off), std::ios::beg);
+        f.read(buf.data(), std::streamsize(avail));
+        if (std::size_t(f.gcount()) != std::size_t(avail))
+            throw std::runtime_error("Short read hashing model for fingerprint: " + model_path);
+        h = fnv1a64(h, buf.data(), std::size_t(avail));
+    }
+    return h;
+}
+
+static std::string hex64(uint64_t v) {
+    char b[32];
+    std::snprintf(b, sizeof(b), "%016llx", static_cast<unsigned long long>(v));
+    return std::string(b);
+}
+
 #pragma pack(push, 1)
 struct PrefixHeader {
-    char     magic[8]; // "B2PFX001"
-    uint32_t version;  // 1
+    char     magic[8]; // "B2PFX002"
+    uint32_t version;  // 2
     uint32_t num_layers, hidden, inter, nh, nkv, hd;
     uint32_t nk, nv, dk, dv, conv_k, vocab, tie_emb, had_block, rotary_dim;
     float    eps, rope_theta;
@@ -324,17 +365,20 @@ struct PrefixHeader {
     uint32_t max_seq;
     uint32_t conv_dim;
     uint32_t reserved;
+    uint64_t model_fingerprint; // FNV-1a 64 over model header/size/sampled weight bytes
 };
 #pragma pack(pop)
-static_assert(sizeof(PrefixHeader) == 96, "PrefixHeader must be 96 bytes");
+static_assert(sizeof(PrefixHeader) == 104, "PrefixHeader must be 104 bytes");
 
 static void write_prefix_snapshot(const std::string& path, const Bq35Header& hdr,
                                   const std::vector<Q35Layer>& layers, const std::vector<uint8_t>& flags,
-                                  const std::vector<uint32_t>& prompt_ids, uint32_t max_seq, uint32_t prefix_len) {
+                                  const std::vector<uint32_t>& prompt_ids, uint32_t max_seq, uint32_t prefix_len,
+                                  uint64_t model_fp) {
     const uint32_t kd = hdr.nk * hdr.dk, vd = hdr.nv * hdr.dv, conv_dim = 2u * kd + vd;
     PrefixHeader ph{};
-    std::memcpy(ph.magic, "B2PFX001", 8);
-    ph.version = 1u;
+    std::memcpy(ph.magic, "B2PFX002", 8);
+    ph.version = 2u;
+    ph.model_fingerprint = model_fp;
     ph.num_layers = hdr.num_layers; ph.hidden = hdr.hidden; ph.inter = hdr.inter;
     ph.nh = hdr.nh; ph.nkv = hdr.nkv; ph.hd = hdr.hd;
     ph.nk = hdr.nk; ph.nv = hdr.nv; ph.dk = hdr.dk; ph.dv = hdr.dv; ph.conv_k = hdr.conv_k;
@@ -378,7 +422,8 @@ struct PrefixRestoreInfo {
 
 static PrefixRestoreInfo load_prefix_snapshot(const std::string& path, const Bq35Header& hdr,
                                               std::vector<Q35Layer>& layers, const std::vector<uint8_t>& flags,
-                                              const std::vector<uint32_t>& prompt, uint32_t max_seq) {
+                                              const std::vector<uint32_t>& prompt, uint32_t max_seq,
+                                              uint64_t model_fp) {
     const auto t0 = std::chrono::steady_clock::now();
     PrefixRestoreInfo info;
     std::ifstream ifs(path, std::ios::binary);
@@ -386,8 +431,13 @@ static PrefixRestoreInfo load_prefix_snapshot(const std::string& path, const Bq3
     PrefixHeader ph{};
     ifs.read(reinterpret_cast<char*>(&ph), sizeof(ph));
     if (!ifs) throw std::runtime_error("Truncated prefix snapshot header: " + path);
-    if (std::memcmp(ph.magic, "B2PFX001", 8) != 0) throw std::runtime_error("Bad prefix snapshot magic");
-    if (ph.version != 1u) throw std::runtime_error("Unsupported prefix snapshot version");
+    if (std::memcmp(ph.magic, "B2PFX002", 8) != 0) {
+        if (std::memcmp(ph.magic, "B2PFX001", 8) == 0)
+            throw std::runtime_error("Legacy v1 prefix snapshot is unsupported (format v1 has no model fingerprint); regenerate with --save-prefix");
+        throw std::runtime_error("Bad prefix snapshot magic");
+    }
+    if (ph.version != 2u)
+        throw std::runtime_error("Unsupported prefix snapshot version " + std::to_string(ph.version) + " (expected v2)");
     const uint32_t kd = hdr.nk * hdr.dk, vd = hdr.nv * hdr.dv, conv_dim = 2u * kd + vd;
     if (ph.num_layers != hdr.num_layers || ph.hidden != hdr.hidden || ph.inter != hdr.inter ||
         ph.nh != hdr.nh || ph.nkv != hdr.nkv || ph.hd != hdr.hd || ph.nk != hdr.nk || ph.nv != hdr.nv ||
@@ -396,6 +446,9 @@ static PrefixRestoreInfo load_prefix_snapshot(const std::string& path, const Bq3
         ph.conv_dim != conv_dim || ph.reserved != 0u ||
         std::memcmp(&ph.eps, &hdr.eps, 4) != 0 || std::memcmp(&ph.rope_theta, &hdr.rope_theta, 4) != 0)
         throw std::runtime_error("Prefix snapshot model/shape mismatch");
+    if (ph.model_fingerprint != model_fp)
+        throw std::runtime_error("Prefix snapshot model fingerprint mismatch (snapshot=" + hex64(ph.model_fingerprint) +
+                                 ", current=" + hex64(model_fp) + "); snapshot was saved from a different model/checkpoint, regenerate with --save-prefix");
     std::vector<uint8_t> sflags(hdr.num_layers);
     ifs.read(reinterpret_cast<char*>(sflags.data()), std::streamsize(sflags.size()));
     if (!ifs || sflags != flags) throw std::runtime_error("Prefix snapshot layer flag mismatch");
@@ -468,6 +521,9 @@ struct JVal {
 struct JsonParser {
     const std::string& s;
     std::size_t p = 0;
+    static constexpr int kMaxDepth = 64;
+    int depth = 0;
+    struct DepthGuard { int& d; explicit DepthGuard(int& x) : d(x) {} ~DepthGuard() { --d; } };
     explicit JsonParser(const std::string& src) : s(src) {}
     [[noreturn]] void fail(const char* m) const { throw std::runtime_error(std::string("JSON parse error: ") + m); }
     void ws() { while (p < s.size() && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n' || s[p] == '\r')) ++p; }
@@ -542,6 +598,8 @@ struct JsonParser {
         const char c = peek();
         JVal v;
         if (c == '{') {
+            if (++depth > kMaxDepth) fail("nesting depth limit exceeded");
+            DepthGuard dg(depth);
             ++p;
             v.type = JVal::OBJ;
             if (peek() == '}') { ++p; return v; }
@@ -556,6 +614,8 @@ struct JsonParser {
                 fail("expected ',' or '}'");
             }
         } else if (c == '[') {
+            if (++depth > kMaxDepth) fail("nesting depth limit exceeded");
+            DepthGuard dg(depth);
             ++p;
             v.type = JVal::ARR;
             if (peek() == ']') { ++p; return v; }
@@ -581,6 +641,7 @@ struct JsonParser {
             char* endp = nullptr;
             const double d = std::strtod(start, &endp);
             if (endp == start) fail("bad number");
+            if (!std::isfinite(d)) fail("non-finite number");
             p += std::size_t(endp - start);
             v.type = JVal::NUM;
             v.num = d;
@@ -652,17 +713,34 @@ struct HttpRequest {
     }
 };
 
-static bool read_http_request(int fd, HttpRequest& req) {
+// Hardening caps (T14): small header budget, 8 MiB body cap enforced on the
+// declared Content-Length before any body bytes are read.
+static constexpr std::size_t kMaxHeaderBytes = 64u * 1024u;
+static constexpr std::size_t kMaxHeaderCount = 100u;
+static constexpr std::size_t kMaxHeaderLine  = 8192u;
+static constexpr std::size_t kMaxBodyBytes   = 8u * 1024u * 1024u;
+
+enum HttpReadStatus {
+    HR_CLOSED = -1,
+    HR_OK = 0,
+    HR_BAD_REQUEST = 400,
+    HR_TOO_LARGE = 413,
+    HR_HEADERS_TOO_LARGE = 431,
+    HR_UNSUPPORTED = 501,
+};
+
+static int read_http_request(int fd, HttpRequest& req) {
     std::string buf;
     char tmp[4096];
     std::size_t head_end = std::string::npos;
     while (head_end == std::string::npos) {
         const ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
-        if (n <= 0) { if (n < 0 && errno == EINTR) continue; return false; }
+        if (n <= 0) { if (n < 0 && errno == EINTR) continue; return HR_CLOSED; }
         buf.append(tmp, std::size_t(n));
         head_end = buf.find("\r\n\r\n");
-        if (buf.size() > (1u << 20)) return false;
+        if (head_end == std::string::npos && buf.size() > kMaxHeaderBytes) return HR_HEADERS_TOO_LARGE;
     }
+    if (head_end > kMaxHeaderBytes) return HR_HEADERS_TOO_LARGE;
     const std::string head = buf.substr(0, head_end);
     std::string rest = buf.substr(head_end + 4);
     const std::size_t line_end = head.find("\r\n");
@@ -670,10 +748,15 @@ static bool read_http_request(int fd, HttpRequest& req) {
         std::istringstream iss(head.substr(0, line_end));
         iss >> req.method >> req.path;
     }
+    if (req.method.empty() || req.path.empty()) return HR_BAD_REQUEST;
     std::size_t pos = (line_end == std::string::npos) ? head.size() : line_end + 2;
+    std::size_t header_count = 0;
     while (pos < head.size()) {
         const std::size_t e = head.find("\r\n", pos);
-        const std::string line = (e == std::string::npos) ? head.substr(pos) : head.substr(pos, e - pos);
+        const std::size_t line_len = (e == std::string::npos) ? (head.size() - pos) : (e - pos);
+        if (line_len > kMaxHeaderLine) return HR_HEADERS_TOO_LARGE;
+        if (++header_count > kMaxHeaderCount) return HR_HEADERS_TOO_LARGE;
+        const std::string line = head.substr(pos, line_len);
         const std::size_t c = line.find(':');
         if (c != std::string::npos) {
             std::string k = line.substr(0, c);
@@ -684,21 +767,39 @@ static bool read_http_request(int fd, HttpRequest& req) {
         if (e == std::string::npos) break;
         pos = e + 2;
     }
-    // Handle curl's Expect: 100-continue before reading a (possibly large) body.
+    // Chunked / any Transfer-Encoding is rejected cleanly before touching the body.
+    if (!req.header("transfer-encoding").empty()) return HR_UNSUPPORTED;
+    // Parse Content-Length strictly (digits only, no duplicates/conflicts).
+    int cl_count = 0;
+    bool cl_bad = false;
+    std::size_t content_len = 0;
+    for (const auto& kv : req.headers) {
+        if (lower_str(kv.first) != "content-length") continue;
+        ++cl_count;
+        const std::string& v = kv.second;
+        if (v.empty()) { cl_bad = true; continue; }
+        unsigned long long acc = 0;
+        for (char ch : v) {
+            if (ch < '0' || ch > '9') { cl_bad = true; break; }
+            if (acc > (1ULL << 40)) { cl_bad = true; break; }
+            acc = acc * 10u + static_cast<unsigned long long>(ch - '0');
+        }
+        content_len = std::size_t(acc);
+    }
+    if (cl_bad || cl_count > 1) return HR_BAD_REQUEST;
+    if (content_len > kMaxBodyBytes) return HR_TOO_LARGE;  // early 413 before body read
+    // Handle curl's Expect: 100-continue only once headers/length are validated.
     if (lower_str(req.header("expect")).find("100-continue") != std::string::npos)
         send_str(fd, "HTTP/1.1 100 Continue\r\n\r\n");
-    std::size_t content_len = 0;
-    const std::string cl = req.header("content-length");
-    if (!cl.empty()) content_len = std::size_t(std::strtoull(cl.c_str(), nullptr, 10));
     req.body = rest;
+    if (req.body.size() > content_len) req.body.resize(content_len);
     while (req.body.size() < content_len) {
         const ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
-        if (n <= 0) { if (n < 0 && errno == EINTR) continue; return false; }
+        if (n <= 0) { if (n < 0 && errno == EINTR) continue; return HR_CLOSED; }
         req.body.append(tmp, std::size_t(n));
-        if (req.body.size() > (64u << 20)) return false;
+        if (req.body.size() > kMaxBodyBytes) return HR_TOO_LARGE;
     }
-    if (req.body.size() > content_len) req.body.resize(content_len);
-    return true;
+    return HR_OK;
 }
 
 static void send_json(int fd, int status, const std::string& body, const std::string& extra_headers = "") {
@@ -708,6 +809,8 @@ static void send_json(int fd, int status, const std::string& body, const std::st
         case 400: reason = "Bad Request"; break;
         case 404: reason = "Not Found"; break;
         case 405: reason = "Method Not Allowed"; break;
+        case 413: reason = "Payload Too Large"; break;
+        case 431: reason = "Request Header Fields Too Large"; break;
         case 500: reason = "Internal Server Error"; break;
         case 501: reason = "Not Implemented"; break;
     }
@@ -725,9 +828,9 @@ static std::vector<uint32_t> json_ids_array(const JVal& v) {
     std::vector<uint32_t> out;
     if (v.type != JVal::ARR) return out;
     for (const auto& e : v.arr) {
-        if (e.type == JVal::NUM) {
+        if (e.type == JVal::NUM && std::isfinite(e.num) && e.num >= 0.0 && e.num <= 4294967295.0) {
             const long long x = static_cast<long long>(std::llround(e.num));
-            if (x >= 0) out.push_back(static_cast<uint32_t>(x));
+            if (x >= 0 && x <= 4294967295LL) out.push_back(static_cast<uint32_t>(x));
         }
     }
     return out;
@@ -772,6 +875,17 @@ int main(int argc, char** argv) { @autoreleasepool {
         if ((!save_prefix_path.empty() || !load_prefix_path.empty()) && !mtp_path.empty())
             throw std::runtime_error("--save-prefix/--load-prefix are not supported together with --mtp");
         if (serve_port < 0 || serve_port > 65535) throw std::runtime_error("Invalid --serve port");
+        if (serve_port > 0) {
+            if (!save_prefix_path.empty() || !load_prefix_path.empty())
+                throw std::runtime_error("--serve cannot be combined with --save-prefix/--load-prefix");
+            // Server is strictly loopback-only: refuse to expose 0.0.0.0 / :: / LAN addresses.
+            in_addr baddr{};
+            if (::inet_pton(AF_INET, bind_addr.c_str(), &baddr) != 1)
+                throw std::runtime_error("Invalid --bind address: " + bind_addr + " (only IPv4 loopback 127.0.0.1 is allowed)");
+            if ((ntohl(baddr.s_addr) >> 24) != 127u)
+                throw std::runtime_error("Refusing to bind non-loopback address: " + bind_addr +
+                                         " (server is loopback-only; use 127.0.0.1)");
+        }
         auto prompt = parse_ids(prompt_csv);
         if (prompt.empty()) throw std::runtime_error("Empty prompt");
 
@@ -1298,6 +1412,21 @@ int main(int argc, char** argv) { @autoreleasepool {
                     send_json(cfd, 200, body.str());
                     return;
                 }
+                if (path.rfind("/v1/models/", 0) == 0) {
+                    if (req.method != "GET") {
+                        send_json(cfd, 405, json_error("method not allowed; use GET"));
+                        return;
+                    }
+                    const std::string id = path.substr(std::string("/v1/models/").size());
+                    if (id != model_id) {
+                        send_json(cfd, 404, json_error("model not found: " + id));
+                        return;
+                    }
+                    const long long created = static_cast<long long>(std::time(nullptr));
+                    send_json(cfd, 200, "{\"id\":\"" + model_id + "\",\"object\":\"model\",\"created\":" +
+                                        std::to_string(created) + ",\"owned_by\":\"ternary-metal-engine\"}");
+                    return;
+                }
                 if (path == "/v1/chat/completions") {
                     if (req.method != "POST") {
                         send_json(cfd, 405, json_error("method not allowed; use POST"));
@@ -1340,14 +1469,82 @@ int main(int argc, char** argv) { @autoreleasepool {
                         send_json(cfd, 400, json_error("prompt length exceeds max_seq"));
                         return;
                     }
+                    for (uint32_t id : prompt_ids) {
+                        if (id >= V) {
+                            send_json(cfd, 400, json_error("prompt token id out of range (must be < vocab " +
+                                                           std::to_string(V) + "): " + std::to_string(id)));
+                            return;
+                        }
+                    }
+                    // Greedy decoding only: temperature/top_p accepted for API compatibility but ignored
+                    // (still validated as finite by the JSON parser).
+                    const JVal* temp_v = root.get("temperature");
+                    const JVal* topp_v = root.get("top_p");
+                    if ((temp_v && temp_v->type == JVal::NUM && !std::isfinite(temp_v->num)) ||
+                        (topp_v && topp_v->type == JVal::NUM && !std::isfinite(topp_v->num))) {
+                        send_json(cfd, 400, json_error("non-finite sampling parameter"));
+                        return;
+                    }
                     int max_tokens = max_new;
-                    if (const JVal* mt = root.get("max_tokens"); mt && mt->type == JVal::NUM)
-                        max_tokens = int(std::llround(mt->num));
-                    if (max_tokens < 1) max_tokens = 1;
+                    if (const JVal* mt = root.get("max_tokens"); mt) {
+                        if (mt->type == JVal::NUM) {
+                            if (!std::isfinite(mt->num)) {
+                                send_json(cfd, 400, json_error("non-finite max_tokens"));
+                                return;
+                            }
+                            const double clamped = std::clamp(std::floor(mt->num), 1.0, 1000000.0);
+                            max_tokens = int(clamped);
+                        } else if (mt->type != JVal::NUL) {
+                            send_json(cfd, 400, json_error("max_tokens must be a number"));
+                            return;
+                        }
+                    }
                     const int max_possible = int(max_seq - P) + 1;  // token0 from prefill, rest at pos P..
-                    if (max_tokens > max_possible) max_tokens = max_possible;
+                    max_tokens = std::clamp(max_tokens, 1, std::max(1, max_possible));
                     bool stream = false;
                     if (const JVal* st = root.get("stream"); st && st->type == JVal::BOOL) stream = st->b;
+                    bool include_usage = false;
+                    if (const JVal* so = root.get("stream_options"); so && so->type == JVal::OBJ) {
+                        if (const JVal* iu = so->get("include_usage"); iu && iu->type == JVal::BOOL)
+                            include_usage = iu->b;
+                    }
+                    // Stop sequences: match generated token id decimal strings (or integer ids).
+                    std::vector<std::string> stop_strings;
+                    if (const JVal* sp = root.get("stop"); sp && sp->type != JVal::NUL) {
+                        auto add_stop = [&](const JVal& e) -> bool {
+                            if (e.type != JVal::STR) return false;
+                            if (e.str.size() > 64u || stop_strings.size() >= 32u) return false;
+                            stop_strings.push_back(e.str);
+                            return true;
+                        };
+                        bool stop_ok = true;
+                        if (sp->type == JVal::STR) stop_ok = add_stop(*sp);
+                        else if (sp->type == JVal::ARR) {
+                            for (const auto& e : sp->arr) if (!add_stop(e)) { stop_ok = false; break; }
+                        } else stop_ok = false;
+                        if (!stop_ok) {
+                            send_json(cfd, 400, json_error("invalid stop: expected string or array of strings (max 32, 64 chars)"));
+                            return;
+                        }
+                    }
+                    auto stop_match = [&](uint32_t tk) -> bool {
+                        if (stop_strings.empty()) return false;
+                        const std::string ts = std::to_string(tk);
+                        for (const auto& s : stop_strings) {
+                            if (s == ts) return true;
+                            if (!s.empty() && s.size() <= 10u) {
+                                bool digits = true, fits = true;
+                                unsigned long long v = 0;
+                                for (char ch : s) {
+                                    if (ch < '0' || ch > '9') { digits = false; break; }
+                                    v = v * 10u + static_cast<unsigned long long>(ch - '0');
+                                    if (v > 4294967295ULL) { fits = false; break; }
+                                }
+                                if (digits && fits && static_cast<uint32_t>(v) == tk) return true;
+                            }
+                        }
+                        return false;
+                    };
 
                     // Prefix decision: reuse only if the new prompt strictly extends the snapshot.
                     uint32_t reuse_len = 0;
@@ -1375,6 +1572,12 @@ int main(int argc, char** argv) { @autoreleasepool {
                     const long long created = static_cast<long long>(std::time(nullptr));
                     const char* reused_str = prefix_reused ? "1" : "0";
 
+                    bool send_failed = false;
+                    auto send_or_fail = [&](const std::string& s) -> bool {
+                        if (send_failed) return false;
+                        if (!send_all(cfd, s.data(), s.size())) { send_failed = true; return false; }
+                        return true;
+                    };
                     if (stream) {
                         std::ostringstream h;
                         h << "HTTP/1.1 200 OK\r\n"
@@ -1382,44 +1585,74 @@ int main(int argc, char** argv) { @autoreleasepool {
                           << "Cache-Control: no-cache\r\n"
                           << "Connection: close\r\n"
                           << "X-Prefix-Reused: " << reused_str << "\r\n\r\n";
-                        send_str(cfd, h.str());
+                        if (send_or_fail(h.str())) {
+                            // Standard OpenAI SSE shape: first chunk carries delta.role = assistant.
+                            const std::string role_ev = "data: {\"id\":\"" + cmpl_id +
+                                "\",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created) +
+                                ",\"model\":\"" + model_id +
+                                "\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n";
+                            send_or_fail(role_ev);
+                        }
                     }
 
                     std::vector<uint32_t> gen;
                     gen.reserve(std::size_t(max_tokens));
-                    auto emit = [&](uint32_t tk) {
+                    auto emit = [&](uint32_t tk) -> bool {
                         gen.push_back(tk);
-                        if (!stream) return;
-                        std::string ev = "data: {\"id\":\"" + cmpl_id +
-                            "\",\"object\":\"chat.completion.chunk\",\"model\":\"" + model_id +
+                        if (!stream) return true;
+                        const std::string ev = "data: {\"id\":\"" + cmpl_id +
+                            "\",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created) +
+                            ",\"model\":\"" + model_id +
                             "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" +
                             std::to_string(tk) + "\"},\"finish_reason\":null}],\"token_id\":" +
                             std::to_string(tk) + "}\n\n";
-                        send_str(cfd, ev);
+                        return send_or_fail(ev);
                     };
-                    emit(cur);
+                    const char* finish_reason = "stop";
+                    bool stopped = false;   // stop sequence / EOS / disconnect
                     uint32_t pos = P;
-                    while (int(gen.size()) < max_tokens && cur != hdr.eos_token_id) {
-                        static_cast<uint32_t*>(tok_buf.contents)[0] = cur;
+                    // Prefill token: stop before emitting a matched stop token or EOS.
+                    if (stop_match(cur) || cur == hdr.eos_token_id) {
+                        stopped = true;
+                    } else if (!emit(cur)) {
+                        stopped = true;
+                    }
+                    while (!stopped && !send_failed && int(gen.size()) < max_tokens && pos < max_seq) {
+                        static_cast<uint32_t*>(tok_buf.contents)[0] = gen.back();
                         double dt = 0.0;
                         cur = run_step(1u, pos, dt, false);
                         ++pos;
-                        emit(cur);
+                        if (stop_match(cur) || cur == hdr.eos_token_id) { stopped = true; break; }
+                        if (!emit(cur)) { stopped = true; break; }
                     }
+                    if (send_failed) finish_reason = "stop";
+                    else if (!stopped && int(gen.size()) >= max_tokens) finish_reason = "length";
+                    const char* reason_str = finish_reason;
                     if (stream) {
-                        std::string fin = "data: {\"id\":\"" + cmpl_id +
-                            "\",\"object\":\"chat.completion.chunk\",\"model\":\"" + model_id +
-                            "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"prefix_reused\":" +
-                            (prefix_reused ? "true" : "false") + "}\n\n";
-                        send_str(cfd, fin);
-                        send_str(cfd, "data: [DONE]\n\n");
+                        if (!send_failed) {
+                            const std::string fin = "data: {\"id\":\"" + cmpl_id +
+                                "\",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created) +
+                                ",\"model\":\"" + model_id +
+                                "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" + reason_str + "\"}],\"prefix_reused\":" +
+                                (prefix_reused ? "true" : "false") + "}\n\n";
+                            if (send_or_fail(fin) && include_usage) {
+                                const std::string usage = "data: {\"id\":\"" + cmpl_id +
+                                    "\",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created) +
+                                    ",\"model\":\"" + model_id +
+                                    "\",\"choices\":[],\"usage\":{\"prompt_tokens\":" + std::to_string(P) +
+                                    ",\"completion_tokens\":" + std::to_string(gen.size()) +
+                                    ",\"total_tokens\":" + std::to_string(std::size_t(P) + gen.size()) + "}}\n\n";
+                                send_or_fail(usage);
+                            }
+                            send_or_fail("data: [DONE]\n\n");
+                        }
                     } else {
                         std::ostringstream body;
                         body << "{\"id\":\"" << cmpl_id << "\",\"object\":\"chat.completion\",\"created\":"
                              << created << ",\"model\":\"" << model_id
                              << "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"";
                         for (std::size_t i = 0; i < gen.size(); ++i) body << (i ? "," : "") << gen[i];
-                        body << "\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":" << P
+                        body << "\"},\"finish_reason\":\"" << reason_str << "\"}],\"usage\":{\"prompt_tokens\":" << P
                              << ",\"completion_tokens\":" << gen.size()
                              << ",\"total_tokens\":" << (P + gen.size())
                              << "},\"prefix_reused\":" << (prefix_reused ? "true" : "false")
@@ -1428,8 +1661,9 @@ int main(int argc, char** argv) { @autoreleasepool {
                         body << "]}";
                         send_json(cfd, 200, body.str(), std::string("X-Prefix-Reused: ") + reused_str + "\r\n");
                     }
-                    std::fprintf(stderr, "[serve] req#%llu prompt=%u reuse=%u suffix=%u max_tokens=%d stream=%d gen=%zu ttft=%.1fms\n",
-                                 (unsigned long long)cid, P, reuse_len, suffix_len, max_tokens, stream ? 1 : 0, gen.size(), ttft_ms);
+                    std::fprintf(stderr, "[serve] req#%llu prompt=%u reuse=%u suffix=%u max_tokens=%d stream=%d gen=%zu ttft=%.1fms finish=%s client_disconnected=%d stop_seqs=%zu sampling=greedy\n",
+                                 (unsigned long long)cid, P, reuse_len, suffix_len, max_tokens, stream ? 1 : 0, gen.size(), ttft_ms,
+                                 reason_str, send_failed ? 1 : 0, stop_strings.size());
                     std::fflush(stderr);
                     return;
                 }
@@ -1457,8 +1691,9 @@ int main(int argc, char** argv) { @autoreleasepool {
                 ::close(srv);
                 throw std::runtime_error("listen() failed");
             }
-            std::fprintf(stderr, "[serve] listening on http://%s:%d | model=%s | max_seq=%u | OpenAI-compatible greedy SSE\n",
-                         bind_addr.c_str(), serve_port, model_id.c_str(), max_seq);
+            std::fprintf(stderr, "[serve] listening on http://%s:%d (loopback-only) | model=%s | max_seq=%u | body_cap=%zuMiB | decode=base%s | OpenAI-compatible greedy SSE\n",
+                         bind_addr.c_str(), serve_port, model_id.c_str(), max_seq,
+                         kMaxBodyBytes >> 20, mtp.loaded ? " (--mtp loaded; server uses base run_step path)" : "");
             std::fflush(stderr);
 
             for (;;) {
@@ -1466,11 +1701,29 @@ int main(int argc, char** argv) { @autoreleasepool {
                 socklen_t cl = sizeof(ca);
                 const int cfd = ::accept(srv, reinterpret_cast<sockaddr*>(&ca), &cl);
                 if (cfd < 0) { if (errno == EINTR) continue; break; }
-                const timeval tv{120, 0};
-                ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+                const timeval rtv{120, 0};
+                const timeval stv{30, 0};
+                ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
+                ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
+#ifdef SO_NOSIGPIPE
+                const int nsp = 1;
+                ::setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &nsp, sizeof(nsp));
+#endif
                 try {
                     HttpRequest req;
-                    if (read_http_request(cfd, req)) handle_http(cfd, req);
+                    const int rs = read_http_request(cfd, req);
+                    if (rs == HR_OK) {
+                        handle_http(cfd, req);
+                    } else if (rs == HR_TOO_LARGE) {
+                        send_json(cfd, 413, json_error("request body too large: Content-Length exceeds " +
+                                                       std::to_string(kMaxBodyBytes >> 20) + " MiB cap"));
+                    } else if (rs == HR_UNSUPPORTED) {
+                        send_json(cfd, 501, json_error("Transfer-Encoding (including chunked) is not supported; send a Content-Length body"));
+                    } else if (rs == HR_HEADERS_TOO_LARGE) {
+                        send_json(cfd, 431, json_error("request headers too large or too many"));
+                    } else if (rs == HR_BAD_REQUEST) {
+                        send_json(cfd, 400, json_error("malformed HTTP request (bad request line or Content-Length)"));
+                    }
                 } catch (const std::exception& ex) {
                     send_json(cfd, 400, json_error(ex.what()));
                 }
@@ -1624,8 +1877,12 @@ int main(int argc, char** argv) { @autoreleasepool {
             const uint32_t P = uint32_t(prompt.size());
             uint32_t prefill_M = P, prefill_pos = 0u;
             double prefix_load_ms = 0.0, prefix_file_mb = 0.0;
+            // Computed lazily only when prefix snapshots are used, so the normal CLI path is untouched.
+            uint64_t model_fp = 0u;
+            if (!load_prefix_path.empty() || !save_prefix_path.empty())
+                model_fp = model_fingerprint(model_path, hdr);
             if (!load_prefix_path.empty()) {
-                PrefixRestoreInfo pi = load_prefix_snapshot(load_prefix_path, hdr, layers, flags, prompt, max_seq);
+                PrefixRestoreInfo pi = load_prefix_snapshot(load_prefix_path, hdr, layers, flags, prompt, max_seq, model_fp);
                 prefill_M = P - pi.prefix_len;
                 prefill_pos = pi.prefix_len;
                 prefix_load_ms = pi.load_ms;
@@ -1636,7 +1893,7 @@ int main(int argc, char** argv) { @autoreleasepool {
             if (!save_prefix_path.empty()) {
                 double pf_ms = 0.0;
                 run_step(P, 0u, pf_ms, false);
-                write_prefix_snapshot(save_prefix_path, hdr, layers, flags, prompt, max_seq, P);
+                write_prefix_snapshot(save_prefix_path, hdr, layers, flags, prompt, max_seq, P, model_fp);
                 std::fprintf(stderr, "PREFIX saved pos=%u -> %s (%.1f MB) | prefill %.2f ms\n",
                              P, save_prefix_path.c_str(), file_size_mb(save_prefix_path), pf_ms);
                 std::fprintf(stderr, "TTFT (%zu prompt tok): %.2f ms | Decode (0 tok): 0.00 ms/tok GPU (0.0 tok/s) | 0.00 ms/tok wall (0.0 tok/s)\n",
