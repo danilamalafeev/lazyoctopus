@@ -209,6 +209,7 @@ def run_capture(cmd: list[str], env: dict | None = None, cwd: str | None = None,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        errors="replace",
         start_new_session=True,
     )
     timed_out = False
@@ -307,14 +308,21 @@ def discover_mlx_lm_overlay() -> tuple[str | None, str | None]:
         return None, None
     # Prefer uv tool env site-packages (mlx_lm 0.31.3), then uv archives.
     candidates.sort(key=lambda item: (0 if "uv/tools" in item[0] else 1, item[0]))
-    src = candidates[0][1]
-    overlay_dir = tempfile.mkdtemp(prefix="mlx_stage9_overlay_")
-    link = pathlib.Path(overlay_dir) / "mlx_lm"
-    try:
-        os.symlink(str(src / "mlx_lm"), str(link))
-    except OSError:
-        shutil.copytree(src / "mlx_lm", link)
-    return overlay_dir, str(src / "mlx_lm")
+    for _desc, src in candidates:
+        overlay_dir = None
+        try:
+            overlay_dir = tempfile.mkdtemp(prefix="mlx_stage9_overlay_")
+            link = pathlib.Path(overlay_dir) / "mlx_lm"
+            try:
+                os.symlink(str(src / "mlx_lm"), str(link))
+            except OSError:
+                shutil.copytree(src / "mlx_lm", link)
+            return overlay_dir, str(src / "mlx_lm")
+        except Exception:
+            if overlay_dir:
+                shutil.rmtree(overlay_dir, ignore_errors=True)
+            continue
+    return None, None
 
 
 def worker_env(overlay_dir: str | None) -> dict:
@@ -1119,7 +1127,8 @@ def build_summary(rows: list[dict], meta: dict) -> dict:
         o_mg = med_field(o_m, "decode_gpu_tok_s")
         o_mw = med_field(o_m, "decode_wall_tok_s")
         mlx_mtp = [r for r in filter_rows(rows, "mlx", case, "mtp") if is_ok(r)]
-        bs_values = sorted({r.get("draft_block_size") for r in mlx_mtp})
+        bs_values = sorted({r.get("draft_block_size") for r in mlx_mtp},
+                           key=lambda x: (x is None, x))
         block_rows = []
         for bs in bs_values:
             brs = [r for r in mlx_mtp if r.get("draft_block_size") == bs]
@@ -1227,9 +1236,14 @@ def write_csv(path: pathlib.Path, rows: list[dict]) -> None:
         w = csv.DictWriter(f, fieldnames=CSV_FIELDS, extrasaction="ignore")
         w.writeheader()
         for r in rows:
-            out = {k: r.get(k) for k in CSV_FIELDS}
-            if isinstance(out.get("tokens"), list):
-                out["tokens"] = " ".join(str(x) for x in out["tokens"])
+            out = {}
+            for k in CSV_FIELDS:
+                v = r.get(k)
+                if k == "tokens" and isinstance(v, (list, tuple)):
+                    v = " ".join(str(x) for x in v)
+                elif isinstance(v, (dict, list, tuple)):
+                    v = json.dumps(v, default=str)
+                out[k] = v
             w.writerow(out)
 
 
@@ -1275,11 +1289,12 @@ def write_summary_md(path: pathlib.Path, meta: dict, summary: dict, rows: list[d
     L.append("| Case | P | Ours prefill tok/s | Ours TTFT (ms) | MLX prefill tok/s | MLX TTFT (ms) | Ours/MLX | Ours decode wall | MLX decode wall |")
     L.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
     for p in summary.get("prefill", []):
-        L.append("| {} | {} | {} | {} | {} | {} | {}× | {} | {} |".format(
+        ratio_s = f"{p['ratio']:.3f}×" if isinstance(p.get("ratio"), (int, float)) else "—"
+        L.append("| {} | {} | {} | {} | {} | {} | {} | {} | {} |".format(
             p["case"], p["prompt_len"],
             fmt(p["ours_prefill_tok_s"], 2), fmt(p["ours_ttft_ms"], 1),
             fmt(p["mlx_prefill_tok_s"], 2), fmt(p["mlx_ttft_ms"], 1),
-            fmt(p["ratio"], 3),
+            ratio_s,
             fmt(p["ours_decode_wall_tok_s"], 2), fmt(p["mlx_decode_wall_tok_s"], 2)))
     L.append("")
     L.append("## Long-context decode (max-new 32, max-seq 6144)")
@@ -1288,16 +1303,19 @@ def write_summary_md(path: pathlib.Path, meta: dict, summary: dict, rows: list[d
     L.append("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |")
     for d in summary.get("decode", []):
         label = "Base" if d["group"] == "base" else "Adaptive MTP"
-        L.append("| {} | {} | {} | {} | {} | {} | {}× | {}× |".format(
+        rg = f"{d['ratio_gpu']:.3f}×" if isinstance(d.get("ratio_gpu"), (int, float)) else "—"
+        rw = f"{d['ratio_wall']:.3f}×" if isinstance(d.get("ratio_wall"), (int, float)) else "—"
+        L.append("| {} | {} | {} | {} | {} | {} | {} | {} |".format(
             d["case"], label,
             fmt(d["ours_gpu_tok_s"], 2), fmt(d["ours_wall_tok_s"], 2),
             fmt(d["mlx_tok_s"], 2), fmt(d["mlx_block_size"], 0, "—"),
-            fmt(d["ratio_gpu"], 3), fmt(d["ratio_wall"], 3)))
+            rg, rw))
         if d.get("mlx_all_blocks"):
             blocks = ", ".join(f"bs{int(b['block_size'])}={fmt(b['tok_s'], 2)}" for b in d["mlx_all_blocks"])
             L.append(f"| | | | | | _MLX blocks: {blocks}_ | | |")
         if d.get("ours_mtp_line"):
-            L.append(f"| | | | | | _{d['ours_mtp_line']}_ | | |")
+            safe_line = str(d["ours_mtp_line"]).replace("|", "\\|")
+            L.append(f"| | | | | | _{safe_line}_ | | |")
     L.append("")
     L.append("## Load time & memory footprint")
     L.append("")
@@ -1857,6 +1875,9 @@ def main(argv=None) -> int:
     probes, selected = [], None
     if pack is not None and not args.skip_mlx:
         overlay_dir, overlay_src = discover_mlx_lm_overlay()
+        if overlay_dir:
+            import atexit
+            atexit.register(shutil.rmtree, overlay_dir, True)
         try:
             probes = probe_mlx_candidates(SCRIPT_PATH, pack, overlay_dir, timeout=min(args.timeout, 120.0))
         except Exception as e:
@@ -1875,6 +1896,14 @@ def main(argv=None) -> int:
                 shutil.rmtree(overlay_dir, ignore_errors=True)
         return 0
 
+    mac_ver_tuple = platform.mac_ver()
+    mac_ver_str = ""
+    if mac_ver_tuple:
+        # platform.mac_ver() -> (release: str, versioninfo: tuple, machine: str)
+        parts = [str(mac_ver_tuple[0])] if mac_ver_tuple[0] else []
+        if len(mac_ver_tuple) > 2 and mac_ver_tuple[2]:
+            parts.append(str(mac_ver_tuple[2]))
+        mac_ver_str = " ".join(parts)
     meta = {
         "task": "T15_mlx_longctx_bench",
         "script": "scripts/bench_mlx_stage9.py",
@@ -1882,10 +1911,10 @@ def main(argv=None) -> int:
         "repo_root": str(REPO_ROOT),
         "git_head": git_head(REPO_ROOT),
         "host": {
-            "machine": platform.machine(),
-            "mac_ver": " ".join(platform.mac_ver()[:3]),
-            "system": platform.system(),
-            "release": platform.release(),
+            "machine": str(platform.machine()),
+            "mac_ver": mac_ver_str,
+            "system": str(platform.system()),
+            "release": str(platform.release()),
             "python": sys.version.split()[0],
             "python_executable": sys.executable,
         },
