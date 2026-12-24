@@ -74,10 +74,10 @@ trap cleanup EXIT
 # ===========================================================================
 expect_cli_reject() { # $1 label, $2 regex on stderr, rest = binary args after --model
   local label="$1" pat="$2"; shift 2
-  python3 - "$ROOT" "$BIN" "$MODEL" "$pat" "$@" <<'PY' || fail "CLI rejection: $label"
+  python3 - "$ROOT" "$BIN" "$MODEL" "$pat" "$label" "$@" <<'PY' || fail "CLI rejection: $label"
 import re, subprocess, sys, time
-root, binp, model, pat = sys.argv[1:5]
-extra = sys.argv[5:]
+root, binp, model, pat, label = sys.argv[1:6]
+extra = sys.argv[6:]
 t0 = time.time()
 try:
     p = subprocess.run([binp, "--model", model] + extra, cwd=root,
@@ -232,7 +232,7 @@ json.dump({"model": "bonsai-2.5-27b", "stream": False, "max_tokens": 4,
 PY
 CODE="$(post_chat "$DIR/req_ns4.json" "$DIR/ns4.hdr" "$DIR/ns4.out")"
 [ "$CODE" = "200" ] || { cat "$DIR/ns4.out" >&2; fail "non-stream HTTP $CODE"; }
-BASE_IDS="$(python3 - "$DIR/ns4.out" <<'PY' || fail "baseline non-stream JSON invalid"
+BASE_IDS="$(python3 - "$DIR/ns4.out" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d.get("object") == "chat.completion", d
@@ -246,7 +246,8 @@ exp_finish = "length" if len(ids) >= 4 else "stop"
 assert d["choices"][0]["finish_reason"] == exp_finish, (d["choices"][0]["finish_reason"], exp_finish)
 print(",".join(map(str, ids)))
 PY
-)"
+)" || fail "baseline non-stream JSON invalid"
+[ -n "$BASE_IDS" ] || fail "baseline non-stream JSON invalid (empty token list)"
 pass "non-stream baseline: tokens=[$BASE_IDS], finish_reason consistent"
 
 # stop sequence (string) on a later greedy token: tokens before stop, finish_reason=stop
@@ -460,16 +461,12 @@ s.sendall(req)
 buf = b""
 content_chunks = 0
 deadline = time.time() + 60
-while content_chunks < 2 and time.time() < deadline:
+while content_chunks < 1 and time.time() < deadline:
     chunk = s.recv(4096)
     if not chunk:
         break
     buf += chunk
-    for ln in buf.split(b"\n"):
-        if ln.startswith(b"data: ") and b'"content"' in ln:
-            content_chunks += 1
-    if content_chunks >= 2:
-        break
+    content_chunks = sum(1 for ln in buf.split(b"\n") if ln.startswith(b"data: ") and b'"content"' in ln)
 assert content_chunks >= 1, f"never received SSE content chunks: {buf[-300:]!r}"
 # Abort hard with RST (SO_LINGER on, 0 sec) so the server's next send fails immediately.
 s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
