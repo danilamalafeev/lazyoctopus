@@ -161,6 +161,7 @@ struct Q35Psos {
     id<MTLComputePipelineState> attn_prep, split_stage1, split_stage1_b2, split_stage1_b3, split_stage1_b4, split_reduce;
     id<MTLComputePipelineState> q2_mpp32, q2_mpp64, q2_mpp128, q2_mpp128_256, q2_mpp256_256, q2_mpp256;
     id<MTLComputePipelineState> q2_quant, q2_int8_mpp;
+    id<MTLComputePipelineState> attn_qrot_pre, attn_prefill_mpp;
 };
 
 static id<MTLComputePipelineState> make_pso(id<MTLDevice> dev, id<MTLLibrary> lib, const char* nm) {
@@ -336,6 +337,23 @@ static void enc_q35_attn(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, cons
         [e setBuffer:ly.k_norm offset:0 atIndex:3];
         [e setBytes:&ap length:sizeof(ap) atIndex:4];
         [e dispatchThreadgroups:MTLSizeMake(hdr.nkv, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        if (hdr.hd == 256u && hdr.rotary_dim == 64u && ps.attn_prefill_mpp != nil && ps.attn_qrot_pre != nil) {
+            // H3a: MPP FP16 tiled causal FlashAttention (BQ=32, BK=64, 4 SG). Q prolog -> Qrot scratch.
+            [e setComputePipelineState:ps.attn_qrot_pre];
+            [e setBuffer:qkv offset:0 atIndex:0];
+            [e setBuffer:q_rot offset:0 atIndex:1];
+            [e setBuffer:ly.q_norm offset:0 atIndex:2];
+            [e setBytes:&ap length:sizeof(ap) atIndex:3];
+            [e dispatchThreadgroups:MTLSizeMake(hdr.nh, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [e setComputePipelineState:ps.attn_prefill_mpp];
+            [e setBuffer:qkv offset:0 atIndex:0];
+            [e setBuffer:ly.k_cache offset:0 atIndex:1]; [e setBuffer:ly.v_cache offset:0 atIndex:2];
+            [e setBuffer:attn_out offset:0 atIndex:3];
+            [e setBuffer:q_rot offset:0 atIndex:4];
+            [e setBytes:&ap length:sizeof(ap) atIndex:5];
+            [e dispatchThreadgroups:MTLSizeMake((M + 31u) / 32u, hdr.nh, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            return;
+        }
         const bool use_bq16 = (hdr.hd == 256u && hdr.rotary_dim == 64u && ps.attn_prefill16 != nil);
         [e setComputePipelineState:use_bq16 ? ps.attn_prefill16 : ps.attn_prefill];
         [e setBuffer:qkv offset:0 atIndex:0];
@@ -1026,6 +1044,7 @@ int main(int argc, char** argv) { @autoreleasepool {
             make_pso(dev, lib, "qwen35_split_kv_stage1_b4"),
             make_pso(dev, lib, "qwen35_split_kv_reduce"),
             nil, nil, nil, nil, nil, nil, nil, nil,
+            make_pso(dev, lib, "qwen35_attn_qrot_prefill"), nil,
         };
         {
             bool mpp_ok = false;
@@ -1052,6 +1071,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                             ps.q2_mpp256 = make_pso(dev, mlib, "q35_g128_mpp_bm256");
                             ps.q2_quant = make_pso(dev, mlib, "q35_quantize_x_row_int8");
                             ps.q2_int8_mpp = make_pso(dev, mlib, "q35_int8row_mpp_bm128_bn64");
+                            ps.attn_prefill_mpp = make_pso(dev, mlib, "qwen35_attn_prefill_mpp");
                             mpp_ok = (ps.q2_mpp32 != nil);
                         } catch (const std::exception& ex) {
                             mpp_err_msg = ex.what();
@@ -1066,6 +1086,7 @@ int main(int argc, char** argv) { @autoreleasepool {
             } else {
                 ps.q2_mpp32 = ps.q2_mpp64 = ps.q2_mpp128 = ps.q2_mpp128_256 = nil;
                 ps.q2_mpp256_256 = ps.q2_mpp256 = ps.q2_quant = ps.q2_int8_mpp = nil;
+                ps.attn_prefill_mpp = nil;
                 std::fprintf(stderr,
                     "Warning: Metal 4.x MPP prefill unavailable (%s). Falling back to slower Metal 3.1 2-bit GEMV prefill; "
                     "requires macOS 26+ (Metal 4.1 on macOS 27+) and an Apple M5-family GPU.\n",
@@ -1117,8 +1138,12 @@ int main(int argc, char** argv) { @autoreleasepool {
                 ly.qkv_signs = read_buf(dev, ifs, D * 2); ly.qkv_proj = read_q2(dev, ifs);
                 ly.q_norm = read_buf(dev, ifs, hdr.hd * 2); ly.k_norm = read_buf(dev, ifs, hdr.hd * 2);
                 ly.o_signs = read_buf(dev, ifs, hdr.nh * hdr.hd * 2); ly.o_proj = read_q2(dev, ifs);
-                ly.k_cache = [dev newBufferWithLength:std::size_t(max_seq) * hdr.nkv * hdr.hd * 2 options:MTLResourceStorageModeShared];
-                ly.v_cache = [dev newBufferWithLength:std::size_t(max_seq) * hdr.nkv * hdr.hd * 2 options:MTLResourceStorageModeShared];
+                // H3a: MPP attention reads full BK=64 K/V tiles (up to max_seq+63 rows) and needs
+                // unwritten V rows to be zero (0*NaN padding safety). +64 padding rows, V zeroed.
+                const std::size_t kv_bytes = std::size_t(max_seq + 64u) * hdr.nkv * hdr.hd * 2;
+                ly.k_cache = [dev newBufferWithLength:kv_bytes options:MTLResourceStorageModeShared];
+                ly.v_cache = [dev newBufferWithLength:kv_bytes options:MTLResourceStorageModeShared];
+                std::memset(ly.v_cache.contents, 0, kv_bytes);
                 weight_bytes += ly.qkv_proj.w.length + ly.qkv_proj.s.length + ly.o_proj.w.length + ly.o_proj.s.length;
             }
             ly.gu_signs = read_buf(dev, ifs, D * 2); ly.gu_proj = read_q2(dev, ifs);
@@ -1156,7 +1181,7 @@ int main(int argc, char** argv) { @autoreleasepool {
         id<MTLBuffer> attn_out = mk(std::size_t(work_m) * std::max(vd, hdr.nh * hdr.hd) * 2), proj_out = mk(std::size_t(work_m) * D * 2);
         id<MTLBuffer> gu_buf = mk(std::size_t(work_m) * 2u * Dff * 2), act_buf = mk(std::size_t(work_m) * Dff * 2);
         id<MTLBuffer> logits = mk(std::size_t(V) * 4), out_tok = mk(32);
-        id<MTLBuffer> attn_qrot = mk(std::size_t(4u) * hdr.nh * hdr.hd * 2);
+        id<MTLBuffer> attn_qrot = mk(std::size_t(std::max<uint32_t>(work_m + 32u, 4u)) * hdr.nh * hdr.hd * 2);
         id<MTLBuffer> attn_part = mk(std::size_t(4u) * hdr.nh * 16u * 260u * 4);
         const uint32_t lm_tgs = (V + 7u) / 8u;
         const uint32_t lm_mt_mult = mtp_path.empty() ? 1u : (max_k + 1u);

@@ -375,3 +375,157 @@ kernel void q35_int8row_mpp_bm128_bn64(device const int8_t* Xq[[buffer(0)]], dev
     threadgroup int8_t B_tg[64 * 256];  // 16 KB array (32 KB MPP total)
     q35_int8row_mpp_impl<128, 64, 256>(Xq, SX, SMA, W, S, Y, p, B_tg, tid, tg);
 }
+
+// -----------------------------------------------------------------------------
+// H3a: MPP FP16 tiled causal FlashAttention prefill (hd=256, rotary_dim=64).
+// BQ=32 queries per TG, BK=64 keys per tile, 4 SIMD groups / 128 threads.
+// QK^T: Qrot [32,256] (device strided) x K_cache^T [256,64] (device strided) -> fp32 scores.
+// FP32 online softmax with causal mask (t <= pos+m, t < t_limit), P rounded to half in TG.
+// PV: P [32,64] (threadgroup) x V_cache [64,256] (device strided) -> persistent fp32 O acc,
+// rescaled by per-row alpha each tile. Epilogue: O/l * sigmoid(gate) -> half.
+// Grid = (ceil(M/32), nh, 1), tg = (128,1,1).
+// -----------------------------------------------------------------------------
+struct Q35AttnMppParams { uint M, nh, nkv, hd, rotary_dim, pos, max_seq, pad; float eps, theta, scale, pad2; };
+
+#define Q35_MPPA_BQ 32
+#define Q35_MPPA_BK 64
+#define Q35_MPPA_STRIDE 68   // BK + 4 pad for score TG staging
+
+kernel void qwen35_attn_prefill_mpp(
+    device const half*     QKV     [[buffer(0)]], // gate source [M, nh*512 + 2*nkv*256]
+    device const half*     K_cache [[buffer(1)]], // [max_seq+64, nkv*256]
+    device const half*     V_cache [[buffer(2)]], // [max_seq+64, nkv*256] (zero padded)
+    device half*           O       [[buffer(3)]], // [M, nh*256]
+    device const half*     Qrot    [[buffer(4)]], // [M+32, nh, 256]
+    constant Q35AttnMppParams& p   [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    constexpr int BQ = Q35_MPPA_BQ;
+    constexpr int BK = Q35_MPPA_BK;
+    const uint h = tgid.y;
+    const uint m0 = tgid.x * uint(BQ);
+    if (h >= p.nh || m0 >= p.M || p.hd != 256u) return;
+    const uint q_tot = p.nh * 512u, kv_dim = p.nkv * 256u, qkv_stride = q_tot + 2u * kv_dim;
+    const uint kv_group = p.nh / p.nkv, kv_h = h / kv_group;
+    const float scale_log2e = p.scale * 1.4426950408889634f;
+    const uint jn = min(uint(BQ), p.M - m0);
+    const uint t_limit = min(p.pos + m0 + jn, p.max_seq);
+
+    threadgroup float s_tg[BQ * Q35_MPPA_STRIDE]; // 8.7 KB
+    threadgroup half  p_tg[BQ * BK];              // 4 KB
+    threadgroup float alpha_tg[BQ];
+    threadgroup float invl_tg[BQ];
+
+    constexpr auto desc_qk = matmul2d_descriptor(BQ, BK, 256, false, true, false,
+                                                 matmul2d_descriptor::mode::multiply);
+    matmul2d<desc_qk, execution_simdgroups<4>> op_qk;
+    constexpr auto desc_pv = matmul2d_descriptor(BQ, 256, BK, false, false, false,
+                                                 matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc_pv, execution_simdgroups<4>> op_pv;
+
+    auto tQ = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device half*>(Qrot) + ulong(m0) * ulong(p.nh) * 256u + ulong(h) * 256u,
+        dextents<int32_t, 2>(256, BQ),
+        metal::array<int32_t, 2>{1, int(p.nh * 256u)});
+    auto tP = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(
+        p_tg, dextents<int32_t, 2>(BK, BQ), metal::array<int32_t, 2>{1, BK});
+
+    device half* kbase = const_cast<device half*>(K_cache) + ulong(kv_h) * 256u;
+    device half* vbase = const_cast<device half*>(V_cache) + ulong(kv_h) * 256u;
+    auto tK0 = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+        kbase, dextents<int32_t, 2>(256, BK), metal::array<int32_t, 2>{1, int(kv_dim)});
+    auto tV0 = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+        vbase, dextents<int32_t, 2>(256, BK), metal::array<int32_t, 2>{1, int(kv_dim)});
+
+    auto s_acc = op_qk.template get_destination_cooperative_tensor<decltype(tQ), decltype(tK0), float>();
+    auto o_acc = op_pv.template get_destination_cooperative_tensor<decltype(tP), decltype(tV0), float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < o_acc.get_capacity(); ++i)
+        if (o_acc.is_valid_element(i)) o_acc[i] = 0.0f;
+
+    const uint row = tid >> 2;  // 0..31 softmax row owned by this thread group of 4 lanes
+    const uint sub = tid & 3u;  // 0..3 lane within row group
+    const bool row_valid = (row < jn);
+    const uint qpos = p.pos + m0 + row;
+    float m_run = -INFINITY, l_run = 0.0f;
+
+    const uint n_tiles = (t_limit + uint(BK) - 1u) / uint(BK);
+    for (uint ti = 0u; ti < n_tiles; ++ti) {
+        const uint tb = ti * uint(BK);
+        auto tK = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+            kbase + ulong(tb) * kv_dim, dextents<int32_t, 2>(256, BK),
+            metal::array<int32_t, 2>{1, int(kv_dim)});
+        op_qk.run(tQ, tK, s_acc);
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < s_acc.get_capacity(); ++i) {
+            if (s_acc.is_valid_element(i)) {
+                auto idx = s_acc.get_multidimensional_index(i);
+                s_tg[uint(idx[1]) * uint(Q35_MPPA_STRIDE) + uint(idx[0])] = s_acc[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float sc[16];
+        float lmax = -INFINITY;
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 16u; ++j) {
+            const uint col = sub + 4u * j;
+            const uint t = tb + col;
+            const bool valid = row_valid && (t < t_limit) && (t <= qpos);
+            const float v = s_tg[row * uint(Q35_MPPA_STRIDE) + col] * scale_log2e;
+            sc[j] = valid ? v : -INFINITY;
+            lmax = max(lmax, sc[j]);
+        }
+        lmax = max(lmax, simd_shuffle_xor(lmax, 1u));
+        lmax = max(lmax, simd_shuffle_xor(lmax, 2u));
+        const float new_m = max(m_run, lmax);
+        const bool any_valid = (new_m > -INFINITY);
+        const float alpha = (any_valid && m_run > -INFINITY) ? exp2(m_run - new_m) : 0.0f;
+        float lsum = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 16u; ++j) {
+            const float pj = (any_valid && sc[j] > -INFINITY) ? exp2(sc[j] - new_m) : 0.0f;
+            lsum += pj;
+            const uint col = sub + 4u * j;
+            p_tg[row * uint(BK) + col] = half(pj);
+        }
+        lsum += simd_shuffle_xor(lsum, 1u);
+        lsum += simd_shuffle_xor(lsum, 2u);
+        l_run = l_run * alpha + lsum;
+        m_run = new_m;
+        if (sub == 0u) alpha_tg[row] = alpha;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < o_acc.get_capacity(); ++i) {
+            if (o_acc.is_valid_element(i)) {
+                auto idx = o_acc.get_multidimensional_index(i);
+                o_acc[i] *= alpha_tg[uint(idx[1])];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto tV = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+            vbase + ulong(tb) * kv_dim, dextents<int32_t, 2>(256, BK),
+            metal::array<int32_t, 2>{1, int(kv_dim)});
+        op_pv.run(tP, tV, o_acc);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (sub == 0u) invl_tg[row] = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < o_acc.get_capacity(); ++i) {
+        if (o_acc.is_valid_element(i)) {
+            auto idx = o_acc.get_multidimensional_index(i);
+            const uint d = uint(idx[0]);
+            const uint r = uint(idx[1]);
+            if (r < jn) {
+                const float inv = invl_tg[r];
+                device const half* gs = QKV + ulong(m0 + r) * qkv_stride + ulong(h) * 512u + 256u;
+                const float g = float(gs[d]);
+                O[ulong(m0 + r) * (p.nh * 256u) + ulong(h) * 256u + d] = half((o_acc[i] * inv) / (1.0f + exp(-g)));
+            }
+        }
+    }
+}

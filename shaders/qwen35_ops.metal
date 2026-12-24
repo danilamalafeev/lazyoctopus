@@ -768,6 +768,46 @@ kernel void qwen35_attn_kv_prolog(
     V_cache[dst_o + tid + 128u] = vs[tid + 128u];
 }
 
+// 10a2. Prefill Q prolog for MPP FlashAttention: Q RMSNorm + partial RoPE on Q for all M tokens,
+//       stored as half into Qrot [M, nh, 256] (row stride nh*256). grid = (nh, M, 1), tg = (128,1,1).
+//       Same per-element math as the Q path inside qwen35_full_attn (float norm -> half -> RoPE -> half).
+kernel void qwen35_attn_qrot_prefill(
+    device const half*     QKV     [[buffer(0)]], // [M, nh*512 + 2*nkv*256]
+    device half*           Qrot    [[buffer(1)]], // [M, nh, 256]
+    device const half*     q_norm  [[buffer(2)]], // [256]
+    constant Q35AttnParams& p      [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]]
+) {
+    const uint h = tgid.x, m = tgid.y;
+    if (h >= p.nh || m >= p.M || p.hd != 256u) return;
+    const uint hd = 256u, rdim = p.rotary_dim, half_r = rdim >> 1;
+    const uint q_tot = p.nh * 512u, kv_dim = p.nkv * 256u, qkv_stride = q_tot + 2u * kv_dim;
+    const uint cur_pos = p.pos + m;
+    threadgroup half q_tg[256];
+    threadgroup float sg_qss[4];
+    device const half* qs = QKV + ulong(m) * qkv_stride + h * 512u;
+    const float qa = float(qs[tid]), qb = float(qs[tid + 128u]);
+    const float qss = simd_sum(qa * qa + qb * qb);
+    if (lane == 0u) sg_qss[sgid] = qss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float q_ir = rsqrt(((sg_qss[0] + sg_qss[1]) + (sg_qss[2] + sg_qss[3])) / 256.0f + p.eps);
+    q_tg[tid]        = half(qa * q_ir * float(q_norm[tid]));
+    q_tg[tid + 128u] = half(qb * q_ir * float(q_norm[tid + 128u]));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < half_r) {
+        const float freq = float(cur_pos) * pow(p.theta, -float(tid * 2u) / float(rdim));
+        float c, s = sincos(freq, c);
+        const float q0 = float(q_tg[tid]), q1 = float(q_tg[tid + half_r]);
+        q_tg[tid] = half(q0 * c - q1 * s); q_tg[tid + half_r] = half(q0 * s + q1 * c);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device half* dst = Qrot + (ulong(m) * ulong(p.nh) + ulong(h)) * hd;
+    dst[tid]        = q_tg[tid];
+    dst[tid + 128u] = q_tg[tid + 128u];
+}
+
 // 10b. Prefill tiled attention: BQ=4 query tokens per TG share each K/V load.
 //      grid = (nh, ceil(M/4), 1), tg = (128, 1, 1). Per-token FP32 online-softmax math
 //      (same t order, same SG reduction, same sigmoid gate) as qwen35_full_attn -> bit-exact.
