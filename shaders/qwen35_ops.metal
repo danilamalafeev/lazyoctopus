@@ -866,16 +866,43 @@ kernel void gdn_recurrent_norm_q35(
     threadgroup float y_tg[128];
     threadgroup float sg_ss[8];
 
+    // 8-lane/row recurrence geometry + register-resident state: each warp is 4 row-groups of
+    // 8 lanes; a lane owns 4 strided float4 chunks of dk=128 (float4 indices gl, 8+gl, 16+gl,
+    // 24+gl) for 4 rows (16 float4 = 64 floats). State is read from S_pool once and written back
+    // only for snapshot slots / at the end; global layout S_pool[n_slots,nv,dv,dk] is unchanged
+    // (snapshot B2PFX002-compatible). Dot reduction is a 3-step xor tree inside the 8-lane group.
+    const uint grp = lane >> 3;   // row group within warp (0..3)
+    const uint gl  = lane & 7u;   // lane within 8-lane row group
+    float4 S0[4], S1[4], S2[4], S3[4];
+    #pragma clang loop unroll(full)
+    for (uint it = 0u; it < 4u; ++it) {
+        const uint r = ((it * 8u) + sgid) * 4u + grp;
+        device const float4* si_r = Si + ulong(r) * 32u;
+        S0[it] = si_r[gl];
+        S1[it] = si_r[8u + gl];
+        S2[it] = si_r[16u + gl];
+        S3[it] = si_r[24u + gl];
+    }
     for (uint m = 0u; m < p.M; ++m) {
-        const uint so_slot = (snap != 0u && m < 4u) ? s_out[m] : s_out[0];
-        device float4* So = pool4 + ulong(so_slot) * slot_st4 + hv_off4;
         device const half* row = qkv_conv + ulong(m) * conv_dim;
-        float4 q4 = float4(reinterpret_cast<device const half4*>(row + hk * 128u)[lane]);
-        float4 k4 = float4(reinterpret_cast<device const half4*>(row + kd + hk * 128u)[lane]);
-        const float q_ss = simd_sum(dot(q4, q4));
-        const float k_ss = simd_sum(dot(k4, k4));
-        q4 *= (inv_s * inv_s) * rsqrt(q_ss / 128.0f + rms_eps);
-        k4 *= inv_s * rsqrt(k_ss / 128.0f + rms_eps);
+        device const half4* qh = reinterpret_cast<device const half4*>(row + hk * 128u);
+        device const half4* kh = reinterpret_cast<device const half4*>(row + kd + hk * 128u);
+        const float4 q0 = float4(qh[gl]);
+        const float4 q1 = float4(qh[8u + gl]);
+        const float4 q2 = float4(qh[16u + gl]);
+        const float4 q3 = float4(qh[24u + gl]);
+        const float4 k0 = float4(kh[gl]);
+        const float4 k1 = float4(kh[8u + gl]);
+        const float4 k2 = float4(kh[16u + gl]);
+        const float4 k3 = float4(kh[24u + gl]);
+        float q_ss = dot(q0, q0) + dot(q1, q1) + dot(q2, q2) + dot(q3, q3);
+        float k_ss = dot(k0, k0) + dot(k1, k1) + dot(k2, k2) + dot(k3, k3);
+        q_ss += simd_shuffle_xor(q_ss, 4u); q_ss += simd_shuffle_xor(q_ss, 2u); q_ss += simd_shuffle_xor(q_ss, 1u);
+        k_ss += simd_shuffle_xor(k_ss, 4u); k_ss += simd_shuffle_xor(k_ss, 2u); k_ss += simd_shuffle_xor(k_ss, 1u);
+        const float qs = (inv_s * inv_s) * rsqrt(q_ss / 128.0f + rms_eps);
+        const float ks = inv_s * rsqrt(k_ss / 128.0f + rms_eps);
+        const float4 q0s = q0 * qs, q1s = q1 * qs, q2s = q2 * qs, q3s = q3 * qs;
+        const float4 k0s = k0 * ks, k1s = k1 * ks, k2s = k2 * ks, k3s = k3 * ks;
 
         const float ax = float(a_buf[ulong(m) * p.nv + hv]) + dt_b;
         const float sp = (ax > 20.0f) ? ax : log(1.0f + exp(ax));
@@ -884,17 +911,35 @@ kernel void gdn_recurrent_norm_q35(
 
         device const half* v_row = row + 2u * kd + hv * 128u;
         float my_y_ss = 0.0f;
-        for (uint r = sgid; r < 128u; r += 8u) {
-            device const float4* si_r = Si + ulong(r) * 32u;
-            device float4*       so_r = So + ulong(r) * 32u;
-            float4 s = si_r[lane] * g;
-            const float kv_mem = simd_sum(dot(s, k4));
-            const float delta  = (float(v_row[r]) - kv_mem) * beta;
-            s = fma(k4, delta, s);
-            so_r[lane] = s;
-            const float yr = simd_sum(dot(s, q4));
-            if (lane == 0u) { y_tg[r] = yr; my_y_ss += yr * yr; }
+        #pragma clang loop unroll(full)
+        for (uint it = 0u; it < 4u; ++it) {
+            const uint r = ((it * 8u) + sgid) * 4u + grp;
+            float4 s0 = S0[it] * g;
+            float4 s1 = S1[it] * g;
+            float4 s2 = S2[it] * g;
+            float4 s3 = S3[it] * g;
+            float kv_mem = dot(s0, k0s) + dot(s1, k1s) + dot(s2, k2s) + dot(s3, k3s);
+            kv_mem += simd_shuffle_xor(kv_mem, 4u); kv_mem += simd_shuffle_xor(kv_mem, 2u); kv_mem += simd_shuffle_xor(kv_mem, 1u);
+            const float delta = (float(v_row[r]) - kv_mem) * beta;
+            s0 = fma(k0s, delta, s0); s1 = fma(k1s, delta, s1); s2 = fma(k2s, delta, s2); s3 = fma(k3s, delta, s3);
+            S0[it] = s0; S1[it] = s1; S2[it] = s2; S3[it] = s3;
+            float yr = dot(s0, q0s) + dot(s1, q1s) + dot(s2, q2s) + dot(s3, q3s);
+            yr += simd_shuffle_xor(yr, 4u); yr += simd_shuffle_xor(yr, 2u); yr += simd_shuffle_xor(yr, 1u);
+            if (gl == 0u) { y_tg[r] = yr; my_y_ss += yr * yr; }
         }
+        if (snap != 0u) {
+            const uint so_slot = (m < 4u) ? s_out[m] : s_out[0];
+            device float4* So = pool4 + ulong(so_slot) * slot_st4 + hv_off4;
+            #pragma clang loop unroll(full)
+            for (uint it = 0u; it < 4u; ++it) {
+                const uint r = ((it * 8u) + sgid) * 4u + grp;
+                device float4* so_r = So + ulong(r) * 32u;
+                so_r[gl] = S0[it]; so_r[8u + gl] = S1[it];
+                so_r[16u + gl] = S2[it]; so_r[24u + gl] = S3[it];
+            }
+        }
+        my_y_ss += simd_shuffle_xor(my_y_ss, 8u);
+        my_y_ss += simd_shuffle_xor(my_y_ss, 16u);
         if (lane == 0u) sg_ss[sgid] = my_y_ss;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid < 128u) {
@@ -908,7 +953,16 @@ kernel void gdn_recurrent_norm_q35(
             out[ulong(m) * vd + hv * 128u + tid] = half(yv * (zv / (1.0f + exp(-zv))));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        Si = So;
+    }
+    if (snap == 0u && p.M > 0u) {
+        device float4* So = pool4 + ulong(s_out[0]) * slot_st4 + hv_off4;
+        #pragma clang loop unroll(full)
+        for (uint it = 0u; it < 4u; ++it) {
+            const uint r = ((it * 8u) + sgid) * 4u + grp;
+            device float4* so_r = So + ulong(r) * 32u;
+            so_r[gl] = S0[it]; so_r[8u + gl] = S1[it];
+            so_r[16u + gl] = S2[it]; so_r[24u + gl] = S3[it];
+        }
     }
 }
 
