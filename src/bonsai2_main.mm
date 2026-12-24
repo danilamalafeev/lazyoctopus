@@ -2,11 +2,16 @@
 #import <Metal/Metal.h>
 
 #include <algorithm>
+#include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <csignal>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fstream>
 #include <random>
 #include <sstream>
@@ -14,6 +19,12 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
 
 #include "bonsai2_mtp.hpp"
 
@@ -276,6 +287,295 @@ static void enc_q35_attn(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, cons
 
 } // namespace
 
+// ---------------------------------------------------------------------------
+// T05: minimal JSON parser + POSIX-socket HTTP/1.1 helpers (zero dependencies)
+// ---------------------------------------------------------------------------
+namespace {
+
+struct JVal {
+    enum Type { NUL, BOOL, NUM, STR, ARR, OBJ } type = NUL;
+    bool b = false;
+    double num = 0.0;
+    std::string str;
+    std::vector<JVal> arr;
+    std::vector<std::pair<std::string, JVal>> obj;
+    const JVal* get(const char* k) const {
+        if (type != OBJ) return nullptr;
+        for (const auto& kv : obj) if (kv.first == k) return &kv.second;
+        return nullptr;
+    }
+};
+
+struct JsonParser {
+    const std::string& s;
+    std::size_t p = 0;
+    explicit JsonParser(const std::string& src) : s(src) {}
+    [[noreturn]] void fail(const char* m) const { throw std::runtime_error(std::string("JSON parse error: ") + m); }
+    void ws() { while (p < s.size() && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n' || s[p] == '\r')) ++p; }
+    char peek() { ws(); if (p >= s.size()) fail("unexpected end"); return s[p]; }
+    static void append_utf8(std::string& out, uint32_t cp) {
+        if (cp <= 0x7Fu) out.push_back(char(cp));
+        else if (cp <= 0x7FFu) { out.push_back(char(0xC0u | (cp >> 6))); out.push_back(char(0x80u | (cp & 0x3Fu))); }
+        else if (cp <= 0xFFFFu) {
+            out.push_back(char(0xE0u | (cp >> 12)));
+            out.push_back(char(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back(char(0x80u | (cp & 0x3Fu)));
+        } else {
+            out.push_back(char(0xF0u | (cp >> 18)));
+            out.push_back(char(0x80u | ((cp >> 12) & 0x3Fu)));
+            out.push_back(char(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back(char(0x80u | (cp & 0x3Fu)));
+        }
+    }
+    uint32_t hex4() {
+        if (p + 4 > s.size()) fail("bad \\u escape");
+        uint32_t v = 0;
+        for (int i = 0; i < 4; ++i) {
+            const char c = s[p++];
+            v <<= 4;
+            if (c >= '0' && c <= '9') v |= uint32_t(c - '0');
+            else if (c >= 'a' && c <= 'f') v |= uint32_t(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') v |= uint32_t(c - 'A' + 10);
+            else fail("bad hex digit");
+        }
+        return v;
+    }
+    std::string parse_string() {
+        ws();
+        if (p >= s.size() || s[p] != '"') fail("expected string");
+        ++p;
+        std::string out;
+        while (p < s.size()) {
+            const char c = s[p++];
+            if (c == '"') return out;
+            if (c == '\\') {
+                if (p >= s.size()) fail("bad escape");
+                const char e = s[p++];
+                switch (e) {
+                    case '"': out.push_back('"'); break;
+                    case '\\': out.push_back('\\'); break;
+                    case '/': out.push_back('/'); break;
+                    case 'b': out.push_back('\b'); break;
+                    case 'f': out.push_back('\f'); break;
+                    case 'n': out.push_back('\n'); break;
+                    case 'r': out.push_back('\r'); break;
+                    case 't': out.push_back('\t'); break;
+                    case 'u': {
+                        uint32_t cp = hex4();
+                        if (cp >= 0xD800u && cp <= 0xDBFFu && p + 1 < s.size() && s[p] == '\\' && s[p + 1] == 'u') {
+                            p += 2;
+                            const uint32_t lo = hex4();
+                            if (lo >= 0xDC00u && lo <= 0xDFFFu)
+                                cp = 0x10000u + ((cp - 0xD800u) << 10) + (lo - 0xDC00u);
+                        }
+                        append_utf8(out, cp);
+                        break;
+                    }
+                    default: fail("unknown escape");
+                }
+            } else {
+                out.push_back(c);
+            }
+        }
+        fail("unterminated string");
+    }
+    JVal parse_value() {
+        const char c = peek();
+        JVal v;
+        if (c == '{') {
+            ++p;
+            v.type = JVal::OBJ;
+            if (peek() == '}') { ++p; return v; }
+            for (;;) {
+                std::string key = parse_string();
+                if (peek() != ':') fail("expected ':'");
+                ++p;
+                v.obj.emplace_back(std::move(key), parse_value());
+                const char d = peek();
+                if (d == ',') { ++p; continue; }
+                if (d == '}') { ++p; break; }
+                fail("expected ',' or '}'");
+            }
+        } else if (c == '[') {
+            ++p;
+            v.type = JVal::ARR;
+            if (peek() == ']') { ++p; return v; }
+            for (;;) {
+                v.arr.push_back(parse_value());
+                const char d = peek();
+                if (d == ',') { ++p; continue; }
+                if (d == ']') { ++p; break; }
+                fail("expected ',' or ']'");
+            }
+        } else if (c == '"') {
+            v.type = JVal::STR;
+            v.str = parse_string();
+        } else if (c == 't' || c == 'f') {
+            if (s.compare(p, 4, "true") == 0) { p += 4; v.type = JVal::BOOL; v.b = true; }
+            else if (s.compare(p, 5, "false") == 0) { p += 5; v.type = JVal::BOOL; v.b = false; }
+            else fail("bad literal");
+        } else if (c == 'n') {
+            if (s.compare(p, 4, "null") == 0) { p += 4; v.type = JVal::NUL; }
+            else fail("bad null");
+        } else {
+            const char* start = s.c_str() + p;
+            char* endp = nullptr;
+            const double d = std::strtod(start, &endp);
+            if (endp == start) fail("bad number");
+            p += std::size_t(endp - start);
+            v.type = JVal::NUM;
+            v.num = d;
+        }
+        return v;
+    }
+    JVal parse() {
+        JVal v = parse_value();
+        ws();
+        if (p != s.size()) fail("trailing data");
+        return v;
+    }
+};
+
+static std::string json_escape(const std::string& in) {
+    std::string out;
+    out.reserve(in.size() + 16);
+    for (unsigned char c : in) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20u) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", unsigned(c));
+                    out += buf;
+                } else {
+                    out.push_back(char(c));
+                }
+        }
+    }
+    return out;
+}
+
+static std::string json_error(const std::string& msg) {
+    return "{\"error\":{\"message\":\"" + json_escape(msg) + "\",\"type\":\"invalid_request_error\"}}";
+}
+
+static bool send_all(int fd, const char* data, std::size_t len) {
+    std::size_t off = 0;
+    while (off < len) {
+        const ssize_t n = ::send(fd, data + off, len - off, 0);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            return false;
+        }
+        off += std::size_t(n);
+    }
+    return true;
+}
+static bool send_str(int fd, const std::string& s) { return send_all(fd, s.data(), s.size()); }
+
+static std::string lower_str(std::string s) {
+    for (auto& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+struct HttpRequest {
+    std::string method, path;
+    std::vector<std::pair<std::string, std::string>> headers;
+    std::string body;
+    std::string header(const std::string& k) const {
+        const std::string lk = lower_str(k);
+        for (const auto& kv : headers) if (lower_str(kv.first) == lk) return kv.second;
+        return "";
+    }
+};
+
+static bool read_http_request(int fd, HttpRequest& req) {
+    std::string buf;
+    char tmp[4096];
+    std::size_t head_end = std::string::npos;
+    while (head_end == std::string::npos) {
+        const ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+        if (n <= 0) { if (n < 0 && errno == EINTR) continue; return false; }
+        buf.append(tmp, std::size_t(n));
+        head_end = buf.find("\r\n\r\n");
+        if (buf.size() > (1u << 20)) return false;
+    }
+    const std::string head = buf.substr(0, head_end);
+    std::string rest = buf.substr(head_end + 4);
+    const std::size_t line_end = head.find("\r\n");
+    {
+        std::istringstream iss(head.substr(0, line_end));
+        iss >> req.method >> req.path;
+    }
+    std::size_t pos = (line_end == std::string::npos) ? head.size() : line_end + 2;
+    while (pos < head.size()) {
+        const std::size_t e = head.find("\r\n", pos);
+        const std::string line = (e == std::string::npos) ? head.substr(pos) : head.substr(pos, e - pos);
+        const std::size_t c = line.find(':');
+        if (c != std::string::npos) {
+            std::string k = line.substr(0, c);
+            std::string v = line.substr(c + 1);
+            while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.erase(v.begin());
+            req.headers.emplace_back(std::move(k), std::move(v));
+        }
+        if (e == std::string::npos) break;
+        pos = e + 2;
+    }
+    // Handle curl's Expect: 100-continue before reading a (possibly large) body.
+    if (lower_str(req.header("expect")).find("100-continue") != std::string::npos)
+        send_str(fd, "HTTP/1.1 100 Continue\r\n\r\n");
+    std::size_t content_len = 0;
+    const std::string cl = req.header("content-length");
+    if (!cl.empty()) content_len = std::size_t(std::strtoull(cl.c_str(), nullptr, 10));
+    req.body = rest;
+    while (req.body.size() < content_len) {
+        const ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+        if (n <= 0) { if (n < 0 && errno == EINTR) continue; return false; }
+        req.body.append(tmp, std::size_t(n));
+        if (req.body.size() > (64u << 20)) return false;
+    }
+    if (req.body.size() > content_len) req.body.resize(content_len);
+    return true;
+}
+
+static void send_json(int fd, int status, const std::string& body, const std::string& extra_headers = "") {
+    const char* reason = "OK";
+    switch (status) {
+        case 200: reason = "OK"; break;
+        case 400: reason = "Bad Request"; break;
+        case 404: reason = "Not Found"; break;
+        case 405: reason = "Method Not Allowed"; break;
+        case 500: reason = "Internal Server Error"; break;
+        case 501: reason = "Not Implemented"; break;
+    }
+    std::ostringstream h;
+    h << "HTTP/1.1 " << status << " " << reason << "\r\n"
+      << "Content-Type: application/json\r\n"
+      << "Content-Length: " << body.size() << "\r\n"
+      << "Connection: close\r\n"
+      << extra_headers << "\r\n";
+    send_str(fd, h.str());
+    send_str(fd, body);
+}
+
+static std::vector<uint32_t> json_ids_array(const JVal& v) {
+    std::vector<uint32_t> out;
+    if (v.type != JVal::ARR) return out;
+    for (const auto& e : v.arr) {
+        if (e.type == JVal::NUM) {
+            const long long x = static_cast<long long>(std::llround(e.num));
+            if (x >= 0) out.push_back(static_cast<uint32_t>(x));
+        }
+    }
+    return out;
+}
+
+} // namespace
+
 int main(int argc, char** argv) { @autoreleasepool {
     try {
         std::string model_path = "models/bonsai-2-4b.bq35";
@@ -285,6 +585,8 @@ int main(int argc, char** argv) { @autoreleasepool {
         float temp = 0.0f, top_p = 0.9f, adapt_thresh = 2.0f; uint32_t seed = 42;
         bool profile = false, top5 = false;
         int async_depth = 4;
+        int serve_port = 0;
+        std::string bind_addr = "127.0.0.1";
         for (int i = 1; i < argc; ++i) {
             std::string a = argv[i];
             if (a == "--model" && i + 1 < argc) model_path = argv[++i];
@@ -300,7 +602,10 @@ int main(int argc, char** argv) { @autoreleasepool {
             else if (a == "--profile") profile = true;
             else if (a == "--top5") top5 = true;
             else if (a == "--async-depth" && i + 1 < argc) async_depth = std::max(1, std::atoi(argv[++i]));
+            else if (a == "--serve" && i + 1 < argc) serve_port = std::atoi(argv[++i]);
+            else if (a == "--bind" && i + 1 < argc) bind_addr = argv[++i];
         }
+        if (serve_port < 0 || serve_port > 65535) throw std::runtime_error("Invalid --serve port");
         auto prompt = parse_ids(prompt_csv);
         if (prompt.empty()) throw std::runtime_error("Empty prompt");
 
@@ -404,7 +709,10 @@ int main(int argc, char** argv) { @autoreleasepool {
             weight_bytes += ly.gu_proj.w.length + ly.gu_proj.s.length + ly.down_proj.w.length + ly.down_proj.s.length;
         }
 
-        const uint32_t max_m = std::max<uint32_t>(64u, uint32_t(prompt.size()));
+        // In server mode request prompts may be up to max_seq tokens; size work buffers accordingly.
+        const uint32_t max_m = (serve_port > 0)
+            ? std::max<uint32_t>(64u, max_seq)
+            : std::max<uint32_t>(64u, uint32_t(prompt.size()));
         auto mk = [&](std::size_t n) { return [dev newBufferWithLength:n options:MTLResourceStorageModeShared]; };
         id<MTLBuffer> tok_buf = mk(max_m * 4), x_buf = mk(std::size_t(max_m) * D * 2), norm_buf = mk(std::size_t(max_m) * D * 2);
         const uint32_t max_rot_d = std::max({D, Dff, vd, hdr.nh * hdr.hd});
@@ -725,6 +1033,279 @@ int main(int argc, char** argv) { @autoreleasepool {
                 return want_logits ? 0u : static_cast<const uint32_t*>(out_tok.contents)[0];
             }
         };
+
+        // ===================================================================
+        // T05: thin OpenAI-compatible HTTP SSE server (--serve <port>)
+        //   GET  /health
+        //   GET  /v1/models
+        //   POST /v1/chat/completions   (greedy temp=0; stream:true -> SSE)
+        // Request JSON: "prompt_ids":[int,...] (deterministic parity extension)
+        //               or "messages":[{"role":..,"content":str | [{"type":..,"text":str}]}]
+        //               (bytes map to token ids 1000+byte; messages joined by id 999),
+        //               "max_tokens":int, "stream":bool.
+        // Prefix reuse: snapshot of the last completed request's prompt state
+        // (KV rows + active GDN slot 0 conv/SSM per layer). A request whose
+        // prompt_ids strictly extend that cached prompt restores the snapshot
+        // and prefills only the suffix; otherwise the full prompt is prefilled.
+        // ===================================================================
+        if (serve_port > 0) {
+            struct LayerSnap { id<MTLBuffer> k = nil, v = nil, conv = nil, ssm = nil; };
+            std::vector<LayerSnap> snaps(hdr.num_layers);
+            const std::size_t conv_slot_bytes = std::size_t(3u) * conv_dim * 2u;
+            const std::size_t ssm_slot_bytes  = std::size_t(hdr.nv) * hdr.dv * hdr.dk * 4u;
+            const std::size_t kv_slot_bytes   = std::size_t(max_seq) * hdr.nkv * hdr.hd * 2u;
+            for (uint32_t i = 0; i < hdr.num_layers; ++i) {
+                auto& sn = snaps[i];
+                if (layers[i].is_linear) { sn.conv = mk(conv_slot_bytes); sn.ssm = mk(ssm_slot_bytes); }
+                else { sn.k = mk(kv_slot_bytes); sn.v = mk(kv_slot_bytes); }
+            }
+            std::vector<uint32_t> snap_prompt;
+            bool snap_valid = false;
+
+            auto reset_gdn_state = [&]() {
+                for (auto& ly : layers) {
+                    if (!ly.is_linear) continue;
+                    ly.cur_slot = 0u;
+                    std::memset(ly.conv_pool.contents, 0, conv_slot_bytes);
+                    std::memset(ly.ssm_pool.contents, 0, ssm_slot_bytes);
+                }
+            };
+            auto restore_snapshot = [&](uint32_t len) {
+                for (uint32_t i = 0; i < hdr.num_layers; ++i) {
+                    auto& ly = layers[i];
+                    auto& sn = snaps[i];
+                    if (ly.is_linear) {
+                        ly.cur_slot = 0u;
+                        std::memcpy(ly.conv_pool.contents, sn.conv.contents, conv_slot_bytes);
+                        std::memcpy(ly.ssm_pool.contents, sn.ssm.contents, ssm_slot_bytes);
+                    } else {
+                        const std::size_t kv_bytes = std::size_t(len) * hdr.nkv * hdr.hd * 2u;
+                        std::memcpy(ly.k_cache.contents, sn.k.contents, kv_bytes);
+                        std::memcpy(ly.v_cache.contents, sn.v.contents, kv_bytes);
+                    }
+                }
+            };
+            auto save_snapshot = [&](const std::vector<uint32_t>& pids) {
+                const uint32_t len = uint32_t(pids.size());
+                for (uint32_t i = 0; i < hdr.num_layers; ++i) {
+                    auto& ly = layers[i];
+                    auto& sn = snaps[i];
+                    if (ly.is_linear) {
+                        ly.cur_slot = 0u;
+                        std::memcpy(sn.conv.contents, ly.conv_pool.contents, conv_slot_bytes);
+                        std::memcpy(sn.ssm.contents, ly.ssm_pool.contents, ssm_slot_bytes);
+                    } else {
+                        const std::size_t kv_bytes = std::size_t(len) * hdr.nkv * hdr.hd * 2u;
+                        std::memcpy(sn.k.contents, ly.k_cache.contents, kv_bytes);
+                        std::memcpy(sn.v.contents, ly.v_cache.contents, kv_bytes);
+                    }
+                }
+                snap_prompt = pids;
+                snap_valid = true;
+            };
+
+            const std::string model_id = "bonsai-2.5-27b";
+            uint64_t req_counter = 0;
+
+            auto handle_http = [&](int cfd, const HttpRequest& req) {
+                std::string path = req.path;
+                const std::size_t qpos = path.find('?');
+                if (qpos != std::string::npos) path = path.substr(0, qpos);
+
+                if (path == "/health" && req.method == "GET") {
+                    send_json(cfd, 200, "{\"status\":\"ok\",\"model\":\"" + model_id + "\"}");
+                    return;
+                }
+                if (path == "/v1/models" && req.method == "GET") {
+                    const long long created = static_cast<long long>(std::time(nullptr));
+                    std::ostringstream body;
+                    body << "{\"object\":\"list\",\"data\":[{\"id\":\"" << model_id
+                         << "\",\"object\":\"model\",\"created\":" << created
+                         << ",\"owned_by\":\"ternary-metal-engine\"}]}";
+                    send_json(cfd, 200, body.str());
+                    return;
+                }
+                if (path == "/v1/chat/completions") {
+                    if (req.method != "POST") {
+                        send_json(cfd, 405, json_error("method not allowed; use POST"));
+                        return;
+                    }
+                    const JVal root = JsonParser(req.body).parse();
+
+                    std::vector<uint32_t> prompt_ids;
+                    const JVal* pids = root.get("prompt_ids");
+                    if (pids && pids->type == JVal::ARR) {
+                        prompt_ids = json_ids_array(*pids);
+                    } else if (const JVal* msgs = root.get("messages"); msgs && msgs->type == JVal::ARR) {
+                        for (const auto& m : msgs->arr) {
+                            if (m.type != JVal::OBJ) continue;
+                            const JVal* c = m.get("content");
+                            if (!c) continue;
+                            std::string text;
+                            if (c->type == JVal::STR) {
+                                text = c->str;
+                            } else if (c->type == JVal::ARR) {
+                                for (const auto& part : c->arr) {
+                                    if (part.type == JVal::STR) text += part.str;
+                                    else if (part.type == JVal::OBJ) {
+                                        if (const JVal* t = part.get("text"); t && t->type == JVal::STR) text += t->str;
+                                    }
+                                }
+                            }
+                            if (!prompt_ids.empty()) prompt_ids.push_back(999u);
+                            for (unsigned char ch : text) prompt_ids.push_back(1000u + uint32_t(ch));
+                        }
+                    } else if (const JVal* pr = root.get("prompt"); pr && pr->type == JVal::STR) {
+                        for (unsigned char ch : pr->str) prompt_ids.push_back(1000u + uint32_t(ch));
+                    }
+                    if (prompt_ids.empty()) {
+                        send_json(cfd, 400, json_error("empty prompt: provide prompt_ids or messages"));
+                        return;
+                    }
+                    const uint32_t P = uint32_t(prompt_ids.size());
+                    if (P > max_seq) {
+                        send_json(cfd, 400, json_error("prompt length exceeds max_seq"));
+                        return;
+                    }
+                    int max_tokens = max_new;
+                    if (const JVal* mt = root.get("max_tokens"); mt && mt->type == JVal::NUM)
+                        max_tokens = int(std::llround(mt->num));
+                    if (max_tokens < 1) max_tokens = 1;
+                    const int max_possible = int(max_seq - P) + 1;  // token0 from prefill, rest at pos P..
+                    if (max_tokens > max_possible) max_tokens = max_possible;
+                    bool stream = false;
+                    if (const JVal* st = root.get("stream"); st && st->type == JVal::BOOL) stream = st->b;
+
+                    // Prefix decision: reuse only if the new prompt strictly extends the snapshot.
+                    uint32_t reuse_len = 0;
+                    if (snap_valid && P > uint32_t(snap_prompt.size())) {
+                        bool match = true;
+                        for (std::size_t i = 0; i < snap_prompt.size(); ++i)
+                            if (prompt_ids[i] != snap_prompt[i]) { match = false; break; }
+                        if (match) reuse_len = uint32_t(snap_prompt.size());
+                    }
+                    const uint32_t suffix_len = P - reuse_len;
+                    const bool prefix_reused = (reuse_len > 0);
+
+                    double ttft_ms = 0.0;
+                    if (prefix_reused) restore_snapshot(reuse_len);
+                    else reset_gdn_state();
+                    for (auto& ly : layers) if (ly.is_linear) ly.cur_slot = 0u;
+                    std::memcpy(tok_buf.contents, prompt_ids.data() + reuse_len, std::size_t(suffix_len) * 4u);
+                    run_target_all(suffix_len, reuse_len, 0u, false, ttft_ms);
+                    uint32_t cur = static_cast<const uint32_t*>(out_tok.contents)[0];
+                    // Snapshot prompt state at position P BEFORE decode mutates state.
+                    save_snapshot(prompt_ids);
+
+                    const uint64_t cid = ++req_counter;
+                    const std::string cmpl_id = "chatcmpl-" + std::to_string(cid);
+                    const long long created = static_cast<long long>(std::time(nullptr));
+                    const char* reused_str = prefix_reused ? "1" : "0";
+
+                    if (stream) {
+                        std::ostringstream h;
+                        h << "HTTP/1.1 200 OK\r\n"
+                          << "Content-Type: text/event-stream\r\n"
+                          << "Cache-Control: no-cache\r\n"
+                          << "Connection: close\r\n"
+                          << "X-Prefix-Reused: " << reused_str << "\r\n\r\n";
+                        send_str(cfd, h.str());
+                    }
+
+                    std::vector<uint32_t> gen;
+                    gen.reserve(std::size_t(max_tokens));
+                    auto emit = [&](uint32_t tk) {
+                        gen.push_back(tk);
+                        if (!stream) return;
+                        std::string ev = "data: {\"id\":\"" + cmpl_id +
+                            "\",\"object\":\"chat.completion.chunk\",\"model\":\"" + model_id +
+                            "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" +
+                            std::to_string(tk) + "\"},\"finish_reason\":null}],\"token_id\":" +
+                            std::to_string(tk) + "}\n\n";
+                        send_str(cfd, ev);
+                    };
+                    emit(cur);
+                    uint32_t pos = P;
+                    while (int(gen.size()) < max_tokens && cur != hdr.eos_token_id) {
+                        static_cast<uint32_t*>(tok_buf.contents)[0] = cur;
+                        double dt = 0.0;
+                        cur = run_step(1u, pos, dt, false);
+                        ++pos;
+                        emit(cur);
+                    }
+                    if (stream) {
+                        std::string fin = "data: {\"id\":\"" + cmpl_id +
+                            "\",\"object\":\"chat.completion.chunk\",\"model\":\"" + model_id +
+                            "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"prefix_reused\":" +
+                            (prefix_reused ? "true" : "false") + "}\n\n";
+                        send_str(cfd, fin);
+                        send_str(cfd, "data: [DONE]\n\n");
+                    } else {
+                        std::ostringstream body;
+                        body << "{\"id\":\"" << cmpl_id << "\",\"object\":\"chat.completion\",\"created\":"
+                             << created << ",\"model\":\"" << model_id
+                             << "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"";
+                        for (std::size_t i = 0; i < gen.size(); ++i) body << (i ? "," : "") << gen[i];
+                        body << "\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":" << P
+                             << ",\"completion_tokens\":" << gen.size()
+                             << ",\"total_tokens\":" << (P + gen.size())
+                             << "},\"prefix_reused\":" << (prefix_reused ? "true" : "false")
+                             << ",\"token_ids\":[";
+                        for (std::size_t i = 0; i < gen.size(); ++i) body << (i ? "," : "") << gen[i];
+                        body << "]}";
+                        send_json(cfd, 200, body.str(), std::string("X-Prefix-Reused: ") + reused_str + "\r\n");
+                    }
+                    std::fprintf(stderr, "[serve] req#%llu prompt=%u reuse=%u suffix=%u max_tokens=%d stream=%d gen=%zu ttft=%.1fms\n",
+                                 (unsigned long long)cid, P, reuse_len, suffix_len, max_tokens, stream ? 1 : 0, gen.size(), ttft_ms);
+                    std::fflush(stderr);
+                    return;
+                }
+                send_json(cfd, 404, json_error("unknown endpoint: " + path));
+            };
+
+            std::signal(SIGPIPE, SIG_IGN);
+            const int srv = ::socket(AF_INET, SOCK_STREAM, 0);
+            if (srv < 0) throw std::runtime_error("socket() failed");
+            const int one = 1;
+            ::setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+            sockaddr_in sa{};
+            sa.sin_family = AF_INET;
+            sa.sin_port = htons(static_cast<uint16_t>(serve_port));
+            if (::inet_pton(AF_INET, bind_addr.c_str(), &sa.sin_addr) != 1) {
+                ::close(srv);
+                throw std::runtime_error("Invalid --bind address: " + bind_addr);
+            }
+            if (::bind(srv, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) < 0) {
+                const std::string err = std::strerror(errno);
+                ::close(srv);
+                throw std::runtime_error("bind() failed: " + err);
+            }
+            if (::listen(srv, 16) < 0) {
+                ::close(srv);
+                throw std::runtime_error("listen() failed");
+            }
+            std::fprintf(stderr, "[serve] listening on http://%s:%d | model=%s | max_seq=%u | OpenAI-compatible greedy SSE\n",
+                         bind_addr.c_str(), serve_port, model_id.c_str(), max_seq);
+            std::fflush(stderr);
+
+            for (;;) {
+                sockaddr_in ca{};
+                socklen_t cl = sizeof(ca);
+                const int cfd = ::accept(srv, reinterpret_cast<sockaddr*>(&ca), &cl);
+                if (cfd < 0) { if (errno == EINTR) continue; break; }
+                const timeval tv{120, 0};
+                ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+                try {
+                    HttpRequest req;
+                    if (read_http_request(cfd, req)) handle_http(cfd, req);
+                } catch (const std::exception& ex) {
+                    send_json(cfd, 400, json_error(ex.what()));
+                }
+                ::close(cfd);
+            }
+            ::close(srv);
+            return 0;
+        }
 
         std::mt19937 rng(seed);
         std::memcpy(tok_buf.contents, prompt.data(), prompt.size() * 4);
