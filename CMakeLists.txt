@@ -118,3 +118,9 @@ add_executable(ternary_llm
 )
 set_source_files_properties(src/llm_main.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
 target_link_libraries(ternary_llm PRIVATE ternary_metal)
+
+add_executable(metal41_probe
+    src/metal41_probe.mm
+)
+set_source_files_properties(src/metal41_probe.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+target_link_libraries(metal41_probe PRIVATE "-framework Metal" "-framework Foundation")

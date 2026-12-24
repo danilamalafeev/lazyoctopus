@@ -15,7 +15,7 @@ import time
 import urllib.error
 import urllib.request
 
-OK_VERDICTS = {"KEEP", "PASS_UNIT", "PASS_PARITY_ONLY"}
+OK_VERDICTS = {"KEEP", "PASS_UNIT", "PASS_PARITY_ONLY", "PASS_PROBE"}
 
 
 def http_json(method: str, url: str, payload: dict | None = None, timeout: float = 15) -> dict:
@@ -51,6 +51,9 @@ def main() -> int:
     ap.add_argument("--worktree", default="")
     ap.add_argument("--primary-metric", default="",
                     help="optional primary metric override (e.g. wall_tok_s)")
+    ap.add_argument("--probe-argv", action="append", default=[],
+                    help="probe suite only: repeatable argv element (argv[0] relative to worktree)")
+    ap.add_argument("--probe-timeout", type=int, default=1800)
     ap.add_argument("--url", default="http://127.0.0.1:8765")
     ap.add_argument("--timeout", type=float, default=1800.0)
     ap.add_argument("--poll", type=float, default=1.0)
@@ -66,6 +69,8 @@ def main() -> int:
         "validate": args.validate,
         "worktree": args.worktree or default_worktree(),
         "primary_metric": args.primary_metric,
+        "probe_argv": args.probe_argv,
+        "probe_timeout": args.probe_timeout,
     }
     try:
         sub = http_json("POST", base_url + "/submit", payload)

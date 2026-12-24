@@ -13,6 +13,7 @@
 #include <cstring>
 #include <ctime>
 #include <fstream>
+#include <map>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -173,6 +174,45 @@ static id<MTLComputePipelineState> make_pso(id<MTLDevice> dev, id<MTLLibrary> li
     }
     return p;
 }
+
+struct ProfRec { double ms = 0.0; uint64_t bytes = 0, flops = 0, calls = 0; };
+struct Profiler {
+    id<MTLCommandQueue> q = nil;
+    std::map<std::string, ProfRec> rec;
+    double total_ms = 0.0;
+    template <typename F>
+    void op(const std::string& name, uint64_t bytes, uint64_t flops, F&& fn) {
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+            fn(e);
+            [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            const double ms = ([cb GPUEndTime] - [cb GPUStartTime]) * 1e3;
+            auto& r = rec[name];
+            r.ms += ms; r.bytes += bytes; r.flops += flops; ++r.calls;
+            total_ms += ms;
+        }
+    }
+    void clear() { rec.clear(); total_ms = 0.0; }
+    void print(const std::string& label) const {
+        std::vector<std::pair<std::string, ProfRec>> v(rec.begin(), rec.end());
+        std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second.ms > b.second.ms; });
+        double sum = 0.0;
+        for (const auto& kv : v) sum += kv.second.ms;
+        std::fprintf(stderr, "PROF_KERNELS %s sum_kernel_ms=%.3f n_entries=%zu\n", label.c_str(), sum, v.size());
+        for (const auto& kv : v) {
+            const auto& r = kv.second;
+            const double pct = sum > 0 ? 100.0 * r.ms / sum : 0.0;
+            const double gbs = r.ms > 0 ? (double(r.bytes) / 1e9) / (r.ms / 1e3) : 0.0;
+            const double tops = r.ms > 0 ? (double(r.flops) / 1e12) / (r.ms / 1e3) : 0.0;
+            std::fprintf(stderr,
+                "PROF %-26s calls=%llu ms=%10.3f pct=%6.2f GB/s=%8.2f TOP/s=%7.2f bytes=%.4fGB flops=%.4fT\n",
+                kv.first.c_str(), (unsigned long long)r.calls, r.ms, pct, gbs, tops,
+                double(r.bytes) / 1e9, double(r.flops) / 1e12);
+        }
+        std::fflush(stderr);
+    }
+};
 
 static void enc_fwht(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MTLBuffer> x, id<MTLBuffer> signs,
                      id<MTLBuffer> out, id<MTLBuffer> gs, uint32_t M, uint32_t D, uint32_t block, uint32_t inverse) {
@@ -889,6 +929,7 @@ int main(int argc, char** argv) { @autoreleasepool {
         int max_new = 64; uint32_t max_seq = 1024, draft_k = 1;
         float temp = 0.0f, top_p = 0.9f, adapt_thresh = 2.0f; uint32_t seed = 42;
         bool profile = false, top5 = false, prefill_fp16 = false;
+        std::string profile_kernels; uint32_t profile_pos = 0u;
         int async_depth = 4;
         int serve_port = 0;
         int prefill_chunk = 512;  // T19: auto-chunk prefill M > 512 (0 disables; --prefill-chunk overrides)
@@ -906,6 +947,8 @@ int main(int argc, char** argv) { @autoreleasepool {
             else if (a == "--top-p" && i + 1 < argc) top_p = std::stof(argv[++i]);
             else if (a == "--seed" && i + 1 < argc) seed = static_cast<uint32_t>(std::stoul(argv[++i]));
             else if (a == "--profile") profile = true;
+            else if (a == "--profile-kernels" && i + 1 < argc) profile_kernels = argv[++i];
+            else if (a == "--profile-pos" && i + 1 < argc) profile_pos = static_cast<uint32_t>(std::stoul(argv[++i]));
             else if (a == "--top5") top5 = true;
             else if (a == "--async-depth" && i + 1 < argc) async_depth = std::max(1, std::atoi(argv[++i]));
             else if (a == "--save-prefix" && i + 1 < argc) save_prefix_path = argv[++i];
@@ -1084,15 +1127,19 @@ int main(int argc, char** argv) { @autoreleasepool {
         }
 
         // In server mode request prompts may be up to max_seq tokens; size work buffers accordingly.
-        const uint32_t max_m = (serve_port > 0)
+        uint32_t max_m = (serve_port > 0)
             ? std::max<uint32_t>(64u, max_seq)
             : std::max<uint32_t>(64u, uint32_t(prompt.size()));
+        if (profile_kernels == "decode" || profile_kernels == "verify")
+            max_m = std::max<uint32_t>(max_m, std::max<uint32_t>(profile_pos, 4u));
+        if (profile_kernels == "prefill")
+            max_m = std::max<uint32_t>(max_m, uint32_t(prompt.size()));
         auto mk = [&](std::size_t n) { return [dev newBufferWithLength:n options:MTLResourceStorageModeShared]; };
         // T19: when chunked prefill is enabled (plain CLI non-MTP path with M multiple of 256),
         // per-token work buffers only need one chunk's rows (max chunk length <= prefill_chunk),
         // cutting peak scratchpad RAM ~8x at pp4096/C=512. tok_buf still holds all prompt tokens
         // (embed reads chunk k at byte offset start*4).
-        const bool can_shrink_work = (prefill_chunk > 0) &&
+        const bool can_shrink_work = (prefill_chunk > 0) && profile_kernels != "decode" && profile_kernels != "verify" &&
             mtp_path.empty() && serve_port == 0 && load_prefix_path.empty() &&
             (uint32_t(prefill_chunk) % 256u == 0u) && (uint32_t(prompt.size()) % 256u == 0u);
         const uint32_t work_m = can_shrink_work
@@ -1470,6 +1517,468 @@ int main(int argc, char** argv) { @autoreleasepool {
                 return want_logits ? 0u : static_cast<const uint32_t*>(out_tok.contents)[0];
             }
         };
+
+
+        // ===================================================================
+        // Phase-0 kernel profiler (`--profile-kernels decode|verify|prefill`)
+        // Per-op single-dispatch command buffers -> GPUStart/End timestamps per
+        // kernel plus weight bytes / FLOPs. Default run path is untouched.
+        // ===================================================================
+        if (!profile_kernels.empty()) {
+            Profiler prof; prof.q = q;
+            auto fill_toks = [&](uint32_t n, uint32_t off = 0u) {
+                uint32_t* t = static_cast<uint32_t*>(tok_buf.contents);
+                for (uint32_t i = 0; i < n; ++i)
+                    t[off + i] = ((uint64_t(i) * 1103515245ull + 12345ull) % 50000ull) + 100ull;
+            };
+            auto wbytes = [](const Q2Proj& pr) -> uint64_t {
+                uint64_t b = uint64_t(pr.w.length) + uint64_t(pr.s.length);
+                if (pr.sma != nil) b += uint64_t(pr.sma.length);
+                return b;
+            };
+            auto prof_fwht = [&](const std::string& nm, id<MTLBuffer> x, id<MTLBuffer> signs,
+                                 id<MTLBuffer> out, id<MTLBuffer> gs, uint32_t M_p, uint32_t Dp,
+                                 uint32_t block_p, uint32_t inv_p) {
+                prof.op(nm, uint64_t(M_p) * Dp * 2u * 3u, 0u, [&](id<MTLComputeCommandEncoder> e) {
+                    enc_fwht(e, ps, x, signs, out, gs, M_p, Dp, block_p, inv_p);
+                });
+            };
+            auto prof_q2 = [&](const std::string& nm, id<MTLBuffer> x, id<MTLBuffer> gs,
+                               id<MTLBuffer> xq, id<MTLBuffer> sx, const Q2Proj& pr,
+                               id<MTLBuffer> y, uint32_t M_p) {
+                const uint32_t ng = pr.K >> 7;
+                const uint64_t wb = wbytes(pr);
+                const uint64_t fl = 2ull * uint64_t(M_p) * pr.N * pr.K;
+                if (M_p >= 8u && ps.q2_mpp32 != nil && !prefill_fp16 && ps.q2_int8_mpp != nil &&
+                    ps.q2_quant != nil && (ng & 1u) == 0u && pr.sma != nil) {
+                    uint32_t qp[4] = {M_p, pr.K, ng, 0u};
+                    prof.op("quant.x_int8", uint64_t(M_p) * pr.K * 3u + M_p * 2u, 0u,
+                        [&](id<MTLComputeCommandEncoder> e) {
+                            [e setComputePipelineState:ps.q2_quant];
+                            [e setBuffer:x offset:0 atIndex:0];
+                            [e setBuffer:xq offset:0 atIndex:1];
+                            [e setBuffer:sx offset:0 atIndex:2];
+                            [e setBytes:qp length:sizeof(qp) atIndex:3];
+                            [e dispatchThreadgroups:MTLSizeMake(M_p, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        });
+                    Q35LinearParams lpi{M_p, pr.N, pr.K, ng};
+                    prof.op("GEMM." + nm, wb, fl, [&](id<MTLComputeCommandEncoder> e) {
+                        [e setComputePipelineState:ps.q2_int8_mpp];
+                        [e setBuffer:xq offset:0 atIndex:0]; [e setBuffer:sx offset:0 atIndex:1];
+                        [e setBuffer:pr.sma offset:0 atIndex:2];
+                        [e setBuffer:pr.w offset:0 atIndex:3]; [e setBuffer:pr.s offset:0 atIndex:4];
+                        [e setBuffer:y offset:0 atIndex:5]; [e setBytes:&lpi length:sizeof(lpi) atIndex:6];
+                        [e dispatchThreadgroups:MTLSizeMake((pr.N + 63u) / 64u, (M_p + 127u) / 128u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    });
+                    return;
+                }
+                if (M_p >= 8u && ps.q2_mpp32 != nil) {
+                    const bool use64 = (M_p > 48u && ps.q2_mpp64 != nil);
+                    const bool use128 = use64 && (M_p > 96u) && ps.q2_mpp128 != nil;
+                    const uint32_t bm = use128 ? 128u : (use64 ? 64u : 32u);
+                    id<MTLComputePipelineState> mpp_ps = use128 ? ps.q2_mpp128 : (use64 ? ps.q2_mpp64 : ps.q2_mpp32);
+                    if ((ng & 1u) == 0u && use128 && ps.q2_mpp256_256 != nil && (M_p % 256u) == 0u) {
+                        Q35LinearParams lp256{M_p, pr.N, pr.K, ng};
+                        prof.op("GEMM.fp16." + nm, wb, fl, [&](id<MTLComputeCommandEncoder> e) {
+                            [e setComputePipelineState:ps.q2_mpp256_256];
+                            [e setBuffer:x offset:0 atIndex:0]; [e setBuffer:pr.w offset:0 atIndex:1];
+                            [e setBuffer:pr.s offset:0 atIndex:2]; [e setBuffer:y offset:0 atIndex:3];
+                            [e setBytes:&lp256 length:sizeof(lp256) atIndex:4];
+                            [e dispatchThreadgroups:MTLSizeMake((pr.N + 31u) / 32u, (M_p + 255u) / 256u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        });
+                        return;
+                    }
+                    if (M_p > 128u && M_p <= 512u && ps.q2_mpp256 != nil) {
+                        Q35LinearParams lp256p{M_p, pr.N, pr.K, ng};
+                        prof.op("GEMM.fp16." + nm, wb, fl, [&](id<MTLComputeCommandEncoder> e) {
+                            [e setComputePipelineState:ps.q2_mpp256];
+                            [e setBuffer:x offset:0 atIndex:0]; [e setBuffer:pr.w offset:0 atIndex:1];
+                            [e setBuffer:pr.s offset:0 atIndex:2]; [e setBuffer:y offset:0 atIndex:3];
+                            [e setBytes:&lp256p length:sizeof(lp256p) atIndex:4];
+                            [e dispatchThreadgroups:MTLSizeMake((pr.N + 31u) / 32u, (M_p + 255u) / 256u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        });
+                        return;
+                    }
+                    Q35LinearParams lp{M_p, pr.N, pr.K, ng};
+                    prof.op("GEMM.fp16." + nm, wb, fl, [&](id<MTLComputeCommandEncoder> e) {
+                        [e setComputePipelineState:mpp_ps];
+                        [e setBuffer:x offset:0 atIndex:0]; [e setBuffer:pr.w offset:0 atIndex:1];
+                        [e setBuffer:pr.s offset:0 atIndex:2]; [e setBuffer:y offset:0 atIndex:3];
+                        [e setBytes:&lp length:sizeof(lp) atIndex:4];
+                        [e dispatchThreadgroups:MTLSizeMake((pr.N + 63u) / 64u, (M_p + bm - 1u) / bm, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    });
+                    return;
+                }
+                const uint32_t n_tg = (pr.N + 7u) / 8u;
+                const uint32_t full4 = M_p >> 2;
+                if (full4 > 0u) {
+                    Q35LinearParams lp{full4 * 4u, pr.N, pr.K, ng};
+                    const uint64_t fl4 = 2ull * uint64_t(full4 * 4u) * pr.N * pr.K;
+                    prof.op("GEMV." + nm + "_m4", wb, fl4, [&](id<MTLComputeCommandEncoder> e) {
+                        [e setComputePipelineState:ps.q2_m4];
+                        [e setBuffer:x offset:0 atIndex:0]; [e setBuffer:pr.w offset:0 atIndex:1]; [e setBuffer:pr.s offset:0 atIndex:2];
+                        [e setBuffer:y offset:0 atIndex:3]; [e setBuffer:gs offset:0 atIndex:4]; [e setBytes:&lp length:sizeof(lp) atIndex:5];
+                        [e dispatchThreadgroups:MTLSizeMake(n_tg, full4, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    });
+                }
+                const uint32_t rem = M_p & 3u;
+                if (rem > 0u) {
+                    const uint32_t done = full4 * 4u;
+                    Q35LinearParams lp{rem, pr.N, pr.K, ng};
+                    id<MTLComputePipelineState> p = (rem == 1u) ? ps.q2_m1 : (rem == 2u) ? ps.q2_m2 : ps.q2_m3;
+                    const uint64_t flr = 2ull * uint64_t(rem) * pr.N * pr.K;
+                    prof.op("GEMV." + nm + "_m" + std::to_string(rem), wb, flr, [&](id<MTLComputeCommandEncoder> e) {
+                        [e setComputePipelineState:p];
+                        [e setBuffer:x offset:NSUInteger(done) * pr.K * 2u atIndex:0]; [e setBuffer:pr.w offset:0 atIndex:1];
+                        [e setBuffer:pr.s offset:0 atIndex:2];
+                        [e setBuffer:y offset:NSUInteger(done) * pr.N * 2u atIndex:3];
+                        [e setBuffer:gs offset:NSUInteger(done) * ng * 4u atIndex:4]; [e setBytes:&lp length:sizeof(lp) atIndex:5];
+                        [e dispatchThreadgroups:MTLSizeMake(n_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    });
+                }
+            };
+            auto prof_attn = [&](const Q35Layer& ly, uint32_t M_p, uint32_t pos_p) {
+                const uint32_t qkv_stride = hdr.nh * 512u + 2u * hdr.nkv * 256u;
+                const uint32_t o_stride = hdr.nh * 256u;
+                const uint64_t seq_pairs = (uint64_t(M_p) * pos_p) + uint64_t(M_p) * (M_p + 1u) / 2u;
+                const uint64_t attn_fl = 4ull * hdr.hd * hdr.nh * seq_pairs;
+                if (M_p >= 8u) {
+                    Q35AttnParams ap{M_p, hdr.nh, hdr.nkv, hdr.hd, hdr.rotary_dim, pos_p, max_seq, 0u,
+                                     hdr.eps, hdr.rope_theta, 1.0f / std::sqrt(float(hdr.hd)), 0.0f};
+                    const bool use_bq16 = (hdr.hd == 256u && hdr.rotary_dim == 64u && ps.attn_prefill16 != nil);
+                    const uint32_t bq = use_bq16 ? 8u : 4u;
+                    prof.op("Attn.kv_prolog", uint64_t(M_p) * (hdr.nkv * hdr.hd * 4u + hdr.nkv * hdr.hd * 2u), 0u,
+                        [&](id<MTLComputeCommandEncoder> e) {
+                            [e setComputePipelineState:ps.attn_kv];
+                            [e setBuffer:qkv_buf offset:0 atIndex:0];
+                            [e setBuffer:ly.k_cache offset:0 atIndex:1]; [e setBuffer:ly.v_cache offset:0 atIndex:2];
+                            [e setBuffer:ly.k_norm offset:0 atIndex:3];
+                            [e setBytes:&ap length:sizeof(ap) atIndex:4];
+                            [e dispatchThreadgroups:MTLSizeMake(hdr.nkv, M_p, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        });
+                    prof.op(use_bq16 ? "Attn.prefill_bq8" : "Attn.prefill_bq4", 0u, attn_fl,
+                        [&](id<MTLComputeCommandEncoder> e) {
+                            [e setComputePipelineState:use_bq16 ? ps.attn_prefill16 : ps.attn_prefill];
+                            [e setBuffer:qkv_buf offset:0 atIndex:0];
+                            [e setBuffer:ly.k_cache offset:0 atIndex:1]; [e setBuffer:ly.v_cache offset:0 atIndex:2];
+                            [e setBuffer:attn_out offset:0 atIndex:3];
+                            [e setBuffer:ly.q_norm offset:0 atIndex:4]; [e setBuffer:ly.k_norm offset:0 atIndex:5];
+                            [e setBytes:&ap length:sizeof(ap) atIndex:6];
+                            [e dispatchThreadgroups:MTLSizeMake(hdr.nh, (M_p + bq - 1u) / bq, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        });
+                    return;
+                }
+                if (M_p <= 4u && hdr.hd == 256u && hdr.nkv > 0u && pos_p >= 256u) {
+                    Q35AttnParams ap{M_p, hdr.nh, hdr.nkv, hdr.hd, hdr.rotary_dim, pos_p, max_seq, 0u,
+                                     hdr.eps, hdr.rope_theta, 1.0f / std::sqrt(float(hdr.hd)), 0.0f};
+                    prof.op("Attn.prep", 0u, 0u, [&](id<MTLComputeCommandEncoder> e) {
+                        [e setComputePipelineState:ps.attn_prep];
+                        [e setBuffer:qkv_buf offset:0 atIndex:0];
+                        [e setBuffer:ly.k_cache offset:0 atIndex:1]; [e setBuffer:ly.v_cache offset:0 atIndex:2];
+                        [e setBuffer:attn_qrot offset:0 atIndex:3];
+                        [e setBuffer:ly.q_norm offset:0 atIndex:4]; [e setBuffer:ly.k_norm offset:0 atIndex:5];
+                        [e setBytes:&ap length:sizeof(ap) atIndex:6];
+                        [e dispatchThreadgroups:MTLSizeMake(hdr.nh, M_p, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    });
+                    id<MTLComputePipelineState> sp = (M_p == 1u) ? ps.split_stage1
+                        : (M_p == 2u) ? ps.split_stage1_b2 : (M_p == 3u) ? ps.split_stage1_b3 : ps.split_stage1_b4;
+                    prof.op("Attn.splitkv_s1_m" + std::to_string(M_p), 0u, attn_fl, [&](id<MTLComputeCommandEncoder> e) {
+                        [e setComputePipelineState:sp];
+                        [e setBuffer:attn_qrot offset:0 atIndex:0];
+                        [e setBuffer:ly.k_cache offset:0 atIndex:1]; [e setBuffer:ly.v_cache offset:0 atIndex:2];
+                        [e setBuffer:attn_part offset:0 atIndex:3];
+                        [e setBytes:&ap length:sizeof(ap) atIndex:4];
+                        [e dispatchThreadgroups:MTLSizeMake(hdr.nh, 16, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    });
+                    prof.op("Attn.splitkv_reduce", 0u, 0u, [&](id<MTLComputeCommandEncoder> e) {
+                        [e setComputePipelineState:ps.split_reduce];
+                        [e setBuffer:attn_part offset:0 atIndex:0];
+                        [e setBuffer:qkv_buf offset:0 atIndex:1];
+                        [e setBuffer:attn_out offset:0 atIndex:2];
+                        const uint32_t nh = hdr.nh, mv = M_p, stride = qkv_stride;
+                        [e setBytes:&nh length:sizeof(nh) atIndex:3];
+                        [e setBytes:&mv length:sizeof(mv) atIndex:4];
+                        [e setBytes:&stride length:sizeof(stride) atIndex:5];
+                        [e dispatchThreadgroups:MTLSizeMake(hdr.nh, M_p, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    });
+                    return;
+                }
+                prof.op("Attn.full_attn", 0u, attn_fl, [&](id<MTLComputeCommandEncoder> e) {
+                    [e setComputePipelineState:ps.full_attn];
+                    for (uint32_t m = 0; m < M_p; ++m) {
+                        Q35AttnParams ap{1u, hdr.nh, hdr.nkv, hdr.hd, hdr.rotary_dim, pos_p + m, max_seq, 0u,
+                                         hdr.eps, hdr.rope_theta, 1.0f / std::sqrt(float(hdr.hd)), 0.0f};
+                        [e setBuffer:qkv_buf offset:NSUInteger(m) * qkv_stride * 2u atIndex:0];
+                        [e setBuffer:ly.k_cache offset:0 atIndex:1]; [e setBuffer:ly.v_cache offset:0 atIndex:2];
+                        [e setBuffer:attn_out offset:NSUInteger(m) * o_stride * 2u atIndex:3];
+                        [e setBuffer:ly.q_norm offset:0 atIndex:4]; [e setBuffer:ly.k_norm offset:0 atIndex:5];
+                        [e setBytes:&ap length:sizeof(ap) atIndex:6];
+                        [e dispatchThreadgroups:MTLSizeMake(hdr.nh, 1u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    }
+                });
+            };
+            auto prof_layers = [&](uint32_t M_p, uint32_t pos_p, uint32_t snap_mode) {
+                bool saved_snaps = false;
+                for (uint32_t i = 0; i < hdr.num_layers; ++i) {
+                    const auto& ly = layers[i];
+                    prof.op("Norm.in", uint64_t(M_p) * D * 2u * 2u, 0u, [&](id<MTLComputeCommandEncoder> e) {
+                        enc_norm(e, ps, x_buf, (i == 0) ? nil : proj_out, ly.in_norm, norm_buf, M_p, D, hdr.eps);
+                    });
+                    if (ly.is_linear) {
+                        prof_fwht("FWHT.gdn_in", norm_buf, ly.gdn_signs, rot_buf, gs_buf, M_p, D, hdr.had_block, 0u);
+                        prof_q2("GDN.in_qkv", rot_buf, gs_buf, xq_buf, sx_buf, ly.in_qkv, qkv_buf, M_p);
+                        prof_q2("GDN.in_z", rot_buf, gs_buf, xq_buf, sx_buf, ly.in_z, z_buf, M_p);
+                        {
+                            Q35LinearParams lp_ab{M_p, hdr.nv, D, 0};
+                            const uint64_t ab_bytes = uint64_t(hdr.nv) * D * 2u;
+                            const uint64_t ab_fl = 2ull * M_p * hdr.nv * D;
+                            prof.op("GDN.in_a", ab_bytes, ab_fl, [&](id<MTLComputeCommandEncoder> e) {
+                                [e setComputePipelineState:ps.dense_mv];
+                                [e setBuffer:norm_buf offset:0 atIndex:0]; [e setBuffer:ly.in_a offset:0 atIndex:1];
+                                [e setBuffer:a_buf offset:0 atIndex:2]; [e setBytes:&lp_ab length:sizeof(lp_ab) atIndex:3];
+                                [e dispatchThreadgroups:MTLSizeMake((hdr.nv + 3u) / 4u, M_p, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                            });
+                            prof.op("GDN.in_b", ab_bytes, ab_fl, [&](id<MTLComputeCommandEncoder> e) {
+                                [e setComputePipelineState:ps.dense_mv];
+                                [e setBuffer:norm_buf offset:0 atIndex:0]; [e setBuffer:ly.in_b offset:0 atIndex:1];
+                                [e setBuffer:b_buf offset:0 atIndex:2]; [e setBytes:&lp_ab length:sizeof(lp_ab) atIndex:3];
+                                [e dispatchThreadgroups:MTLSizeMake((hdr.nv + 3u) / 4u, M_p, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                            });
+                        }
+                        uint32_t so[4] = {ly.cur_slot, ly.cur_slot, ly.cur_slot, ly.cur_slot};
+                        if (snap_mode != 0u) {
+                            uint32_t k = 0;
+                            for (uint32_t sl = 0; sl < n_gdn_slots && k < 4u; ++sl) if (sl != ly.cur_slot) so[k++] = sl;
+                            if (!saved_snaps) { std::memcpy(gdn_snap_slots, so, sizeof(so)); saved_snaps = true; }
+                        }
+                        uint32_t cp[4] = {M_p, conv_dim, snap_mode, ly.cur_slot};
+                        prof.op("GDN.conv", uint64_t(M_p) * conv_dim * 6u, 0u, [&](id<MTLComputeCommandEncoder> e) {
+                            [e setComputePipelineState:ps.gdn_conv];
+                            [e setBuffer:qkv_buf offset:0 atIndex:0]; [e setBuffer:ly.conv_w offset:0 atIndex:1];
+                            [e setBuffer:ly.conv_pool offset:0 atIndex:2]; [e setBuffer:conv_out offset:0 atIndex:3];
+                            [e setBytes:cp length:sizeof(cp) atIndex:4]; [e setBytes:so length:sizeof(so) atIndex:5];
+                            [e dispatchThreadgroups:MTLSizeMake((conv_dim + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        });
+                        Q35GdnParams gp{M_p, hdr.nk, hdr.nv, hdr.dk, hdr.dv, hdr.conv_k, hdr.eps, ly.cur_slot | (snap_mode << 16)};
+                        prof.op("GDN.recurrent", uint64_t(hdr.nv) * hdr.dv * hdr.dk * 4u, 0u, [&](id<MTLComputeCommandEncoder> e) {
+                            [e setComputePipelineState:ps.gdn_rec];
+                            [e setBuffer:conv_out offset:0 atIndex:0]; [e setBuffer:z_buf offset:0 atIndex:1];
+                            [e setBuffer:a_buf offset:0 atIndex:2]; [e setBuffer:b_buf offset:0 atIndex:3];
+                            [e setBuffer:ly.A_log offset:0 atIndex:4]; [e setBuffer:ly.dt_bias offset:0 atIndex:5];
+                            [e setBuffer:ly.gdn_norm offset:0 atIndex:6]; [e setBuffer:ly.ssm_pool offset:0 atIndex:7];
+                            [e setBuffer:attn_out offset:0 atIndex:8]; [e setBytes:&gp length:sizeof(gp) atIndex:9];
+                            [e setBytes:so length:sizeof(so) atIndex:10];
+                            [e dispatchThreadgroups:MTLSizeMake(hdr.nv, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        });
+                        prof_fwht("FWHT.gdn_out", attn_out, ly.out_signs, rot_buf, gs_buf, M_p, vd, hdr.had_block, 0u);
+                        prof_q2("GDN.out_proj", rot_buf, gs_buf, xq_buf, sx_buf, ly.out_proj, proj_out, M_p);
+                    } else {
+                        prof_fwht("FWHT.qkv", norm_buf, ly.qkv_signs, rot_buf, gs_buf, M_p, D, hdr.had_block, 0u);
+                        prof_q2("ATTN.qkv_proj", rot_buf, gs_buf, xq_buf, sx_buf, ly.qkv_proj, qkv_buf, M_p);
+                        prof_attn(ly, M_p, pos_p);
+                        prof_fwht("FWHT.o", attn_out, ly.o_signs, rot_buf, gs_buf, M_p, hdr.nh * hdr.hd, hdr.had_block, 0u);
+                        prof_q2("ATTN.o_proj", rot_buf, gs_buf, xq_buf, sx_buf, ly.o_proj, proj_out, M_p);
+                    }
+                    prof.op("Norm.post", uint64_t(M_p) * D * 2u * 3u, 0u, [&](id<MTLComputeCommandEncoder> e) {
+                        enc_norm(e, ps, x_buf, proj_out, ly.post_norm, norm_buf, M_p, D, hdr.eps);
+                    });
+                    prof_fwht("FWHT.gu", norm_buf, ly.gu_signs, rot_buf, gs_buf, M_p, D, hdr.had_block, 0u);
+                    prof_q2("MLP.gu_proj", rot_buf, gs_buf, xq_buf, sx_buf, ly.gu_proj, gu_buf, M_p);
+                    prof.op("SwiGLU", uint64_t(M_p) * Dff * 6u, 0u, [&](id<MTLComputeCommandEncoder> e) {
+                        uint32_t sp[2] = {M_p, Dff};
+                        [e setComputePipelineState:ps.swiglu];
+                        [e setBuffer:gu_buf offset:0 atIndex:0]; [e setBuffer:act_buf offset:0 atIndex:1];
+                        [e setBytes:sp length:sizeof(sp) atIndex:2];
+                        [e dispatchThreadgroups:MTLSizeMake((Dff + 15u) / 16u, M_p, 1) threadsPerThreadgroup:MTLSizeMake(16, 1, 1)];
+                    });
+                    prof_fwht("FWHT.down", act_buf, ly.down_signs, rot_buf, gs_buf, M_p, Dff, hdr.had_block, 0u);
+                    prof_q2("MLP.down_proj", rot_buf, gs_buf, xq_buf, sx_buf, ly.down_proj, proj_out, M_p);
+                }
+            };
+
+            if (profile_kernels == "decode") {
+                if (profile_pos > 0u) {
+                    fill_toks(profile_pos);
+                    double pre_ms = 0.0;
+                    run_step(profile_pos, 0u, pre_ms, false);
+                }
+                static_cast<uint32_t*>(tok_buf.contents)[0] = 12345u % V;
+                double ref_ms = 0.0;
+                run_step(1u, profile_pos, ref_ms, false);
+                static_cast<uint32_t*>(tok_buf.contents)[0] = 12345u % V;
+                prof.clear();
+                {
+                    uint32_t ep[4] = {1u, D, V, 0};
+                    prof.op("embed", uint64_t(D) * 2u + uint64_t(D / 16u) * 4u, 0u, [&](id<MTLComputeCommandEncoder> e) {
+                        [e setComputePipelineState:ps.embed];
+                        [e setBuffer:tok_buf offset:0 atIndex:0]; [e setBuffer:emb.w offset:0 atIndex:1];
+                        [e setBuffer:emb.s offset:0 atIndex:2]; [e setBuffer:x_buf offset:0 atIndex:3];
+                        [e setBytes:ep length:sizeof(ep) atIndex:4];
+                        [e dispatchThreadgroups:MTLSizeMake(((D / 16u) + 127u) / 128u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    });
+                    prof_fwht("FWHT.embed", x_buf, emb_signs, x_buf, gs_buf, 1u, D, hdr.had_block, 1u);
+                    prof_layers(1u, profile_pos, 0u);
+                    Q35NormParams np{1u, D, hdr.eps, 0};
+                    prof.op("Norm.final_fused", uint64_t(D) * 2u * 4u, 0u, [&](id<MTLComputeCommandEncoder> e) {
+                        [e setComputePipelineState:ps.fused_add_rms];
+                        [e setBuffer:x_buf offset:0 atIndex:0]; [e setBuffer:proj_out offset:0 atIndex:1];
+                        [e setBuffer:final_norm offset:0 atIndex:2]; [e setBuffer:norm_buf offset:0 atIndex:3];
+                        [e setBytes:&np length:sizeof(np) atIndex:4];
+                        [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    });
+                    prof_fwht("FWHT.lm_head", norm_buf, lm_signs, rot_buf, gs_buf, 1u, D, hdr.had_block, 0u);
+                    uint32_t vp[2] = {V, D};
+                    prof.op("lm_head.gemv_argmax", uint64_t(lm_h.w.length) + uint64_t(lm_h.s.length),
+                        2ull * uint64_t(V) * D, [&](id<MTLComputeCommandEncoder> e) {
+                        [e setComputePipelineState:ps.lm_arg];
+                        [e setBuffer:rot_buf offset:0 atIndex:0]; [e setBuffer:lm_h.w offset:0 atIndex:1];
+                        [e setBuffer:lm_h.s offset:0 atIndex:2]; [e setBuffer:tg_v offset:0 atIndex:3];
+                        [e setBuffer:tg_i offset:0 atIndex:4]; [e setBuffer:gs_buf offset:0 atIndex:5];
+                        [e setBytes:vp length:sizeof(vp) atIndex:6];
+                        [e dispatchThreadgroups:MTLSizeMake(lm_tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    });
+                    prof.op("argmax_reduce", uint64_t(lm_tgs) * 8u, 0u, [&](id<MTLComputeCommandEncoder> e) {
+                        [e setComputePipelineState:ps.arg_red];
+                        [e setBuffer:tg_v offset:0 atIndex:0]; [e setBuffer:tg_i offset:0 atIndex:1];
+                        [e setBuffer:out_tok offset:0 atIndex:2]; [e setBytes:&lm_tgs length:sizeof(lm_tgs) atIndex:3];
+                        [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    });
+                    char lbl[128];
+                    std::snprintf(lbl, sizeof(lbl), "decode M=1 pos=%u ref_single_cb=%.3fms kernel_sum=%.3fms gap=%.3fms",
+                                  profile_pos, ref_ms, prof.total_ms, ref_ms - prof.total_ms);
+                    prof.print(lbl);
+                }
+                return 0;
+            }
+            if (profile_kernels == "verify") {
+                if (profile_pos > 0u) {
+                    fill_toks(profile_pos);
+                    double pre_ms = 0.0;
+                    run_step(profile_pos, 0u, pre_ms, false);
+                }
+                fill_toks(4u);
+                for (uint32_t M_p = 2u; M_p <= 4u; ++M_p) {
+                    double ref_ms = 0.0;
+                    run_target_all(M_p, profile_pos, 1u, true, ref_ms);
+                    fill_toks(4u);
+                    prof.clear();
+                    uint32_t ep[4] = {M_p, D, V, 0};
+                    prof.op("embed", uint64_t(M_p) * D * 2u + uint64_t(M_p) * (D / 16u) * 4u, 0u, [&](id<MTLComputeCommandEncoder> e) {
+                        [e setComputePipelineState:ps.embed];
+                        [e setBuffer:tok_buf offset:0 atIndex:0]; [e setBuffer:emb.w offset:0 atIndex:1];
+                        [e setBuffer:emb.s offset:0 atIndex:2]; [e setBuffer:x_buf offset:0 atIndex:3];
+                        [e setBytes:ep length:sizeof(ep) atIndex:4];
+                        [e dispatchThreadgroups:MTLSizeMake(((D / 16u) + 127u) / 128u, M_p, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    });
+                    prof_fwht("FWHT.embed", x_buf, emb_signs, x_buf, gs_buf, M_p, D, hdr.had_block, 1u);
+                    prof_layers(M_p, profile_pos, 1u);
+                    prof.op("Norm.final", uint64_t(M_p) * D * 2u * 3u, 0u, [&](id<MTLComputeCommandEncoder> e) {
+                        enc_norm(e, ps, x_buf, proj_out, final_norm, norm_buf, M_p, D, hdr.eps);
+                    });
+                    prof_fwht("FWHT.lm_head", norm_buf, lm_signs, rot_buf, gs_buf, M_p, D, hdr.had_block, 0u);
+                    uint32_t vp[2] = {V, D};
+                    id<MTLComputePipelineState> lmp = (M_p == 2u) ? ps.lm2 : (M_p == 3u) ? ps.lm3 : ps.lm4;
+                    const uint32_t rpt = (M_p == 2u) ? 16u : 8u;
+                    const uint32_t ntgs = (V + rpt - 1u) / rpt;
+                    prof.op("lm_head.mt_m" + std::to_string(M_p), uint64_t(lm_h.w.length) + uint64_t(lm_h.s.length),
+                        2ull * M_p * V * D, [&](id<MTLComputeCommandEncoder> e) {
+                        [e setComputePipelineState:lmp];
+                        [e setBuffer:rot_buf offset:0 atIndex:0]; [e setBuffer:lm_h.w offset:0 atIndex:1];
+                        [e setBuffer:lm_h.s offset:0 atIndex:2]; [e setBuffer:tg_v offset:0 atIndex:3];
+                        [e setBuffer:tg_i offset:0 atIndex:4]; [e setBuffer:gs_buf offset:0 atIndex:5];
+                        [e setBytes:vp length:sizeof(vp) atIndex:6];
+                        [e dispatchThreadgroups:MTLSizeMake(ntgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(rpt * 8u, 1, 1)];
+                    });
+                    prof.op("argmax_mt", uint64_t(ntgs) * 8u * M_p, 0u, [&](id<MTLComputeCommandEncoder> e) {
+                        [e setComputePipelineState:ps.arg_red_mt];
+                        [e setBuffer:tg_v offset:0 atIndex:0]; [e setBuffer:tg_i offset:0 atIndex:1];
+                        [e setBuffer:out_tok offset:0 atIndex:2]; [e setBytes:&ntgs length:sizeof(ntgs) atIndex:3];
+                        [e dispatchThreadgroups:MTLSizeMake(M_p, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    });
+                    char lbl[128];
+                    std::snprintf(lbl, sizeof(lbl), "verify M=%u pos=%u ref_single_cb=%.3fms kernel_sum=%.3fms gap=%.3fms",
+                                  M_p, profile_pos, ref_ms, prof.total_ms, ref_ms - prof.total_ms);
+                    prof.print(lbl);
+                }
+                return 0;
+            }
+            if (profile_kernels == "prefill") {
+                const uint32_t M_p = uint32_t(prompt.size());
+                std::memcpy(tok_buf.contents, prompt.data(), std::size_t(M_p) * 4u);
+                double ref_ms = 0.0;
+                run_step(M_p, 0u, ref_ms, false);
+                std::memcpy(tok_buf.contents, prompt.data(), std::size_t(M_p) * 4u);
+                prof.clear();
+                const bool chunked = chunk_enabled_for(M_p);
+                uint32_t last_len = M_p;
+                double chunk_sum_before = 0.0;
+                if (chunked) {
+                    const uint32_t C = uint32_t(prefill_chunk);
+                    for (uint32_t c0 = 0u; c0 < M_p; c0 += C) {
+                        const uint32_t clen = std::min(C, M_p - c0);
+                        last_len = clen;
+                        chunk_sum_before = prof.total_ms;
+                        uint32_t ep[4] = {clen, D, V, 0};
+                        prof.op("embed", uint64_t(clen) * D * 2u + uint64_t(clen) * (D / 16u) * 4u, 0u,
+                            [&](id<MTLComputeCommandEncoder> e) {
+                            [e setComputePipelineState:ps.embed];
+                            [e setBuffer:tok_buf offset:NSUInteger(c0) * 4u atIndex:0];
+                            [e setBuffer:emb.w offset:0 atIndex:1]; [e setBuffer:emb.s offset:0 atIndex:2];
+                            [e setBuffer:x_buf offset:0 atIndex:3]; [e setBytes:ep length:sizeof(ep) atIndex:4];
+                            [e dispatchThreadgroups:MTLSizeMake(((D / 16u) + 127u) / 128u, clen, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        });
+                        prof_fwht("FWHT.embed", x_buf, emb_signs, x_buf, gs_buf, clen, D, hdr.had_block, 1u);
+                        prof_layers(clen, c0, 0u);
+                        std::fprintf(stderr, "PROF_CHUNK idx=%u c0=%u clen=%u sum_kernel_ms=%.3f\n",
+                                     c0 / C, c0, clen, prof.total_ms - chunk_sum_before);
+                    }
+                } else {
+                    uint32_t ep[4] = {M_p, D, V, 0};
+                    prof.op("embed", uint64_t(M_p) * D * 2u + uint64_t(M_p) * (D / 16u) * 4u, 0u, [&](id<MTLComputeCommandEncoder> e) {
+                        [e setComputePipelineState:ps.embed];
+                        [e setBuffer:tok_buf offset:0 atIndex:0]; [e setBuffer:emb.w offset:0 atIndex:1];
+                        [e setBuffer:emb.s offset:0 atIndex:2]; [e setBuffer:x_buf offset:0 atIndex:3];
+                        [e setBytes:ep length:sizeof(ep) atIndex:4];
+                        [e dispatchThreadgroups:MTLSizeMake(((D / 16u) + 127u) / 128u, M_p, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    });
+                    prof_fwht("FWHT.embed", x_buf, emb_signs, x_buf, gs_buf, M_p, D, hdr.had_block, 1u);
+                    prof_layers(M_p, 0u, 0u);
+                    std::fprintf(stderr, "PROF_CHUNK idx=0 c0=0 clen=%u sum_kernel_ms=%.3f\n", M_p, prof.total_ms);
+                }
+                const NSUInteger loff = NSUInteger(last_len - 1u) * D * 2u;
+                Q35NormParams np{1u, D, hdr.eps, 0};
+                prof.op("Tail.final_fused_norm", uint64_t(D) * 8u, 0u, [&](id<MTLComputeCommandEncoder> e) {
+                    [e setComputePipelineState:ps.fused_add_rms];
+                    [e setBuffer:x_buf offset:loff atIndex:0]; [e setBuffer:proj_out offset:loff atIndex:1];
+                    [e setBuffer:final_norm offset:0 atIndex:2]; [e setBuffer:norm_buf offset:0 atIndex:3];
+                    [e setBytes:&np length:sizeof(np) atIndex:4];
+                    [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                });
+                prof_fwht("Tail.fwht_lm_head", norm_buf, lm_signs, rot_buf, gs_buf, 1u, D, hdr.had_block, 0u);
+                uint32_t vp[2] = {V, D};
+                prof.op("Tail.lm_head.gemv_argmax", uint64_t(lm_h.w.length) + uint64_t(lm_h.s.length),
+                    2ull * uint64_t(V) * D, [&](id<MTLComputeCommandEncoder> e) {
+                    [e setComputePipelineState:ps.lm_arg];
+                    [e setBuffer:rot_buf offset:0 atIndex:0]; [e setBuffer:lm_h.w offset:0 atIndex:1];
+                    [e setBuffer:lm_h.s offset:0 atIndex:2]; [e setBuffer:tg_v offset:0 atIndex:3];
+                    [e setBuffer:tg_i offset:0 atIndex:4]; [e setBuffer:gs_buf offset:0 atIndex:5];
+                    [e setBytes:vp length:sizeof(vp) atIndex:6];
+                    [e dispatchThreadgroups:MTLSizeMake(lm_tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                });
+                prof.op("Tail.argmax_reduce", uint64_t(lm_tgs) * 8u, 0u, [&](id<MTLComputeCommandEncoder> e) {
+                    [e setComputePipelineState:ps.arg_red];
+                    [e setBuffer:tg_v offset:0 atIndex:0]; [e setBuffer:tg_i offset:0 atIndex:1];
+                    [e setBuffer:out_tok offset:0 atIndex:2]; [e setBytes:&lm_tgs length:sizeof(lm_tgs) atIndex:3];
+                    [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                });
+                char lbl[160];
+                std::snprintf(lbl, sizeof(lbl), "prefill M=%u chunk=%d ref_single_cb=%.3fms kernel_sum=%.3fms gap=%.3fms",
+                              M_p, chunk_enabled_for(M_p) ? prefill_chunk : 0, ref_ms, prof.total_ms, ref_ms - prof.total_ms);
+                prof.print(lbl);
+                return 0;
+            }
+            throw std::runtime_error("Unknown --profile-kernels mode: " + profile_kernels + " (use decode|verify|prefill)");
+        }
 
         // ===================================================================
         // T05: thin OpenAI-compatible HTTP SSE server (--serve <port>)
