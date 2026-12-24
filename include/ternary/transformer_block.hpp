@@ -84,6 +84,7 @@ struct BlockWorkspace {
     MetalBuffer v_split;      // [max_m, kv_dim] FP16
     MetalBuffer aux_buf;      // [256] FP32 (aux[0]=x_sum, [1..32]=head_ss, [33..63]=head_xsum)
     MetalBuffer split_kv_buf; // [32 * 8 * 130] FP32 (Split-KV Flash-Decoding partials)
+    MetalBuffer gs_buf;       // [max_m, max(K)/128 + 2] FP32 (group sums for NOSX M-row GEMV)
 
     static BlockWorkspace allocate(MetalContext& ctx, const TransformerBlockConfig& cfg);
 };

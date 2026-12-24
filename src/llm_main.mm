@@ -151,7 +151,8 @@ struct CachedLlmPsos {
     void* argmax_reduce = nullptr;
 };
 
-id<MTLCommandBuffer> enqueue_step(
+void encode_step_into(
+    id<MTLComputeCommandEncoder>                                 enc,
     MetalContext&                                                ctx,
     const CachedLlmPsos&                                         psos,
     const TransformerBlockConfig&                                cfg,
@@ -179,13 +180,11 @@ id<MTLCommandBuffer> enqueue_step(
     std::size_t                                                  pos_offset,
     uint32_t                                                     vocab_size,
     int                                                          lm_mode_id, // 0=fp16, 1=q8, 2=q4
-    float                                                        temp
+    float                                                        temp,
+    KernelKind                                                   decode_ov = KernelKind::AutoRoute,
+    KernelKind                                                   prefill_ov = KernelKind::AutoRoute
 ) {
-    @autoreleasepool {
-        id<MTLCommandQueue>          q   = (__bridge id<MTLCommandQueue>)ctx.get_command_queue();
-        id<MTLCommandBuffer>         cb  = [q commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-
+    {
         const uint32_t D = static_cast<uint32_t>(cfg.hidden_size);
         struct alignas(16) EmbedP { uint32_t M, D, V, pad; } ep{static_cast<uint32_t>(M), D, vocab_size, 0u};
         if (lm_mode_id == 3) {
@@ -212,7 +211,7 @@ id<MTLCommandBuffer> enqueue_step(
             std::swap(shared_ws.k_cache, k_caches[l]);
             std::swap(shared_ws.v_cache, v_caches[l]);
             layers[l]->encode((__bridge void*)enc, cur, cur, shared_ws, M, pos_offset, true,
-                              KernelKind::AutoRoute, KernelKind::AutoRoute,
+                              decode_ov, prefill_ov,
                               fuse_layers, (fuse_layers && l > 0) ? &pending_res : nullptr);
             std::swap(shared_ws.k_cache, k_caches[l]);
             std::swap(shared_ws.v_cache, v_caches[l]);
@@ -369,6 +368,47 @@ id<MTLCommandBuffer> enqueue_step(
             [enc setBytes:&V length:sizeof(V) atIndex:2];
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         }
+    }
+}
+
+id<MTLCommandBuffer> enqueue_step(
+    MetalContext&                                                ctx,
+    const CachedLlmPsos&                                         psos,
+    const TransformerBlockConfig&                                cfg,
+    const std::vector<std::unique_ptr<TernaryTransformerBlock>>& layers,
+    std::vector<MetalBuffer>&                                    k_caches,
+    std::vector<MetalBuffer>&                                    v_caches,
+    BlockWorkspace&                                              shared_ws,
+    const MetalBuffer&                                           embed_buf,
+    const MetalBuffer&                                           embed_scale_buf,
+    const MetalBuffer&                                           lm_f16_buf,
+    const MetalBuffer&                                           lm_q8_buf,
+    const MetalBuffer&                                           lm_scale_buf,
+    const MetalBuffer&                                           final_norm_buf,
+    MetalBuffer&                                                 tok_in_buf,
+    NSUInteger                                                   tok_in_off,
+    MetalBuffer&                                                 h_a,
+    MetalBuffer&                                                 h_b,
+    MetalBuffer&                                                 norm_last,
+    MetalBuffer&                                                 logits_buf,
+    MetalBuffer&                                                 tg_vals_buf,
+    MetalBuffer&                                                 tg_idxs_buf,
+    MetalBuffer&                                                 tok_out_buf,
+    NSUInteger                                                   tok_out_off,
+    std::size_t                                                  M,
+    std::size_t                                                  pos_offset,
+    uint32_t                                                     vocab_size,
+    int                                                          lm_mode_id,
+    float                                                        temp
+) {
+    @autoreleasepool {
+        id<MTLCommandQueue>          q   = (__bridge id<MTLCommandQueue>)ctx.get_command_queue();
+        id<MTLCommandBuffer>         cb  = [q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        encode_step_into(enc, ctx, psos, cfg, layers, k_caches, v_caches, shared_ws,
+                         embed_buf, embed_scale_buf, lm_f16_buf, lm_q8_buf, lm_scale_buf, final_norm_buf,
+                         tok_in_buf, tok_in_off, h_a, h_b, norm_last, logits_buf, tg_vals_buf, tg_idxs_buf,
+                         tok_out_buf, tok_out_off, M, pos_offset, vocab_size, lm_mode_id, temp);
         [enc endEncoding];
         [cb commit];
         return cb;
@@ -420,6 +460,560 @@ uint32_t run_step(
     return sample_top_p(static_cast<const float*>(logits_buf.data()), vocab_size, temp, top_p, res_scale, rng);
 }
 
+// ============================================================================
+// Cross-model speculative decoding (target = 8B, draft = 1.7B, shared tokenizer)
+// ============================================================================
+struct SpecModel {
+    LoctHeader            hdr{};
+    TransformerBlockConfig cfg;
+    int                   eff_lm_mode = 3;
+    float                 res_scale = 1.0f;
+    std::vector<std::unique_ptr<TernaryTransformerBlock>> layers;
+    std::vector<MetalBuffer> k_caches, v_caches;
+    BlockWorkspace        ws;
+    MetalBuffer embed_buf, embed_scale_buf, final_norm_buf, lm_f16_buf, lm_q8_buf, lm_scale_buf;
+    MetalBuffer tok_ids_buf, h_a, h_b, norm_last, logits_buf, tg_vals_buf, tg_idxs_buf, out_tok_buf;
+    MetalBuffer norm_rows, logits_m_buf, pred_tok_buf;
+    std::size_t V = 0, D = 0, total_layer_bytes = 0;
+};
+
+std::unique_ptr<SpecModel> load_spec_model(
+    MetalContext&       ctx,
+    const std::string&  path,
+    std::size_t         max_seq,
+    std::size_t         max_batch
+) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) throw std::runtime_error("Cannot open model: " + path);
+    auto m = std::make_unique<SpecModel>();
+    ifs.read(reinterpret_cast<char*>(&m->hdr), sizeof(m->hdr));
+    if (!ifs || std::memcmp(m->hdr.magic, "LOCT0001", 8) != 0) throw std::runtime_error("Bad .loct magic: " + path);
+    if (m->hdr.version != 2) throw std::runtime_error("--draft-model/--spec-k requires LOCT v2 g128 models: " + path);
+
+    TransformerBlockConfig& cfg = m->cfg;
+    cfg.hidden_size       = m->hdr.hidden_size;
+    cfg.num_heads         = m->hdr.num_heads;
+    cfg.num_kv_heads      = m->hdr.num_kv_heads;
+    cfg.head_dim          = m->hdr.head_dim;
+    cfg.intermediate_size = m->hdr.intermediate_size;
+    cfg.max_seq_len       = max_seq;
+    cfg.max_batch_m       = max_batch;
+    cfg.ffn_act           = m->hdr.ffn_act ? FFNActivation::ReLU2 : FFNActivation::SwiGLU;
+    cfg.has_subln         = m->hdr.has_subln != 0;
+    const float res_scale = (cfg.has_subln && cfg.ffn_act == FFNActivation::ReLU2) ? 0.125f : 1.0f;
+    m->res_scale          = res_scale;
+    cfg.rms_norm_eps      = m->hdr.rms_norm_eps * res_scale * res_scale;
+    cfg.rope_theta        = m->hdr.rope_theta;
+
+    LoctV2Ext v2{};
+    ifs.read(reinterpret_cast<char*>(&v2), sizeof(v2));
+    std::vector<float> rope_inv_freq(cfg.head_dim / 2);
+    ifs.read(reinterpret_cast<char*>(rope_inv_freq.data()), rope_inv_freq.size() * sizeof(float));
+    if (!ifs) throw std::runtime_error("Truncated .loct v2 extension header: " + path);
+    cfg.has_qk_norm = (v2.has_qk_norm != 0);
+    cfg.attn_mscale = v2.attn_mscale;
+    if (!v2.quant_embed) throw std::runtime_error("Specdec models must be LOCT v2 quant_embed (g128): " + path);
+
+    m->eff_lm_mode = 3;
+    m->V = m->hdr.vocab_size;
+    m->D = m->hdr.hidden_size;
+    const std::size_t V = m->V, D = m->D;
+    std::vector<uint16_t> fn_host(D);
+    G128ProjData emb_g = read_g128_proj(ifs);
+    ifs.read(reinterpret_cast<char*>(fn_host.data()), fn_host.size() * sizeof(uint16_t));
+    if (!ifs) throw std::runtime_error("Truncated final norm: " + path);
+    m->final_norm_buf = ctx.allocate_buffer(fn_host.size() * sizeof(uint16_t), fn_host.data());
+    if (m->hdr.tie_word_embeddings == 0) {
+        m->embed_buf       = ctx.allocate_buffer(emb_g.w_2bit_swar.size() * sizeof(uint32_t), emb_g.w_2bit_swar.data());
+        m->embed_scale_buf = ctx.allocate_buffer(emb_g.scales.size() * sizeof(uint16_t), emb_g.scales.data());
+        G128ProjData lm_g  = read_g128_proj(ifs);
+        m->lm_q8_buf       = ctx.allocate_buffer(lm_g.w_2bit_swar.size() * sizeof(uint32_t), lm_g.w_2bit_swar.data());
+        m->lm_scale_buf    = ctx.allocate_buffer(lm_g.scales.size() * sizeof(uint16_t), lm_g.scales.data());
+    } else {
+        m->lm_q8_buf       = ctx.allocate_buffer(emb_g.w_2bit_swar.size() * sizeof(uint32_t), emb_g.w_2bit_swar.data());
+        m->lm_scale_buf    = ctx.allocate_buffer(emb_g.scales.size() * sizeof(uint16_t), emb_g.scales.data());
+    }
+
+    m->layers.reserve(m->hdr.num_layers);
+    m->k_caches.reserve(m->hdr.num_layers);
+    m->v_caches.reserve(m->hdr.num_layers);
+    for (uint32_t l = 0; l < m->hdr.num_layers; ++l) {
+        G128BlockWeights gw;
+        gw.attn_norm.resize(D); gw.ffn_norm.resize(D);
+        gw.q_norm.resize(cfg.head_dim); gw.k_norm.resize(cfg.head_dim);
+        ifs.read(reinterpret_cast<char*>(gw.attn_norm.data()), D * sizeof(uint16_t));
+        ifs.read(reinterpret_cast<char*>(gw.ffn_norm.data()), D * sizeof(uint16_t));
+        ifs.read(reinterpret_cast<char*>(gw.q_norm.data()), cfg.head_dim * sizeof(uint16_t));
+        ifs.read(reinterpret_cast<char*>(gw.k_norm.data()), cfg.head_dim * sizeof(uint16_t));
+        gw.rope_inv_freq = rope_inv_freq;
+        gw.w_qkv = read_g128_proj(ifs);
+        gw.w_o = read_g128_proj(ifs);
+        gw.w_gate_up = read_g128_proj(ifs);
+        gw.w_down = read_g128_proj(ifs);
+        if (!ifs) throw std::runtime_error("Truncated layer weights: " + path);
+        m->layers.push_back(std::make_unique<TernaryTransformerBlock>(ctx, cfg, gw, 8));
+        m->total_layer_bytes += m->layers.back()->allocated_weight_bytes();
+        m->k_caches.push_back(ctx.allocate_buffer(cfg.max_seq_len * cfg.kv_dim() * sizeof(uint16_t)));
+        m->v_caches.push_back(ctx.allocate_buffer(cfg.max_seq_len * cfg.kv_dim() * sizeof(uint16_t)));
+    }
+    m->ws = BlockWorkspace::allocate(ctx, cfg);
+    const std::size_t Mmax = cfg.max_batch_m;
+    m->tok_ids_buf  = ctx.allocate_buffer(std::max<std::size_t>(Mmax, 16) * sizeof(uint32_t));
+    m->h_a          = ctx.allocate_buffer(Mmax * D * sizeof(uint16_t));
+    m->h_b          = ctx.allocate_buffer(Mmax * D * sizeof(uint16_t));
+    m->norm_last    = ctx.allocate_buffer(D * sizeof(uint16_t));
+    m->logits_buf   = ctx.allocate_buffer(V * sizeof(float));
+    const std::size_t lm_tgs = (V + 7) / 8;
+    m->tg_vals_buf  = ctx.allocate_buffer(lm_tgs * sizeof(float));
+    m->tg_idxs_buf  = ctx.allocate_buffer(lm_tgs * sizeof(uint32_t));
+    m->out_tok_buf  = ctx.allocate_buffer(sizeof(uint32_t));
+    m->norm_rows    = ctx.allocate_buffer(Mmax * D * sizeof(uint16_t));
+    m->logits_m_buf = ctx.allocate_buffer(Mmax * V * sizeof(float));
+    m->pred_tok_buf = ctx.allocate_buffer(Mmax * sizeof(uint32_t));
+    return m;
+}
+
+inline const MetalBuffer& spec_embed_w(const SpecModel& m) {
+    return (m.eff_lm_mode == 3 && m.hdr.tie_word_embeddings != 0) ? m.lm_q8_buf : m.embed_buf;
+}
+inline const MetalBuffer& spec_embed_s(const SpecModel& m) {
+    return (m.eff_lm_mode == 3 && m.hdr.tie_word_embeddings != 0) ? m.lm_scale_buf : m.embed_scale_buf;
+}
+
+// Encode M-token batched target verify (generic M>1 path, OTF ETC) writing M predictions/logits.
+void encode_verify_step(
+    id<MTLComputeCommandEncoder> enc,
+    MetalContext&                ctx,
+    const CachedLlmPsos&         psos,
+    SpecModel&                   m,
+    const MetalBuffer&           tok_buf,
+    std::size_t                  M,
+    std::size_t                  pos_offset,
+    bool                         greedy
+) {
+    const TransformerBlockConfig& cfg = m.cfg;
+    const std::size_t D = m.D, V = m.V;
+    struct alignas(16) EmbedP { uint32_t M, D, V, pad; } ep{
+        static_cast<uint32_t>(M), static_cast<uint32_t>(D), static_cast<uint32_t>(V), 0u};
+    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)psos.embed_g128];
+    [enc setBuffer:(__bridge id<MTLBuffer>)tok_buf.view().mtl_buffer offset:0 atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)spec_embed_w(m).view().mtl_buffer offset:0 atIndex:1];
+    [enc setBuffer:(__bridge id<MTLBuffer>)spec_embed_s(m).view().mtl_buffer offset:0 atIndex:2];
+    [enc setBuffer:(__bridge id<MTLBuffer>)m.h_a.view().mtl_buffer offset:0 atIndex:3];
+    [enc setBytes:&ep length:sizeof(ep) atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake(((D / 16u) + 127u) / 128u, M, 1)
+           threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+    BufferView cur = m.h_a.view();
+    const BufferView prev_res = m.ws.proj_out.view();
+    for (std::size_t l = 0; l < m.layers.size(); ++l) {
+        std::swap(m.ws.k_cache, m.k_caches[l]);
+        std::swap(m.ws.v_cache, m.v_caches[l]);
+        m.layers[l]->encode((__bridge void*)enc, cur, cur, m.ws, M, pos_offset, true,
+                            KernelKind::Gemv2BitG128MNoSx, KernelKind::AutoRoute,
+                            /*skip_final_residual=*/true, (l > 0) ? &prev_res : nullptr);
+        std::swap(m.ws.k_cache, m.k_caches[l]);
+        std::swap(m.ws.v_cache, m.v_caches[l]);
+    }
+    struct alignas(16) NormP { uint32_t M, D; float eps; uint32_t pad; } np{
+        static_cast<uint32_t>(M), static_cast<uint32_t>(D), cfg.rms_norm_eps, 0u};
+    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)psos.fused_add_rmsnorm];
+    [enc setBuffer:(__bridge id<MTLBuffer>)cur.mtl_buffer offset:cur.offset atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)m.ws.proj_out.view().mtl_buffer offset:m.ws.proj_out.view().offset atIndex:1];
+    [enc setBuffer:(__bridge id<MTLBuffer>)m.final_norm_buf.view().mtl_buffer offset:0 atIndex:2];
+    [enc setBuffer:(__bridge id<MTLBuffer>)m.norm_rows.view().mtl_buffer offset:0 atIndex:3];
+    [enc setBytes:&np length:sizeof(np) atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+    struct alignas(16) LmP { uint32_t M, V, D, pad; } lp{
+        static_cast<uint32_t>(M), static_cast<uint32_t>(V), static_cast<uint32_t>(D), 0u};
+    const char* lm_kernel = (M == 2) ? "lm_head_gemv_2bit_g128_m2"
+                          : (M == 3) ? "lm_head_gemv_2bit_g128_m3"
+                          : (M == 4) ? "lm_head_gemv_2bit_g128_m4"
+                          : (M == 5) ? "lm_head_gemv_2bit_g128_m5"
+                                     : "lm_head_gemv_2bit_g128_m";
+    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)ctx.get_pipeline(lm_kernel)];
+    [enc setBuffer:(__bridge id<MTLBuffer>)m.norm_rows.view().mtl_buffer offset:0 atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)m.lm_q8_buf.view().mtl_buffer offset:0 atIndex:1];
+    [enc setBuffer:(__bridge id<MTLBuffer>)m.lm_scale_buf.view().mtl_buffer offset:0 atIndex:2];
+    [enc setBuffer:(__bridge id<MTLBuffer>)m.logits_m_buf.view().mtl_buffer offset:0 atIndex:3];
+    [enc setBytes:&lp length:sizeof(lp) atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake((V + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+    if (greedy) {
+        id<MTLComputePipelineState> arg = (__bridge id<MTLComputePipelineState>)psos.argmax_f32;
+        const uint32_t Vv = static_cast<uint32_t>(V);
+        for (std::size_t r = 0; r < M; ++r) {
+            [enc setComputePipelineState:arg];
+            [enc setBuffer:(__bridge id<MTLBuffer>)m.logits_m_buf.view().mtl_buffer
+                     offset:r * V * sizeof(float) atIndex:0];
+            [enc setBuffer:(__bridge id<MTLBuffer>)m.pred_tok_buf.view().mtl_buffer
+                     offset:r * sizeof(uint32_t) atIndex:1];
+            [enc setBytes:&Vv length:sizeof(Vv) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+    }
+}
+
+struct ProbDist {
+    std::vector<float> p; // dense [V]
+    float lookup(uint32_t id) const { return id < p.size() ? p[id] : 0.0f; }
+};
+
+ProbDist build_top_p_dense(const float* logits, uint32_t V, float temp, float top_p, float res_scale) {
+    ProbDist d;
+    d.p.assign(V, 0.0f);
+    float max_l = -1e30f;
+    for (uint32_t i = 0; i < V; ++i) max_l = std::max(max_l, logits[i]);
+    const float inv_t = (1.0f / res_scale) / temp;
+    struct Cand { uint32_t id; float v; };
+    std::vector<Cand> c;
+    c.reserve(1024);
+    float sum = 0.0f;
+    for (uint32_t i = 0; i < V; ++i) {
+        const float z = (logits[i] - max_l) * inv_t;
+        if (z > -18.0f) {
+            const float pv = std::exp(z);
+            c.push_back({i, pv});
+            sum += pv;
+        }
+    }
+    if (c.empty()) { d.p[0] = 1.0f; return d; }
+    std::sort(c.begin(), c.end(), [](const Cand& a, const Cand& b) {
+        return a.v > b.v || (a.v == b.v && a.id < b.id);
+    });
+    const float target = std::clamp(top_p, 0.01f, 1.0f) * sum;
+    float cum = 0.0f;
+    std::size_t keep = c.size();
+    for (std::size_t i = 0; i < c.size(); ++i) {
+        cum += c[i].v;
+        if (cum >= target) { keep = i + 1; break; }
+    }
+    float ks = 0.0f;
+    for (std::size_t i = 0; i < keep; ++i) ks += c[i].v;
+    if (ks <= 0.0f) { d.p[c[0].id] = 1.0f; return d; }
+    for (std::size_t i = 0; i < keep; ++i) d.p[c[i].id] = c[i].v / ks;
+    return d;
+}
+
+uint32_t sample_dense(const ProbDist& d, std::mt19937& rng) {
+    float s = 0.0f;
+    for (float x : d.p) s += x;
+    if (s <= 0.0f) return 0u;
+    std::uniform_real_distribution<float> u(0.0f, s);
+    const float r = u(rng);
+    float acc = 0.0f;
+    uint32_t last = 0u;
+    for (uint32_t i = 0; i < d.p.size(); ++i) {
+        if (d.p[i] > 0.0f) {
+            last = i;
+            acc += d.p[i];
+            if (acc >= r) return i;
+        }
+    }
+    return last;
+}
+
+uint32_t sample_residual_dense(const ProbDist& p, const ProbDist& q, std::mt19937& rng) {
+    const std::size_t V = p.p.size();
+    std::vector<float> res(V);
+    double sum = 0.0;
+    for (std::size_t i = 0; i < V; ++i) {
+        const float v = std::max(0.0f, p.p[i] - q.p[i]);
+        res[i] = v;
+        sum += v;
+    }
+    if (sum <= 0.0) return sample_dense(p, rng);
+    std::uniform_real_distribution<float> u(0.0f, static_cast<float>(sum));
+    const float r = u(rng);
+    float acc = 0.0f;
+    uint32_t last = 0u;
+    for (std::size_t i = 0; i < V; ++i) {
+        if (res[i] > 0.0f) {
+            last = static_cast<uint32_t>(i);
+            acc += res[i];
+            if (acc >= r) return static_cast<uint32_t>(i);
+        }
+    }
+    return last;
+}
+
+int run_specdec(
+    const std::string& target_path,
+    const std::string& draft_path,
+    const std::string& prompt_csv,
+    int                max_new,
+    std::size_t        max_seq,
+    float              temp,
+    float              top_p,
+    uint32_t           seed,
+    int                spec_k
+) {
+    auto prompt = parse_ids(prompt_csv);
+    if (prompt.empty()) throw std::runtime_error("Empty prompt");
+    const std::size_t K = static_cast<std::size_t>(std::max(1, spec_k));
+    if (K + 2 > 32) throw std::runtime_error("--spec-k must be <= 29");
+    const std::size_t Mv = K + 1;
+
+    MetalContext ctx;
+    const auto t_load0 = std::chrono::steady_clock::now();
+    const std::size_t max_batch = std::max<std::size_t>({64, prompt.size(), Mv});
+    auto target = load_spec_model(ctx, target_path, max_seq, max_batch);
+    auto draft  = load_spec_model(ctx, draft_path, max_seq, max_batch);
+    if (target->V != draft->V) throw std::runtime_error("Target and draft vocab sizes differ");
+    const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
+    std::fprintf(stderr, "Loaded target %.2f GB + draft %.2f GB weights in %.2f s | specdec K=%zu\n",
+                 target->total_layer_bytes / 1e9, draft->total_layer_bytes / 1e9, load_s, K);
+
+    CachedLlmPsos psos{
+        ctx.get_pipeline("embed_lookup_f16"),
+        ctx.get_pipeline("embed_lookup_2bit_g128"),
+        ctx.get_pipeline("rmsnorm_f16"),
+        ctx.get_pipeline("fused_add_rmsnorm_f16"),
+        ctx.get_pipeline("fused_add_rmsnorm_m1"),
+        ctx.get_pipeline("lm_head_gemv_q4"),
+        ctx.get_pipeline("lm_head_gemv_q4_argmax"),
+        ctx.get_pipeline("lm_head_gemv_q4_argmax_nosx"),
+        ctx.get_pipeline("lm_head_gemv_q8"),
+        ctx.get_pipeline("lm_head_gemv_f16"),
+        ctx.get_pipeline("lm_head_gemv_2bit_g128"),
+        ctx.get_pipeline("lm_head_gemv_2bit_g128_argmax"),
+        ctx.get_pipeline("argmax_f32"),
+        ctx.get_pipeline("argmax_reduce_f32"),
+    };
+
+    const uint32_t V = static_cast<uint32_t>(target->V);
+    const uint32_t eos = target->hdr.eos_token_id;
+    std::mt19937 rng(seed);
+    const bool greedy = (temp <= 0.0f);
+
+    // Prefill target and draft on the prompt.
+    double ttft_target_ms = 0.0, ttft_draft_ms = 0.0;
+    std::memcpy(target->tok_ids_buf.data(), prompt.data(), prompt.size() * sizeof(uint32_t));
+    const uint32_t y0 = run_step(ctx, psos, target->cfg, target->layers, target->k_caches, target->v_caches,
+                                 target->ws, spec_embed_w(*target), spec_embed_s(*target), target->embed_buf,
+                                 target->lm_q8_buf, target->lm_scale_buf, target->final_norm_buf,
+                                 target->tok_ids_buf, target->h_a, target->h_b, target->norm_last,
+                                 target->logits_buf, target->tg_vals_buf, target->tg_idxs_buf,
+                                 target->out_tok_buf, prompt.size(), 0, V, 3, temp, top_p,
+                                 target->res_scale, rng, ttft_target_ms);
+    std::memcpy(draft->tok_ids_buf.data(), prompt.data(), prompt.size() * sizeof(uint32_t));
+    run_step(ctx, psos, draft->cfg, draft->layers, draft->k_caches, draft->v_caches,
+             draft->ws, spec_embed_w(*draft), spec_embed_s(*draft), draft->embed_buf,
+             draft->lm_q8_buf, draft->lm_scale_buf, draft->final_norm_buf,
+             draft->tok_ids_buf, draft->h_a, draft->h_b, draft->norm_last,
+             draft->logits_buf, draft->tg_vals_buf, draft->tg_idxs_buf,
+             draft->out_tok_buf, prompt.size(), 0, V, 3, temp, top_p,
+             draft->res_scale, rng, ttft_draft_ms);
+    const double ttft_ms = ttft_target_ms + ttft_draft_ms;
+
+    std::vector<uint32_t> generated{y0};
+    std::size_t pos = prompt.size();
+    double decode_ms_sum = 0.0;
+    double decode_wall_ms_sum = 0.0;
+    uint32_t* tok_ptr = static_cast<uint32_t*>(target->tok_ids_buf.data());
+    uint32_t total_drafted = 0, total_accepted = 0, rounds = 0;
+
+    id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)ctx.get_command_queue();
+
+    if (greedy) {
+        bool pending_catch = false;
+        uint32_t catch_tok = 0;
+        const std::size_t pair_slot = K + 3; // [catch_tok, seed] for merged M=2 catch-up+step0
+        while (static_cast<int>(generated.size()) < max_new && pos + K + 1 <= max_seq && generated.back() != eos) {
+            const auto tw0 = std::chrono::steady_clock::now();
+            tok_ptr[0] = generated.back();
+            if (pending_catch) {
+                tok_ptr[pair_slot] = catch_tok;
+                tok_ptr[pair_slot + 1] = tok_ptr[0];
+            }
+            double round_gpu = 0.0;
+            @autoreleasepool {
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                std::size_t j_start = 0;
+                if (pending_catch) {
+                    // Merge draft catch-up (catch_tok at pos-1) and draft step 0 (seed at pos)
+                    // into one M=2 draft forward; its last-row logits predict drafts[0] -> slot 1.
+                    encode_step_into(enc, ctx, psos, draft->cfg, draft->layers, draft->k_caches, draft->v_caches,
+                                     draft->ws, spec_embed_w(*draft), spec_embed_s(*draft), draft->embed_buf,
+                                     draft->lm_q8_buf, draft->lm_scale_buf, draft->final_norm_buf,
+                                     target->tok_ids_buf, NSUInteger(pair_slot) * sizeof(uint32_t),
+                                     draft->h_a, draft->h_b, draft->norm_last, draft->logits_buf,
+                                     draft->tg_vals_buf, draft->tg_idxs_buf,
+                                     target->tok_ids_buf, NSUInteger(1) * sizeof(uint32_t),
+                                     2, pos - 1, V, 3, 0.0f,
+                                     KernelKind::Gemv2BitG128M, KernelKind::AutoRoute);
+                    j_start = 1;
+                }
+                for (std::size_t j = j_start; j < K; ++j) {
+                    encode_step_into(enc, ctx, psos, draft->cfg, draft->layers, draft->k_caches, draft->v_caches,
+                                     draft->ws, spec_embed_w(*draft), spec_embed_s(*draft), draft->embed_buf,
+                                     draft->lm_q8_buf, draft->lm_scale_buf, draft->final_norm_buf,
+                                     target->tok_ids_buf, NSUInteger(j) * sizeof(uint32_t),
+                                     draft->h_a, draft->h_b, draft->norm_last, draft->logits_buf,
+                                     draft->tg_vals_buf, draft->tg_idxs_buf,
+                                     target->tok_ids_buf, NSUInteger(j + 1) * sizeof(uint32_t),
+                                     1, pos + j, V, 3, 0.0f);
+                }
+                encode_verify_step(enc, ctx, psos, *target, target->tok_ids_buf, Mv, pos, true);
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                round_gpu = ([cb GPUEndTime] - [cb GPUStartTime]) * 1e3;
+            }
+            uint32_t drafts[32], pred[33];
+            for (std::size_t j = 0; j < K; ++j) drafts[j] = tok_ptr[j + 1];
+            const uint32_t* pp = static_cast<const uint32_t*>(target->pred_tok_buf.data());
+            for (std::size_t j = 0; j < Mv; ++j) pred[j] = pp[j];
+            uint32_t a = 0;
+            while (a < K && drafts[a] == pred[a]) ++a;
+            total_drafted += static_cast<uint32_t>(K);
+            total_accepted += a;
+            ++rounds;
+            bool cont = true;
+            for (uint32_t j = 0; j < a && cont; ++j) {
+                if (static_cast<int>(generated.size()) >= max_new) { cont = false; break; }
+                generated.push_back(drafts[j]);
+                if (drafts[j] == eos) cont = false;
+            }
+            if (cont) {
+                if (static_cast<int>(generated.size()) >= max_new) cont = false;
+                else {
+                    generated.push_back(pred[a]);
+                    if (pred[a] == eos) cont = false;
+                }
+            }
+            decode_ms_sum += round_gpu;
+            decode_wall_ms_sum += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - tw0).count();
+            if (!cont) break;
+            pos += a + 1;
+            pending_catch = (a == K);
+            if (a == K) catch_tok = drafts[K - 1];
+        }
+    } else {
+        bool pending_catch = false;
+        uint32_t catch_tok = 0;
+        std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+        while (static_cast<int>(generated.size()) < max_new && pos + K + 1 <= max_seq && generated.back() != eos) {
+            const auto tw0 = std::chrono::steady_clock::now();
+            double round_gpu = 0.0;
+            uint32_t drafts[32];
+            std::vector<ProbDist> qd(K);
+            uint32_t seed_tok = generated.back();
+            // Draft steps (host-synced: each step's logits produce next draft token).
+            for (std::size_t j = 0; j < K; ++j) {
+                static_cast<uint32_t*>(draft->tok_ids_buf.data())[0] = (j == 0) ? seed_tok : drafts[j - 1];
+                @autoreleasepool {
+                    id<MTLCommandBuffer> cb = [q commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    if (j == 0 && pending_catch) {
+                        static_cast<uint32_t*>(draft->tok_ids_buf.data())[1] = catch_tok;
+                        encode_step_into(enc, ctx, psos, draft->cfg, draft->layers, draft->k_caches, draft->v_caches,
+                                         draft->ws, spec_embed_w(*draft), spec_embed_s(*draft), draft->embed_buf,
+                                         draft->lm_q8_buf, draft->lm_scale_buf, draft->final_norm_buf,
+                                         draft->tok_ids_buf, NSUInteger(1) * sizeof(uint32_t),
+                                         draft->h_a, draft->h_b, draft->norm_last, draft->logits_buf,
+                                         draft->tg_vals_buf, draft->tg_idxs_buf,
+                                         draft->out_tok_buf, 0,
+                                         1, pos - 1, V, 3, 0.0f);
+                    }
+                    encode_step_into(enc, ctx, psos, draft->cfg, draft->layers, draft->k_caches, draft->v_caches,
+                                     draft->ws, spec_embed_w(*draft), spec_embed_s(*draft), draft->embed_buf,
+                                     draft->lm_q8_buf, draft->lm_scale_buf, draft->final_norm_buf,
+                                     draft->tok_ids_buf, 0,
+                                     draft->h_a, draft->h_b, draft->norm_last, draft->logits_buf,
+                                     draft->tg_vals_buf, draft->tg_idxs_buf,
+                                     draft->out_tok_buf, 0,
+                                     1, pos + j, V, 3, temp);
+                    [enc endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    round_gpu += ([cb GPUEndTime] - [cb GPUStartTime]) * 1e3;
+                }
+                qd[j] = build_top_p_dense(static_cast<const float*>(draft->logits_buf.data()), V, temp, top_p, draft->res_scale);
+                drafts[j] = sample_dense(qd[j], rng);
+            }
+            pending_catch = false;
+            // Target verify on [seed_tok, drafts[0..K-1]].
+            uint32_t* tp = static_cast<uint32_t*>(target->tok_ids_buf.data());
+            tp[0] = seed_tok;
+            for (std::size_t j = 0; j < K; ++j) tp[j + 1] = drafts[j];
+            @autoreleasepool {
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                encode_verify_step(enc, ctx, psos, *target, target->tok_ids_buf, Mv, pos, false);
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                round_gpu += ([cb GPUEndTime] - [cb GPUStartTime]) * 1e3;
+            }
+            const float* p_all = static_cast<const float*>(target->logits_m_buf.data());
+            uint32_t a = 0;
+            bool rejected = false;
+            uint32_t bonus_tok = 0;
+            for (std::size_t j = 0; j < K; ++j) {
+                const ProbDist pj = build_top_p_dense(p_all + j * target->V, V, temp, top_p, target->res_scale);
+                const float qp = std::max(qd[j].lookup(drafts[j]), 1e-12f);
+                const float pp = pj.lookup(drafts[j]);
+                const float ratio = pp / qp;
+                if (u01(rng) < std::min(1.0f, ratio)) {
+                    a = static_cast<uint32_t>(j + 1);
+                } else {
+                    bonus_tok = sample_residual_dense(pj, qd[j], rng);
+                    rejected = true;
+                    break;
+                }
+            }
+            if (!rejected) {
+                const ProbDist pK = build_top_p_dense(p_all + K * target->V, V, temp, top_p, target->res_scale);
+                bonus_tok = sample_dense(pK, rng);
+            }
+            total_drafted += static_cast<uint32_t>(K);
+            total_accepted += a;
+            ++rounds;
+            bool cont = true;
+            for (uint32_t j = 0; j < a && cont; ++j) {
+                if (static_cast<int>(generated.size()) >= max_new) { cont = false; break; }
+                generated.push_back(drafts[j]);
+                if (drafts[j] == eos) cont = false;
+            }
+            if (cont) {
+                if (static_cast<int>(generated.size()) >= max_new) cont = false;
+                else {
+                    generated.push_back(bonus_tok);
+                    if (bonus_tok == eos) cont = false;
+                }
+            }
+            decode_ms_sum += round_gpu;
+            decode_wall_ms_sum += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - tw0).count();
+            if (!cont) break;
+            pos += a + 1;
+            pending_catch = (a == K);
+            if (a == K) catch_tok = drafts[K - 1];
+        }
+    }
+
+    const int decode_steps = generated.empty() ? 0 : static_cast<int>(generated.size()) - 1;
+    const double tps = (decode_steps > 0) ? (1000.0 * decode_steps / decode_ms_sum) : 0.0;
+    const double wall_tps = (decode_steps > 0) ? (1000.0 * decode_steps / decode_wall_ms_sum) : 0.0;
+    std::fprintf(stderr, "SpecDec (k=%zu): rounds=%u | accept=%u/%u (%.1f%%) | %.2f tok/round\n",
+                 K, rounds, total_accepted, total_drafted,
+                 total_drafted ? 100.0 * total_accepted / total_drafted : 0.0,
+                 rounds ? double(decode_steps) / rounds : 0.0);
+    std::fprintf(stderr, "TTFT (%zu prompt tok): %.2f ms | Decode (%d tok): %.2f ms/tok GPU (%.1f tok/s) | %.2f ms/tok wall (%.1f tok/s)\n",
+                 prompt.size(), ttft_ms, decode_steps,
+                 decode_steps > 0 ? decode_ms_sum / decode_steps : 0.0, tps,
+                 decode_steps > 0 ? decode_wall_ms_sum / decode_steps : 0.0, wall_tps);
+    for (std::size_t i = 0; i < generated.size(); ++i) {
+        std::printf("%s%u", i ? "," : "", generated[i]);
+    }
+    std::printf("\n");
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -436,9 +1030,13 @@ int main(int argc, char** argv) {
         bool        profile     = false;
         bool        use_icb     = false;
         int         async_depth = 4;
+        std::string draft_model_path;
+        int         spec_k      = 3;
         for (int i = 1; i < argc; ++i) {
             std::string a = argv[i];
             if (a == "--model" && i + 1 < argc) model_path = argv[++i];
+            else if (a == "--draft-model" && i + 1 < argc) draft_model_path = argv[++i];
+            else if (a == "--spec-k" && i + 1 < argc) spec_k = std::atoi(argv[++i]);
             else if (a == "--prompt-ids" && i + 1 < argc) prompt_csv = argv[++i];
             else if (a == "--max-new" && i + 1 < argc) max_new = std::atoi(argv[++i]);
             else if (a == "--max-seq" && i + 1 < argc) max_seq = std::stoul(argv[++i]);
@@ -453,6 +1051,10 @@ int main(int argc, char** argv) {
             else if (a == "--async-depth" && i + 1 < argc) async_depth = std::max(1, std::atoi(argv[++i]));
         }
 
+        if (!draft_model_path.empty()) {
+            return run_specdec(model_path, draft_model_path, prompt_csv, max_new, max_seq,
+                               temp, top_p, seed, spec_k);
+        }
         const int lm_mode_id = (lm_mode == "q4") ? 2 : (lm_mode == "q8" ? 1 : 0);
         const KernelKind dec_k = (decode_mode == "base243_blk") ? KernelKind::GemvBase243Lut
                                : (decode_mode == "2bit_blk")    ? KernelKind::Gemv2Bit
@@ -577,7 +1179,16 @@ int main(int argc, char** argv) {
         }
         const MetalBuffer& lm_f16_ref = (hdr.tie_word_embeddings == 0 && eff_lm_mode == 0) ? lm_f16_buf : embed_buf;
 
-        const PrefillLayout pl = ctx.has_mpp_tensor_ops() ? PrefillLayout::W4A8Mpp : PrefillLayout::TwoBit;
+        const bool mpp_ok = ctx.has_mpp_tensor_ops();
+        if (mpp_ok) {
+            std::fprintf(stderr, "Metal 4.x MPP prefill ENABLED on '%s' (kernels_mpp.metal)\n", ctx.device_name().c_str());
+        } else {
+            std::fprintf(stderr,
+                "Warning: Metal 4.x MPP prefill unavailable on '%s'; falling back to Metal 3.1 2-bit prefill "
+                "(requires macOS 26+ [Metal 4.1 on macOS 27+] and an Apple M5-family GPU).\n",
+                ctx.device_name().c_str());
+        }
+        const PrefillLayout pl = mpp_ok ? PrefillLayout::W4A8Mpp : PrefillLayout::TwoBit;
         std::vector<std::unique_ptr<TernaryTransformerBlock>> layers;
         std::vector<MetalBuffer> k_caches, v_caches;
         layers.reserve(hdr.num_layers);

@@ -2,11 +2,16 @@
 #import <Metal/Metal.h>
 
 #include <algorithm>
+#include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <csignal>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fstream>
 #include <random>
 #include <sstream>
@@ -14,6 +19,12 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
 
 #include "bonsai2_mtp.hpp"
 
@@ -40,6 +51,7 @@ struct Q2Proj {
     uint32_t N = 0, K = 0;
     id<MTLBuffer> w = nil;
     id<MTLBuffer> s = nil;
+    id<MTLBuffer> sma = nil; // per-row max_g(scale)/127 (T21 per-row W int8 scale)
 };
 
 struct Q35Layer {
@@ -73,6 +85,18 @@ static Q2Proj read_q2(id<MTLDevice> dev, std::ifstream& ifs) {
     if (!ifs || (p.K & 127u) != 0u) throw std::runtime_error("Invalid Q2Proj header in .bq35");
     p.w = read_buf(dev, ifs, std::size_t(p.N) * (p.K / 16) * 4);
     p.s = read_buf(dev, ifs, std::size_t(p.N) * (p.K / 128) * 2);
+    const uint32_t ng = p.K / 128u;
+    p.sma = [dev newBufferWithLength:std::size_t(p.N) * sizeof(float) options:MTLResourceStorageModeShared];
+    {
+        const _Float16* sh = static_cast<const _Float16*>(p.s.contents);
+        float* out = static_cast<float*>(p.sma.contents);
+        for (uint32_t n = 0; n < p.N; ++n) {
+            float mx = 0.0f;
+            const _Float16* row = sh + std::size_t(n) * ng;
+            for (uint32_t g = 0; g < ng; ++g) mx = std::max(mx, static_cast<float>(row[g]));
+            out[n] = mx * (1.0f / 127.0f);
+        }
+    }
     return p;
 }
 
@@ -132,8 +156,10 @@ static uint32_t sample_residual(const ProbDist& p, const ProbDist& q, std::mt199
 struct Q35Psos {
     id<MTLComputePipelineState> fwht, rms, fused_add_rms, dense_mv, swiglu, embed, q2_m1, q2_m2, q2_m3, q2_m4;
     id<MTLComputePipelineState> lm, lm_arg, arg_red, lm_top2, top2_red, lm2, lm3, lm4, arg_red_mt, q4, q4_m2, cat2;
-    id<MTLComputePipelineState> gdn_conv, gdn_rec, full_attn;
-    id<MTLComputePipelineState> q2_mpp32, q2_mpp64;
+    id<MTLComputePipelineState> gdn_conv, gdn_rec, full_attn, attn_kv, attn_prefill, attn_prefill16;
+    id<MTLComputePipelineState> attn_prep, split_stage1, split_stage1_b2, split_stage1_b3, split_stage1_b4, split_reduce;
+    id<MTLComputePipelineState> q2_mpp32, q2_mpp64, q2_mpp128, q2_mpp128_256, q2_mpp256_256, q2_mpp256;
+    id<MTLComputePipelineState> q2_quant, q2_int8_mpp;
 };
 
 static id<MTLComputePipelineState> make_pso(id<MTLDevice> dev, id<MTLLibrary> lib, const char* nm) {
@@ -141,7 +167,10 @@ static id<MTLComputePipelineState> make_pso(id<MTLDevice> dev, id<MTLLibrary> li
     id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:nm]];
     if (!fn) throw std::runtime_error(std::string("Missing Q35 kernel: ") + nm);
     id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:fn error:&err];
-    if (!p) throw std::runtime_error(std::string("PSO error for ") + nm);
+    if (!p) {
+        std::string msg = err ? [[err localizedDescription] UTF8String] : "unknown error";
+        throw std::runtime_error(std::string("PSO error for ") + nm + ": " + msg);
+    }
     return p;
 }
 
@@ -156,13 +185,51 @@ static void enc_fwht(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MTLBu
 }
 
 static void enc_q2(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MTLBuffer> x, id<MTLBuffer> gs,
-                   const Q2Proj& pr, id<MTLBuffer> y, uint32_t M) {
+                   id<MTLBuffer> xq, id<MTLBuffer> sx, const Q2Proj& pr, id<MTLBuffer> y, uint32_t M,
+                   bool prefill_fp16 = false) {
     const uint32_t ng = pr.K >> 7;
     if (M >= 8u && ps.q2_mpp32 != nil) {
+        if (!prefill_fp16 && ps.q2_int8_mpp != nil && ps.q2_quant != nil && (ng & 1u) == 0u && pr.sma != nil) {
+            uint32_t qp[4] = {M, pr.K, ng, 0u};
+            [e setComputePipelineState:ps.q2_quant];
+            [e setBuffer:x offset:0 atIndex:0];
+            [e setBuffer:xq offset:0 atIndex:1];
+            [e setBuffer:sx offset:0 atIndex:2];
+            [e setBytes:qp length:sizeof(qp) atIndex:3];
+            [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            Q35LinearParams lpi{M, pr.N, pr.K, ng};
+            [e setComputePipelineState:ps.q2_int8_mpp];
+            [e setBuffer:xq offset:0 atIndex:0]; [e setBuffer:sx offset:0 atIndex:1];
+            [e setBuffer:pr.sma offset:0 atIndex:2];
+            [e setBuffer:pr.w offset:0 atIndex:3]; [e setBuffer:pr.s offset:0 atIndex:4];
+            [e setBuffer:y offset:0 atIndex:5]; [e setBytes:&lpi length:sizeof(lpi) atIndex:6];
+            [e dispatchThreadgroups:MTLSizeMake((pr.N + 63u) / 64u, (M + 127u) / 128u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            return;
+        }
         const bool use64 = (M > 48u && ps.q2_mpp64 != nil);
-        const uint32_t bm = use64 ? 64u : 32u;
+        const bool use128 = use64 && (M > 96u) && ps.q2_mpp128 != nil;
+        const uint32_t bm = use128 ? 128u : (use64 ? 64u : 32u);
+        id<MTLComputePipelineState> mpp_ps = use128 ? ps.q2_mpp128 : (use64 ? ps.q2_mpp64 : ps.q2_mpp32);
+        if ((ng & 1u) == 0u && use128 && ps.q2_mpp256_256 != nil && (M % 256u) == 0u) {
+            Q35LinearParams lp256{M, pr.N, pr.K, ng};
+            [e setComputePipelineState:ps.q2_mpp256_256];
+            [e setBuffer:x offset:0 atIndex:0]; [e setBuffer:pr.w offset:0 atIndex:1];
+            [e setBuffer:pr.s offset:0 atIndex:2]; [e setBuffer:y offset:0 atIndex:3];
+            [e setBytes:&lp256 length:sizeof(lp256) atIndex:4];
+            [e dispatchThreadgroups:MTLSizeMake((pr.N + 31u) / 32u, (M + 255u) / 256u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            return;
+        }
+        if (M > 128u && M <= 512u && ps.q2_mpp256 != nil) {
+            Q35LinearParams lp256p{M, pr.N, pr.K, ng};
+            [e setComputePipelineState:ps.q2_mpp256];
+            [e setBuffer:x offset:0 atIndex:0]; [e setBuffer:pr.w offset:0 atIndex:1];
+            [e setBuffer:pr.s offset:0 atIndex:2]; [e setBuffer:y offset:0 atIndex:3];
+            [e setBytes:&lp256p length:sizeof(lp256p) atIndex:4];
+            [e dispatchThreadgroups:MTLSizeMake((pr.N + 31u) / 32u, (M + 255u) / 256u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            return;
+        }
         Q35LinearParams lp{M, pr.N, pr.K, ng};
-        [e setComputePipelineState:(use64 ? ps.q2_mpp64 : ps.q2_mpp32)];
+        [e setComputePipelineState:mpp_ps];
         [e setBuffer:x offset:0 atIndex:0]; [e setBuffer:pr.w offset:0 atIndex:1];
         [e setBuffer:pr.s offset:0 atIndex:2]; [e setBuffer:y offset:0 atIndex:3];
         [e setBytes:&lp length:sizeof(lp) atIndex:4];
@@ -191,28 +258,87 @@ static void enc_q2(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MTLBuff
     }
 }
 
-static void enc_norm(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MTLBuffer> y, id<MTLBuffer> r,
-                     id<MTLBuffer> w, id<MTLBuffer> out, uint32_t M, uint32_t D, float eps) {
+static void enc_norm_off(id<MTLComputeCommandEncoder> e, const Q35Psos& ps,
+                         id<MTLBuffer> y, NSUInteger y_off, id<MTLBuffer> r, NSUInteger r_off,
+                         id<MTLBuffer> w, id<MTLBuffer> out, NSUInteger out_off,
+                         uint32_t M, uint32_t D, float eps) {
     Q35NormParams np{M, D, eps, 0};
     if (r) {
         [e setComputePipelineState:ps.fused_add_rms];
-        [e setBuffer:y offset:0 atIndex:0]; [e setBuffer:r offset:0 atIndex:1];
-        [e setBuffer:w offset:0 atIndex:2]; [e setBuffer:out offset:0 atIndex:3];
+        [e setBuffer:y offset:y_off atIndex:0]; [e setBuffer:r offset:r_off atIndex:1];
+        [e setBuffer:w offset:0 atIndex:2]; [e setBuffer:out offset:out_off atIndex:3];
         [e setBytes:&np length:sizeof(np) atIndex:4];
     } else {
         [e setComputePipelineState:ps.rms];
-        [e setBuffer:y offset:0 atIndex:0]; [e setBuffer:w offset:0 atIndex:1];
-        [e setBuffer:out offset:0 atIndex:2]; [e setBytes:&np length:sizeof(np) atIndex:3];
+        [e setBuffer:y offset:y_off atIndex:0]; [e setBuffer:w offset:0 atIndex:1];
+        [e setBuffer:out offset:out_off atIndex:2]; [e setBytes:&np length:sizeof(np) atIndex:3];
     }
     [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
+static void enc_norm(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MTLBuffer> y, id<MTLBuffer> r,
+                     id<MTLBuffer> w, id<MTLBuffer> out, uint32_t M, uint32_t D, float eps) {
+    enc_norm_off(e, ps, y, 0, r, 0, w, out, 0, M, D, eps);
+}
+
 static void enc_q35_attn(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, const Bq35Header& hdr,
                          const Q35Layer& ly, id<MTLBuffer> qkv, id<MTLBuffer> attn_out,
-                         uint32_t M, uint32_t pos, uint32_t max_seq) {
-    [e setComputePipelineState:ps.full_attn];
+                         uint32_t M, uint32_t pos, uint32_t max_seq,
+                         id<MTLBuffer> q_rot, id<MTLBuffer> part) {
     const uint32_t qkv_stride = hdr.nh * 512u + 2u * hdr.nkv * 256u;
     const uint32_t o_stride   = hdr.nh * 256u;
+    if (M >= 8u) {
+        Q35AttnParams ap{M, hdr.nh, hdr.nkv, hdr.hd, hdr.rotary_dim, pos, max_seq, 0u,
+                         hdr.eps, hdr.rope_theta, 1.0f / std::sqrt(float(hdr.hd)), 0.0f};
+        [e setComputePipelineState:ps.attn_kv];
+        [e setBuffer:qkv offset:0 atIndex:0];
+        [e setBuffer:ly.k_cache offset:0 atIndex:1]; [e setBuffer:ly.v_cache offset:0 atIndex:2];
+        [e setBuffer:ly.k_norm offset:0 atIndex:3];
+        [e setBytes:&ap length:sizeof(ap) atIndex:4];
+        [e dispatchThreadgroups:MTLSizeMake(hdr.nkv, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        const bool use_bq16 = (hdr.hd == 256u && hdr.rotary_dim == 64u && ps.attn_prefill16 != nil);
+        [e setComputePipelineState:use_bq16 ? ps.attn_prefill16 : ps.attn_prefill];
+        [e setBuffer:qkv offset:0 atIndex:0];
+        [e setBuffer:ly.k_cache offset:0 atIndex:1]; [e setBuffer:ly.v_cache offset:0 atIndex:2];
+        [e setBuffer:attn_out offset:0 atIndex:3];
+        [e setBuffer:ly.q_norm offset:0 atIndex:4]; [e setBuffer:ly.k_norm offset:0 atIndex:5];
+        [e setBytes:&ap length:sizeof(ap) atIndex:6];
+        const uint32_t bq = use_bq16 ? 8u : 4u;
+        [e dispatchThreadgroups:MTLSizeMake(hdr.nh, (M + bq - 1u) / bq, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return;
+    }
+    if (M <= 4u && hdr.hd == 256u && hdr.nkv > 0u && pos >= 256u) {
+        Q35AttnParams ap{M, hdr.nh, hdr.nkv, hdr.hd, hdr.rotary_dim, pos, max_seq, 0u,
+                         hdr.eps, hdr.rope_theta, 1.0f / std::sqrt(float(hdr.hd)), 0.0f};
+        [e setComputePipelineState:ps.attn_prep];
+        [e setBuffer:qkv offset:0 atIndex:0];
+        [e setBuffer:ly.k_cache offset:0 atIndex:1]; [e setBuffer:ly.v_cache offset:0 atIndex:2];
+        [e setBuffer:q_rot offset:0 atIndex:3];
+        [e setBuffer:ly.q_norm offset:0 atIndex:4]; [e setBuffer:ly.k_norm offset:0 atIndex:5];
+        [e setBytes:&ap length:sizeof(ap) atIndex:6];
+        [e dispatchThreadgroups:MTLSizeMake(hdr.nh, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        [e setComputePipelineState:(M == 1u) ? ps.split_stage1
+                              : (M == 2u) ? ps.split_stage1_b2
+                              : (M == 3u) ? ps.split_stage1_b3 : ps.split_stage1_b4];
+        [e setBuffer:q_rot offset:0 atIndex:0];
+        [e setBuffer:ly.k_cache offset:0 atIndex:1]; [e setBuffer:ly.v_cache offset:0 atIndex:2];
+        [e setBuffer:part offset:0 atIndex:3];
+        [e setBytes:&ap length:sizeof(ap) atIndex:4];
+        [e dispatchThreadgroups:MTLSizeMake(hdr.nh, 16, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        [e setComputePipelineState:ps.split_reduce];
+        [e setBuffer:part offset:0 atIndex:0];
+        [e setBuffer:qkv offset:0 atIndex:1];
+        [e setBuffer:attn_out offset:0 atIndex:2];
+        const uint32_t nh = hdr.nh, mv = M, stride = qkv_stride;
+        [e setBytes:&nh length:sizeof(nh) atIndex:3];
+        [e setBytes:&mv length:sizeof(mv) atIndex:4];
+        [e setBytes:&stride length:sizeof(stride) atIndex:5];
+        [e dispatchThreadgroups:MTLSizeMake(hdr.nh, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        return;
+    }
+    [e setComputePipelineState:ps.full_attn];
     for (uint32_t m = 0; m < M; ++m) {
         Q35AttnParams ap{1u, hdr.nh, hdr.nkv, hdr.hd, hdr.rotary_dim, pos + m, max_seq, 0u,
                          hdr.eps, hdr.rope_theta, 1.0f / std::sqrt(float(hdr.hd)), 0.0f};
@@ -225,6 +351,533 @@ static void enc_q35_attn(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, cons
     }
 }
 
+// ---------------- T04 prefix-state snapshot / restore ----------------
+// Binary snapshot of the complete prefill state of a token prefix: FullAttn KV caches
+// (positions 0..prefix_len-1), GDN conv + FP32 SSM state of the current slot, plus
+// prefix length / prompt ids / model-shape metadata. Single file, zero deps.
+static uint64_t fnv1a64(uint64_t h, const void* data, std::size_t n) {
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    for (std::size_t i = 0; i < n; ++i) { h ^= uint64_t(p[i]); h *= 1099511628211ULL; }
+    return h;
+}
+
+// Deterministic lightweight model checkpoint identity: BQ35 header bytes + file size
+// + five fixed 512 KiB sample windows spread across the weight file (~2.5 MB read,
+// independent of total file size). Cheap relative to loading the 7 GB model.
+static uint64_t model_fingerprint(const std::string& model_path, const Bq35Header& hdr) {
+    std::ifstream f(model_path, std::ios::binary | std::ios::ate);
+    if (!f) throw std::runtime_error("Cannot open model for fingerprint: " + model_path);
+    const std::streamoff sz = f.tellg();
+    if (sz <= 0) throw std::runtime_error("Empty model file for fingerprint: " + model_path);
+    const uint64_t fsize = uint64_t(sz);
+    uint64_t h = 14695981039346656037ULL;
+    h = fnv1a64(h, &hdr, sizeof(hdr));
+    h = fnv1a64(h, &fsize, sizeof(fsize));
+    const uint64_t win = 512u * 1024u;
+    const uint64_t offs[5] = {0u, fsize / 4u, fsize / 2u, (fsize * 3u) / 4u,
+                              (fsize > win) ? (fsize - win) : 0u};
+    std::vector<char> buf;
+    buf.resize(std::size_t(win));
+    for (uint64_t off : offs) {
+        const uint64_t avail = (fsize > off) ? std::min<uint64_t>(win, fsize - off) : 0u;
+        f.clear();
+        f.seekg(std::streamoff(off), std::ios::beg);
+        f.read(buf.data(), std::streamsize(avail));
+        if (std::size_t(f.gcount()) != std::size_t(avail))
+            throw std::runtime_error("Short read hashing model for fingerprint: " + model_path);
+        h = fnv1a64(h, buf.data(), std::size_t(avail));
+    }
+    return h;
+}
+
+static std::string hex64(uint64_t v) {
+    char b[32];
+    std::snprintf(b, sizeof(b), "%016llx", static_cast<unsigned long long>(v));
+    return std::string(b);
+}
+
+#pragma pack(push, 1)
+struct PrefixHeader {
+    char     magic[8]; // "B2PFX002"
+    uint32_t version;  // 2
+    uint32_t num_layers, hidden, inter, nh, nkv, hd;
+    uint32_t nk, nv, dk, dv, conv_k, vocab, tie_emb, had_block, rotary_dim;
+    float    eps, rope_theta;
+    uint32_t prefix_len;
+    uint32_t max_seq;
+    uint32_t conv_dim;
+    uint32_t reserved;
+    uint64_t model_fingerprint; // FNV-1a 64 over model header/size/sampled weight bytes
+};
+#pragma pack(pop)
+static_assert(sizeof(PrefixHeader) == 104, "PrefixHeader must be 104 bytes");
+
+static void write_prefix_snapshot(const std::string& path, const Bq35Header& hdr,
+                                  const std::vector<Q35Layer>& layers, const std::vector<uint8_t>& flags,
+                                  const std::vector<uint32_t>& prompt_ids, uint32_t max_seq, uint32_t prefix_len,
+                                  uint64_t model_fp) {
+    const uint32_t kd = hdr.nk * hdr.dk, vd = hdr.nv * hdr.dv, conv_dim = 2u * kd + vd;
+    PrefixHeader ph{};
+    std::memcpy(ph.magic, "B2PFX002", 8);
+    ph.version = 2u;
+    ph.model_fingerprint = model_fp;
+    ph.num_layers = hdr.num_layers; ph.hidden = hdr.hidden; ph.inter = hdr.inter;
+    ph.nh = hdr.nh; ph.nkv = hdr.nkv; ph.hd = hdr.hd;
+    ph.nk = hdr.nk; ph.nv = hdr.nv; ph.dk = hdr.dk; ph.dv = hdr.dv; ph.conv_k = hdr.conv_k;
+    ph.vocab = hdr.vocab; ph.tie_emb = hdr.tie_emb; ph.had_block = hdr.had_block; ph.rotary_dim = hdr.rotary_dim;
+    ph.eps = hdr.eps; ph.rope_theta = hdr.rope_theta;
+    ph.prefix_len = prefix_len; ph.max_seq = max_seq; ph.conv_dim = conv_dim; ph.reserved = 0u;
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    if (!ofs) throw std::runtime_error("Cannot open prefix snapshot for write: " + path);
+    ofs.write(reinterpret_cast<const char*>(&ph), sizeof(ph));
+    ofs.write(reinterpret_cast<const char*>(flags.data()), std::streamsize(flags.size()));
+    ofs.write(reinterpret_cast<const char*>(prompt_ids.data()), std::streamsize(std::size_t(prefix_len) * 4u));
+    const std::size_t conv_st = std::size_t(3u) * conv_dim * 2u;
+    const std::size_t ssm_st  = std::size_t(hdr.nv) * hdr.dv * hdr.dk * 4u;
+    const std::size_t kv_row  = std::size_t(hdr.nkv) * hdr.hd * 2u;
+    for (uint32_t i = 0; i < hdr.num_layers; ++i) {
+        const auto& ly = layers[i];
+        if (flags[i] != 0) {
+            const char* cp = static_cast<const char*>(ly.conv_pool.contents) + std::size_t(ly.cur_slot) * conv_st;
+            ofs.write(cp, std::streamsize(conv_st));
+            const char* sp = static_cast<const char*>(ly.ssm_pool.contents) + std::size_t(ly.cur_slot) * ssm_st;
+            ofs.write(sp, std::streamsize(ssm_st));
+        } else {
+            ofs.write(static_cast<const char*>(ly.k_cache.contents), std::streamsize(kv_row * prefix_len));
+            ofs.write(static_cast<const char*>(ly.v_cache.contents), std::streamsize(kv_row * prefix_len));
+        }
+    }
+    ofs.flush();
+    if (!ofs) throw std::runtime_error("Write failed for prefix snapshot: " + path);
+}
+
+static double file_size_mb(const std::string& path) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    return f ? double(f.tellg()) / 1e6 : 0.0;
+}
+
+struct PrefixRestoreInfo {
+    uint32_t prefix_len = 0;
+    double load_ms = 0.0;
+    double file_mb = 0.0;
+};
+
+static PrefixRestoreInfo load_prefix_snapshot(const std::string& path, const Bq35Header& hdr,
+                                              std::vector<Q35Layer>& layers, const std::vector<uint8_t>& flags,
+                                              const std::vector<uint32_t>& prompt, uint32_t max_seq,
+                                              uint64_t model_fp) {
+    const auto t0 = std::chrono::steady_clock::now();
+    PrefixRestoreInfo info;
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) throw std::runtime_error("Cannot open prefix snapshot: " + path);
+    PrefixHeader ph{};
+    ifs.read(reinterpret_cast<char*>(&ph), sizeof(ph));
+    if (!ifs) throw std::runtime_error("Truncated prefix snapshot header: " + path);
+    if (std::memcmp(ph.magic, "B2PFX002", 8) != 0) {
+        if (std::memcmp(ph.magic, "B2PFX001", 8) == 0)
+            throw std::runtime_error("Legacy v1 prefix snapshot is unsupported (format v1 has no model fingerprint); regenerate with --save-prefix");
+        throw std::runtime_error("Bad prefix snapshot magic");
+    }
+    if (ph.version != 2u)
+        throw std::runtime_error("Unsupported prefix snapshot version " + std::to_string(ph.version) + " (expected v2)");
+    const uint32_t kd = hdr.nk * hdr.dk, vd = hdr.nv * hdr.dv, conv_dim = 2u * kd + vd;
+    if (ph.num_layers != hdr.num_layers || ph.hidden != hdr.hidden || ph.inter != hdr.inter ||
+        ph.nh != hdr.nh || ph.nkv != hdr.nkv || ph.hd != hdr.hd || ph.nk != hdr.nk || ph.nv != hdr.nv ||
+        ph.dk != hdr.dk || ph.dv != hdr.dv || ph.conv_k != hdr.conv_k || ph.vocab != hdr.vocab ||
+        ph.tie_emb != hdr.tie_emb || ph.had_block != hdr.had_block || ph.rotary_dim != hdr.rotary_dim ||
+        ph.conv_dim != conv_dim || ph.reserved != 0u ||
+        std::memcmp(&ph.eps, &hdr.eps, 4) != 0 || std::memcmp(&ph.rope_theta, &hdr.rope_theta, 4) != 0)
+        throw std::runtime_error("Prefix snapshot model/shape mismatch");
+    if (ph.model_fingerprint != model_fp)
+        throw std::runtime_error("Prefix snapshot model fingerprint mismatch (snapshot=" + hex64(ph.model_fingerprint) +
+                                 ", current=" + hex64(model_fp) + "); snapshot was saved from a different model/checkpoint, regenerate with --save-prefix");
+    std::vector<uint8_t> sflags(hdr.num_layers);
+    ifs.read(reinterpret_cast<char*>(sflags.data()), std::streamsize(sflags.size()));
+    if (!ifs || sflags != flags) throw std::runtime_error("Prefix snapshot layer flag mismatch");
+    const uint32_t plen = ph.prefix_len;
+    if (plen == 0u) throw std::runtime_error("Prefix snapshot has empty prefix");
+    if (plen > max_seq) throw std::runtime_error("Prefix snapshot length exceeds --max-seq (prefix_len=" +
+                                                 std::to_string(plen) + ", max_seq=" + std::to_string(max_seq) + ")");
+    if (plen >= prompt.size()) throw std::runtime_error("Prompt must strictly extend the saved prefix (prefix_len=" +
+                                                        std::to_string(plen) + ", prompt=" + std::to_string(prompt.size()) + ")");
+    std::vector<uint32_t> saved(plen);
+    ifs.read(reinterpret_cast<char*>(saved.data()), std::streamsize(std::size_t(plen) * 4u));
+    if (!ifs) throw std::runtime_error("Truncated prefix snapshot token ids");
+    for (uint32_t i = 0; i < plen; ++i)
+        if (saved[i] != prompt[i])
+            throw std::runtime_error("Prompt does not begin with saved prefix tokens (mismatch at " + std::to_string(i) + ")");
+    const std::size_t conv_st = std::size_t(3u) * conv_dim * 2u;
+    const std::size_t ssm_st  = std::size_t(hdr.nv) * hdr.dv * hdr.dk * 4u;
+    const std::size_t kv_row  = std::size_t(hdr.nkv) * hdr.hd * 2u;
+    for (uint32_t i = 0; i < hdr.num_layers; ++i) {
+        auto& ly = layers[i];
+        if (flags[i] != 0) {
+            if (!ly.conv_pool || !ly.ssm_pool ||
+                std::size_t(ly.conv_pool.length) < conv_st || std::size_t(ly.ssm_pool.length) < ssm_st)
+                throw std::runtime_error("GDN state buffer too small for prefix snapshot");
+            std::memset(ly.conv_pool.contents, 0, ly.conv_pool.length);
+            std::memset(ly.ssm_pool.contents, 0, ly.ssm_pool.length);
+            ly.cur_slot = 0u;
+            ifs.read(static_cast<char*>(ly.conv_pool.contents), std::streamsize(conv_st));
+            ifs.read(static_cast<char*>(ly.ssm_pool.contents), std::streamsize(ssm_st));
+        } else {
+            const std::size_t kv_bytes = kv_row * plen;
+            if (!ly.k_cache || !ly.v_cache ||
+                std::size_t(ly.k_cache.length) < kv_bytes || std::size_t(ly.v_cache.length) < kv_bytes)
+                throw std::runtime_error("KV cache buffer too small for prefix snapshot");
+            ifs.read(static_cast<char*>(ly.k_cache.contents), std::streamsize(kv_bytes));
+            ifs.read(static_cast<char*>(ly.v_cache.contents), std::streamsize(kv_bytes));
+        }
+        if (!ifs) throw std::runtime_error("Truncated prefix snapshot state");
+    }
+    char extra = 0;
+    ifs.read(&extra, 1);
+    if (ifs.gcount() != 0) throw std::runtime_error("Prefix snapshot has trailing bytes (size mismatch)");
+    info.load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    info.file_mb = file_size_mb(path);
+    info.prefix_len = plen;
+    return info;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// T05: minimal JSON parser + POSIX-socket HTTP/1.1 helpers (zero dependencies)
+// ---------------------------------------------------------------------------
+namespace {
+
+struct JVal {
+    enum Type { NUL, BOOL, NUM, STR, ARR, OBJ } type = NUL;
+    bool b = false;
+    double num = 0.0;
+    std::string str;
+    std::vector<JVal> arr;
+    std::vector<std::pair<std::string, JVal>> obj;
+    const JVal* get(const char* k) const {
+        if (type != OBJ) return nullptr;
+        for (const auto& kv : obj) if (kv.first == k) return &kv.second;
+        return nullptr;
+    }
+};
+
+struct JsonParser {
+    const std::string& s;
+    std::size_t p = 0;
+    static constexpr int kMaxDepth = 64;
+    int depth = 0;
+    struct DepthGuard { int& d; explicit DepthGuard(int& x) : d(x) {} ~DepthGuard() { --d; } };
+    explicit JsonParser(const std::string& src) : s(src) {}
+    [[noreturn]] void fail(const char* m) const { throw std::runtime_error(std::string("JSON parse error: ") + m); }
+    void ws() { while (p < s.size() && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n' || s[p] == '\r')) ++p; }
+    char peek() { ws(); if (p >= s.size()) fail("unexpected end"); return s[p]; }
+    static void append_utf8(std::string& out, uint32_t cp) {
+        if (cp <= 0x7Fu) out.push_back(char(cp));
+        else if (cp <= 0x7FFu) { out.push_back(char(0xC0u | (cp >> 6))); out.push_back(char(0x80u | (cp & 0x3Fu))); }
+        else if (cp <= 0xFFFFu) {
+            out.push_back(char(0xE0u | (cp >> 12)));
+            out.push_back(char(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back(char(0x80u | (cp & 0x3Fu)));
+        } else {
+            out.push_back(char(0xF0u | (cp >> 18)));
+            out.push_back(char(0x80u | ((cp >> 12) & 0x3Fu)));
+            out.push_back(char(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back(char(0x80u | (cp & 0x3Fu)));
+        }
+    }
+    uint32_t hex4() {
+        if (p + 4 > s.size()) fail("bad \\u escape");
+        uint32_t v = 0;
+        for (int i = 0; i < 4; ++i) {
+            const char c = s[p++];
+            v <<= 4;
+            if (c >= '0' && c <= '9') v |= uint32_t(c - '0');
+            else if (c >= 'a' && c <= 'f') v |= uint32_t(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') v |= uint32_t(c - 'A' + 10);
+            else fail("bad hex digit");
+        }
+        return v;
+    }
+    std::string parse_string() {
+        ws();
+        if (p >= s.size() || s[p] != '"') fail("expected string");
+        ++p;
+        std::string out;
+        while (p < s.size()) {
+            const char c = s[p++];
+            if (c == '"') return out;
+            if (c == '\\') {
+                if (p >= s.size()) fail("bad escape");
+                const char e = s[p++];
+                switch (e) {
+                    case '"': out.push_back('"'); break;
+                    case '\\': out.push_back('\\'); break;
+                    case '/': out.push_back('/'); break;
+                    case 'b': out.push_back('\b'); break;
+                    case 'f': out.push_back('\f'); break;
+                    case 'n': out.push_back('\n'); break;
+                    case 'r': out.push_back('\r'); break;
+                    case 't': out.push_back('\t'); break;
+                    case 'u': {
+                        uint32_t cp = hex4();
+                        if (cp >= 0xD800u && cp <= 0xDBFFu && p + 1 < s.size() && s[p] == '\\' && s[p + 1] == 'u') {
+                            p += 2;
+                            const uint32_t lo = hex4();
+                            if (lo >= 0xDC00u && lo <= 0xDFFFu)
+                                cp = 0x10000u + ((cp - 0xD800u) << 10) + (lo - 0xDC00u);
+                        }
+                        append_utf8(out, cp);
+                        break;
+                    }
+                    default: fail("unknown escape");
+                }
+            } else {
+                out.push_back(c);
+            }
+        }
+        fail("unterminated string");
+    }
+    JVal parse_value() {
+        const char c = peek();
+        JVal v;
+        if (c == '{') {
+            if (++depth > kMaxDepth) fail("nesting depth limit exceeded");
+            DepthGuard dg(depth);
+            ++p;
+            v.type = JVal::OBJ;
+            if (peek() == '}') { ++p; return v; }
+            for (;;) {
+                std::string key = parse_string();
+                if (peek() != ':') fail("expected ':'");
+                ++p;
+                v.obj.emplace_back(std::move(key), parse_value());
+                const char d = peek();
+                if (d == ',') { ++p; continue; }
+                if (d == '}') { ++p; break; }
+                fail("expected ',' or '}'");
+            }
+        } else if (c == '[') {
+            if (++depth > kMaxDepth) fail("nesting depth limit exceeded");
+            DepthGuard dg(depth);
+            ++p;
+            v.type = JVal::ARR;
+            if (peek() == ']') { ++p; return v; }
+            for (;;) {
+                v.arr.push_back(parse_value());
+                const char d = peek();
+                if (d == ',') { ++p; continue; }
+                if (d == ']') { ++p; break; }
+                fail("expected ',' or ']'");
+            }
+        } else if (c == '"') {
+            v.type = JVal::STR;
+            v.str = parse_string();
+        } else if (c == 't' || c == 'f') {
+            if (s.compare(p, 4, "true") == 0) { p += 4; v.type = JVal::BOOL; v.b = true; }
+            else if (s.compare(p, 5, "false") == 0) { p += 5; v.type = JVal::BOOL; v.b = false; }
+            else fail("bad literal");
+        } else if (c == 'n') {
+            if (s.compare(p, 4, "null") == 0) { p += 4; v.type = JVal::NUL; }
+            else fail("bad null");
+        } else {
+            const char* start = s.c_str() + p;
+            char* endp = nullptr;
+            const double d = std::strtod(start, &endp);
+            if (endp == start) fail("bad number");
+            if (!std::isfinite(d)) fail("non-finite number");
+            p += std::size_t(endp - start);
+            v.type = JVal::NUM;
+            v.num = d;
+        }
+        return v;
+    }
+    JVal parse() {
+        JVal v = parse_value();
+        ws();
+        if (p != s.size()) fail("trailing data");
+        return v;
+    }
+};
+
+static std::string json_escape(const std::string& in) {
+    std::string out;
+    out.reserve(in.size() + 16);
+    for (unsigned char c : in) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20u) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", unsigned(c));
+                    out += buf;
+                } else {
+                    out.push_back(char(c));
+                }
+        }
+    }
+    return out;
+}
+
+static std::string json_error(const std::string& msg) {
+    return "{\"error\":{\"message\":\"" + json_escape(msg) + "\",\"type\":\"invalid_request_error\"}}";
+}
+
+static bool send_all(int fd, const char* data, std::size_t len) {
+    std::size_t off = 0;
+    while (off < len) {
+        const ssize_t n = ::send(fd, data + off, len - off, 0);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            return false;
+        }
+        off += std::size_t(n);
+    }
+    return true;
+}
+static bool send_str(int fd, const std::string& s) { return send_all(fd, s.data(), s.size()); }
+
+static std::string lower_str(std::string s) {
+    for (auto& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+struct HttpRequest {
+    std::string method, path;
+    std::vector<std::pair<std::string, std::string>> headers;
+    std::string body;
+    std::string header(const std::string& k) const {
+        const std::string lk = lower_str(k);
+        for (const auto& kv : headers) if (lower_str(kv.first) == lk) return kv.second;
+        return "";
+    }
+};
+
+// Hardening caps (T14): small header budget, 8 MiB body cap enforced on the
+// declared Content-Length before any body bytes are read.
+static constexpr std::size_t kMaxHeaderBytes = 64u * 1024u;
+static constexpr std::size_t kMaxHeaderCount = 100u;
+static constexpr std::size_t kMaxHeaderLine  = 8192u;
+static constexpr std::size_t kMaxBodyBytes   = 8u * 1024u * 1024u;
+
+enum HttpReadStatus {
+    HR_CLOSED = -1,
+    HR_OK = 0,
+    HR_BAD_REQUEST = 400,
+    HR_TOO_LARGE = 413,
+    HR_HEADERS_TOO_LARGE = 431,
+    HR_UNSUPPORTED = 501,
+};
+
+static int read_http_request(int fd, HttpRequest& req) {
+    std::string buf;
+    char tmp[4096];
+    std::size_t head_end = std::string::npos;
+    while (head_end == std::string::npos) {
+        const ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+        if (n <= 0) { if (n < 0 && errno == EINTR) continue; return HR_CLOSED; }
+        buf.append(tmp, std::size_t(n));
+        head_end = buf.find("\r\n\r\n");
+        if (head_end == std::string::npos && buf.size() > kMaxHeaderBytes) return HR_HEADERS_TOO_LARGE;
+    }
+    if (head_end > kMaxHeaderBytes) return HR_HEADERS_TOO_LARGE;
+    const std::string head = buf.substr(0, head_end);
+    std::string rest = buf.substr(head_end + 4);
+    const std::size_t line_end = head.find("\r\n");
+    {
+        std::istringstream iss(head.substr(0, line_end));
+        iss >> req.method >> req.path;
+    }
+    if (req.method.empty() || req.path.empty()) return HR_BAD_REQUEST;
+    std::size_t pos = (line_end == std::string::npos) ? head.size() : line_end + 2;
+    std::size_t header_count = 0;
+    while (pos < head.size()) {
+        const std::size_t e = head.find("\r\n", pos);
+        const std::size_t line_len = (e == std::string::npos) ? (head.size() - pos) : (e - pos);
+        if (line_len > kMaxHeaderLine) return HR_HEADERS_TOO_LARGE;
+        if (++header_count > kMaxHeaderCount) return HR_HEADERS_TOO_LARGE;
+        const std::string line = head.substr(pos, line_len);
+        const std::size_t c = line.find(':');
+        if (c != std::string::npos) {
+            std::string k = line.substr(0, c);
+            std::string v = line.substr(c + 1);
+            while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.erase(v.begin());
+            req.headers.emplace_back(std::move(k), std::move(v));
+        }
+        if (e == std::string::npos) break;
+        pos = e + 2;
+    }
+    // Chunked / any Transfer-Encoding is rejected cleanly before touching the body.
+    if (!req.header("transfer-encoding").empty()) return HR_UNSUPPORTED;
+    // Parse Content-Length strictly (digits only, no duplicates/conflicts).
+    int cl_count = 0;
+    bool cl_bad = false;
+    std::size_t content_len = 0;
+    for (const auto& kv : req.headers) {
+        if (lower_str(kv.first) != "content-length") continue;
+        ++cl_count;
+        const std::string& v = kv.second;
+        if (v.empty()) { cl_bad = true; continue; }
+        unsigned long long acc = 0;
+        for (char ch : v) {
+            if (ch < '0' || ch > '9') { cl_bad = true; break; }
+            if (acc > (1ULL << 40)) { cl_bad = true; break; }
+            acc = acc * 10u + static_cast<unsigned long long>(ch - '0');
+        }
+        content_len = std::size_t(acc);
+    }
+    if (cl_bad || cl_count > 1) return HR_BAD_REQUEST;
+    if (content_len > kMaxBodyBytes) return HR_TOO_LARGE;  // early 413 before body read
+    // Handle curl's Expect: 100-continue only once headers/length are validated.
+    if (lower_str(req.header("expect")).find("100-continue") != std::string::npos)
+        send_str(fd, "HTTP/1.1 100 Continue\r\n\r\n");
+    req.body = rest;
+    if (req.body.size() > content_len) req.body.resize(content_len);
+    while (req.body.size() < content_len) {
+        const ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+        if (n <= 0) { if (n < 0 && errno == EINTR) continue; return HR_CLOSED; }
+        req.body.append(tmp, std::size_t(n));
+        if (req.body.size() > kMaxBodyBytes) return HR_TOO_LARGE;
+    }
+    return HR_OK;
+}
+
+static void send_json(int fd, int status, const std::string& body, const std::string& extra_headers = "") {
+    const char* reason = "OK";
+    switch (status) {
+        case 200: reason = "OK"; break;
+        case 400: reason = "Bad Request"; break;
+        case 404: reason = "Not Found"; break;
+        case 405: reason = "Method Not Allowed"; break;
+        case 413: reason = "Payload Too Large"; break;
+        case 431: reason = "Request Header Fields Too Large"; break;
+        case 500: reason = "Internal Server Error"; break;
+        case 501: reason = "Not Implemented"; break;
+    }
+    std::ostringstream h;
+    h << "HTTP/1.1 " << status << " " << reason << "\r\n"
+      << "Content-Type: application/json\r\n"
+      << "Content-Length: " << body.size() << "\r\n"
+      << "Connection: close\r\n"
+      << extra_headers << "\r\n";
+    send_str(fd, h.str());
+    send_str(fd, body);
+}
+
+static std::vector<uint32_t> json_ids_array(const JVal& v) {
+    std::vector<uint32_t> out;
+    if (v.type != JVal::ARR) return out;
+    for (const auto& e : v.arr) {
+        if (e.type == JVal::NUM && std::isfinite(e.num) && e.num >= 0.0 && e.num <= 4294967295.0) {
+            const long long x = static_cast<long long>(std::llround(e.num));
+            if (x >= 0 && x <= 4294967295LL) out.push_back(static_cast<uint32_t>(x));
+        }
+    }
+    return out;
+}
+
 } // namespace
 
 int main(int argc, char** argv) { @autoreleasepool {
@@ -232,10 +885,14 @@ int main(int argc, char** argv) { @autoreleasepool {
         std::string model_path = "models/bonsai-2-4b.bq35";
         std::string mtp_path;
         std::string prompt_csv = "760,6511,314,9338,369";
+        std::string save_prefix_path, load_prefix_path, dump_logits_path;
         int max_new = 64; uint32_t max_seq = 1024, draft_k = 1;
         float temp = 0.0f, top_p = 0.9f, adapt_thresh = 2.0f; uint32_t seed = 42;
-        bool profile = false, top5 = false;
+        bool profile = false, top5 = false, prefill_fp16 = false;
         int async_depth = 4;
+        int serve_port = 0;
+        int prefill_chunk = 512;  // T19: auto-chunk prefill M > 512 (0 disables; --prefill-chunk overrides)
+        std::string bind_addr = "127.0.0.1";
         for (int i = 1; i < argc; ++i) {
             std::string a = argv[i];
             if (a == "--model" && i + 1 < argc) model_path = argv[++i];
@@ -251,14 +908,51 @@ int main(int argc, char** argv) { @autoreleasepool {
             else if (a == "--profile") profile = true;
             else if (a == "--top5") top5 = true;
             else if (a == "--async-depth" && i + 1 < argc) async_depth = std::max(1, std::atoi(argv[++i]));
+            else if (a == "--save-prefix" && i + 1 < argc) save_prefix_path = argv[++i];
+            else if (a == "--load-prefix" && i + 1 < argc) load_prefix_path = argv[++i];
+            else if (a == "--serve" && i + 1 < argc) serve_port = std::atoi(argv[++i]);
+            else if (a == "--prefill-chunk" && i + 1 < argc) prefill_chunk = std::max(0, std::atoi(argv[++i]));
+            else if (a == "--prefill-fp16") prefill_fp16 = true;  // audit: force FP16 OTF MPP prefill (skip T21 INT8)
+            else if (a == "--dump-logits") {
+                if (i + 1 >= argc) throw std::runtime_error("--dump-logits requires a file path");
+                dump_logits_path = argv[++i];
+            }
+            else if (a == "--bind" && i + 1 < argc) bind_addr = argv[++i];
+        }
+        if (!dump_logits_path.empty()) {
+            if (!mtp_path.empty())
+                throw std::runtime_error("--dump-logits is not supported together with --mtp");
+            if (serve_port > 0)
+                throw std::runtime_error("--dump-logits cannot be combined with --serve");
+            if (!save_prefix_path.empty())
+                throw std::runtime_error("--dump-logits cannot be combined with --save-prefix");
+        }
+        if (!save_prefix_path.empty() && !load_prefix_path.empty())
+            throw std::runtime_error("Use either --save-prefix or --load-prefix, not both");
+        if ((!save_prefix_path.empty() || !load_prefix_path.empty()) && !mtp_path.empty())
+            throw std::runtime_error("--save-prefix/--load-prefix are not supported together with --mtp");
+        if (serve_port < 0 || serve_port > 65535) throw std::runtime_error("Invalid --serve port");
+        if (serve_port > 0) {
+            if (!save_prefix_path.empty() || !load_prefix_path.empty())
+                throw std::runtime_error("--serve cannot be combined with --save-prefix/--load-prefix");
+            // Server is strictly loopback-only: refuse to expose 0.0.0.0 / :: / LAN addresses.
+            in_addr baddr{};
+            if (::inet_pton(AF_INET, bind_addr.c_str(), &baddr) != 1)
+                throw std::runtime_error("Invalid --bind address: " + bind_addr + " (only IPv4 loopback 127.0.0.1 is allowed)");
+            if ((ntohl(baddr.s_addr) >> 24) != 127u)
+                throw std::runtime_error("Refusing to bind non-loopback address: " + bind_addr +
+                                         " (server is loopback-only; use 127.0.0.1)");
         }
         auto prompt = parse_ids(prompt_csv);
         if (prompt.empty()) throw std::runtime_error("Empty prompt");
 
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (!dev) throw std::runtime_error(
+            "No Metal device found (MTLCreateSystemDefaultDevice returned nil). "
+            "Requires Apple Silicon with Metal support; Metal 4.x MPP prefill additionally requires macOS 26+ and an Apple M5-family GPU.");
         id<MTLCommandQueue> q = [dev newCommandQueue];
         std::ifstream sfs("shaders/qwen35_ops.metal");
-        if (!sfs) throw std::runtime_error("Cannot open shaders/qwen35_ops.metal");
+        if (!sfs) throw std::runtime_error("Cannot open shaders/qwen35_ops.metal (run from the repository root so shaders/ is found)");
         std::stringstream ss; ss << sfs.rdbuf();
         NSError* err = nil;
         MTLCompileOptions* opts = [MTLCompileOptions new];
@@ -280,20 +974,59 @@ int main(int argc, char** argv) { @autoreleasepool {
             make_pso(dev, lib, "rmsnorm_concat2_f16_q35"),
             make_pso(dev, lib, "gdn_conv_silu_q35"), make_pso(dev, lib, "gdn_recurrent_norm_q35"),
             make_pso(dev, lib, "qwen35_full_attn"),
-            nil, nil,
+            make_pso(dev, lib, "qwen35_attn_kv_prolog"), make_pso(dev, lib, "qwen35_full_attn_prefill"),
+            make_pso(dev, lib, "qwen35_full_attn_prefill_tiled"),
+            make_pso(dev, lib, "qwen35_attn_prep_m1"),
+            make_pso(dev, lib, "qwen35_split_kv_stage1"),
+            make_pso(dev, lib, "qwen35_split_kv_stage1_b2"),
+            make_pso(dev, lib, "qwen35_split_kv_stage1_b3"),
+            make_pso(dev, lib, "qwen35_split_kv_stage1_b4"),
+            make_pso(dev, lib, "qwen35_split_kv_reduce"),
+            nil, nil, nil, nil, nil, nil, nil, nil,
         };
         {
-            std::ifstream mfs("shaders/qwen35_mpp.metal");
-            if (mfs) {
-                std::stringstream mss; mss << mfs.rdbuf();
-                MTLCompileOptions* mopts = [MTLCompileOptions new];
-                mopts.languageVersion = MTLLanguageVersion4_0; mopts.mathMode = MTLMathModeFast;
-                NSError* merr = nil;
-                id<MTLLibrary> mlib = [dev newLibraryWithSource:[NSString stringWithUTF8String:mss.str().c_str()] options:mopts error:&merr];
-                if (mlib) {
-                    ps.q2_mpp32 = make_pso(dev, mlib, "q35_g128_mpp_bm32");
-                    ps.q2_mpp64 = make_pso(dev, mlib, "q35_g128_mpp_bm64");
+            bool mpp_ok = false;
+            std::string mpp_err_msg;
+            if (@available(macOS 26.0, *)) {
+                std::ifstream mfs("shaders/qwen35_mpp.metal");
+                if (!mfs) {
+                    mpp_err_msg = "cannot open shaders/qwen35_mpp.metal (run from the repository root)";
+                } else {
+                    std::stringstream mss; mss << mfs.rdbuf();
+                    MTLCompileOptions* mopts = [MTLCompileOptions new];
+                    mopts.languageVersion = MTLLanguageVersion4_0; mopts.mathMode = MTLMathModeFast;
+                    NSError* merr = nil;
+                    id<MTLLibrary> mlib = [dev newLibraryWithSource:[NSString stringWithUTF8String:mss.str().c_str()] options:mopts error:&merr];
+                    if (!mlib) {
+                        mpp_err_msg = merr ? [[merr localizedDescription] UTF8String] : "shader compile error";
+                    } else {
+                        try {
+                            ps.q2_mpp32 = make_pso(dev, mlib, "q35_g128_mpp_bm32");
+                            ps.q2_mpp64 = make_pso(dev, mlib, "q35_g128_mpp_bm64");
+                            ps.q2_mpp128 = make_pso(dev, mlib, "q35_g128_mpp_bm128");
+                            ps.q2_mpp128_256 = make_pso(dev, mlib, "q35_g128_mpp_bm128_bk256");
+                            ps.q2_mpp256_256 = make_pso(dev, mlib, "q35_g128_mpp_bm256_bk256");
+                            ps.q2_mpp256 = make_pso(dev, mlib, "q35_g128_mpp_bm256");
+                            ps.q2_quant = make_pso(dev, mlib, "q35_quantize_x_row_int8");
+                            ps.q2_int8_mpp = make_pso(dev, mlib, "q35_int8row_mpp_bm128_bn64");
+                            mpp_ok = (ps.q2_mpp32 != nil);
+                        } catch (const std::exception& ex) {
+                            mpp_err_msg = ex.what();
+                        }
+                    }
                 }
+            } else {
+                mpp_err_msg = "macOS version is older than macOS 26";
+            }
+            if (mpp_ok) {
+                std::fprintf(stderr, "Metal 4.x MPP prefill ENABLED (qwen35_mpp.metal, Metal 4.0)\n");
+            } else {
+                ps.q2_mpp32 = ps.q2_mpp64 = ps.q2_mpp128 = ps.q2_mpp128_256 = nil;
+                ps.q2_mpp256_256 = ps.q2_mpp256 = ps.q2_quant = ps.q2_int8_mpp = nil;
+                std::fprintf(stderr,
+                    "Warning: Metal 4.x MPP prefill unavailable (%s). Falling back to slower Metal 3.1 2-bit GEMV prefill; "
+                    "requires macOS 26+ (Metal 4.1 on macOS 27+) and an Apple M5-family GPU.\n",
+                    mpp_err_msg.c_str());
             }
         }
 
@@ -350,18 +1083,34 @@ int main(int argc, char** argv) { @autoreleasepool {
             weight_bytes += ly.gu_proj.w.length + ly.gu_proj.s.length + ly.down_proj.w.length + ly.down_proj.s.length;
         }
 
-        const uint32_t max_m = std::max<uint32_t>(64u, uint32_t(prompt.size()));
+        // In server mode request prompts may be up to max_seq tokens; size work buffers accordingly.
+        const uint32_t max_m = (serve_port > 0)
+            ? std::max<uint32_t>(64u, max_seq)
+            : std::max<uint32_t>(64u, uint32_t(prompt.size()));
         auto mk = [&](std::size_t n) { return [dev newBufferWithLength:n options:MTLResourceStorageModeShared]; };
-        id<MTLBuffer> tok_buf = mk(max_m * 4), x_buf = mk(std::size_t(max_m) * D * 2), norm_buf = mk(std::size_t(max_m) * D * 2);
+        // T19: when chunked prefill is enabled (plain CLI non-MTP path with M multiple of 256),
+        // per-token work buffers only need one chunk's rows (max chunk length <= prefill_chunk),
+        // cutting peak scratchpad RAM ~8x at pp4096/C=512. tok_buf still holds all prompt tokens
+        // (embed reads chunk k at byte offset start*4).
+        const bool can_shrink_work = (prefill_chunk > 0) &&
+            mtp_path.empty() && serve_port == 0 && load_prefix_path.empty() &&
+            (uint32_t(prefill_chunk) % 256u == 0u) && (uint32_t(prompt.size()) % 256u == 0u);
+        const uint32_t work_m = can_shrink_work
+            ? std::max<uint32_t>(64u, std::min<uint32_t>(uint32_t(prefill_chunk), max_m)) : max_m;
+        id<MTLBuffer> tok_buf = mk(max_m * 4), x_buf = mk(std::size_t(work_m) * D * 2), norm_buf = mk(std::size_t(work_m) * D * 2);
         const uint32_t max_rot_d = std::max({D, Dff, vd, hdr.nh * hdr.hd});
-        id<MTLBuffer> rot_buf = mk(std::size_t(max_m) * max_rot_d * 2);
-        id<MTLBuffer> gs_buf  = mk(std::size_t(max_m) * (max_rot_d >> 7) * 4);
-        id<MTLBuffer> qkv_buf = mk(std::size_t(max_m) * std::max(conv_dim, hdr.nh * 512u + 2u * hdr.nkv * 256u) * 2);
-        id<MTLBuffer> conv_out = mk(std::size_t(max_m) * conv_dim * 2), z_buf = mk(std::size_t(max_m) * vd * 2);
-        id<MTLBuffer> a_buf = mk(std::size_t(max_m) * hdr.nv * 2), b_buf = mk(std::size_t(max_m) * hdr.nv * 2);
-        id<MTLBuffer> attn_out = mk(std::size_t(max_m) * std::max(vd, hdr.nh * hdr.hd) * 2), proj_out = mk(std::size_t(max_m) * D * 2);
-        id<MTLBuffer> gu_buf = mk(std::size_t(max_m) * 2u * Dff * 2), act_buf = mk(std::size_t(max_m) * Dff * 2);
+        id<MTLBuffer> rot_buf = mk(std::size_t(work_m) * max_rot_d * 2);
+        id<MTLBuffer> gs_buf  = mk(std::size_t(work_m) * (max_rot_d >> 7) * 4);
+        id<MTLBuffer> xq_buf  = mk(std::size_t(work_m) * max_rot_d);
+        id<MTLBuffer> sx_buf  = mk(std::size_t(work_m) * (max_rot_d >> 7) * 2u);
+        id<MTLBuffer> qkv_buf = mk(std::size_t(work_m) * std::max(conv_dim, hdr.nh * 512u + 2u * hdr.nkv * 256u) * 2);
+        id<MTLBuffer> conv_out = mk(std::size_t(work_m) * conv_dim * 2), z_buf = mk(std::size_t(work_m) * vd * 2);
+        id<MTLBuffer> a_buf = mk(std::size_t(work_m) * hdr.nv * 2), b_buf = mk(std::size_t(work_m) * hdr.nv * 2);
+        id<MTLBuffer> attn_out = mk(std::size_t(work_m) * std::max(vd, hdr.nh * hdr.hd) * 2), proj_out = mk(std::size_t(work_m) * D * 2);
+        id<MTLBuffer> gu_buf = mk(std::size_t(work_m) * 2u * Dff * 2), act_buf = mk(std::size_t(work_m) * Dff * 2);
         id<MTLBuffer> logits = mk(std::size_t(V) * 4), out_tok = mk(32);
+        id<MTLBuffer> attn_qrot = mk(std::size_t(4u) * hdr.nh * hdr.hd * 2);
+        id<MTLBuffer> attn_part = mk(std::size_t(4u) * hdr.nh * 16u * 260u * 4);
         const uint32_t lm_tgs = (V + 7u) / 8u;
         const uint32_t lm_mt_mult = mtp_path.empty() ? 1u : (max_k + 1u);
         id<MTLBuffer> tg_v = mk(std::size_t(lm_mt_mult) * lm_tgs * 4);
@@ -380,6 +1129,13 @@ int main(int argc, char** argv) { @autoreleasepool {
                      hdr.num_layers, weight_bytes / 1e9, (lm_h.w.length + lm_h.s.length) / 1e9, load_s, hdr.had_block);
 
         uint32_t gdn_snap_slots[4] = {0, 0, 0, 0};
+        // T19: chunked prefill gate. Chunk lengths and M must both be multiples of 256 so the
+        // MPP kernel dispatch (bm256_bk256 vs bm128) and K-tile accumulation order stay identical
+        // to the unchunked baseline per token -> exact greedy parity.
+        auto chunk_enabled_for = [&](uint32_t M) -> bool {
+            return prefill_chunk > 0 && (uint32_t(prefill_chunk) % 256u == 0u) &&
+                   (M > uint32_t(prefill_chunk)) && (M % 256u == 0u);
+        };
         auto enc_layers = [&](id<MTLComputeCommandEncoder> e, uint32_t M, uint32_t pos, int mode, uint32_t snap_mode = 0u) {
             bool saved_snaps = false;
             for (uint32_t i = 0; i < hdr.num_layers; ++i) {
@@ -389,8 +1145,8 @@ int main(int argc, char** argv) { @autoreleasepool {
                 enc_norm(e, ps, x_buf, (i == 0 || mode != 0) ? nil : proj_out, ly.in_norm, norm_buf, M, D, hdr.eps);
                 if (ly.is_linear) {
                     enc_fwht(e, ps, norm_buf, ly.gdn_signs, rot_buf, gs_buf, M, D, hdr.had_block, 0u);
-                    enc_q2(e, ps, rot_buf, gs_buf, ly.in_qkv, qkv_buf, M);
-                    enc_q2(e, ps, rot_buf, gs_buf, ly.in_z, z_buf, M);
+                    enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.in_qkv, qkv_buf, M, prefill_fp16);
+                    enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.in_z, z_buf, M, prefill_fp16);
                     Q35LinearParams lp_ab{M, hdr.nv, D, 0};
                     [e setComputePipelineState:ps.dense_mv];
                     [e setBuffer:norm_buf offset:0 atIndex:0]; [e setBuffer:ly.in_a offset:0 atIndex:1];
@@ -418,26 +1174,26 @@ int main(int argc, char** argv) { @autoreleasepool {
                     [e setBuffer:ly.gdn_norm offset:0 atIndex:6]; [e setBuffer:ly.ssm_pool offset:0 atIndex:7];
                     [e setBuffer:attn_out offset:0 atIndex:8]; [e setBytes:&gp length:sizeof(gp) atIndex:9];
                     [e setBytes:so length:sizeof(so) atIndex:10];
-                    [e dispatchThreadgroups:MTLSizeMake(hdr.nv, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    [e dispatchThreadgroups:MTLSizeMake(hdr.nv, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     enc_fwht(e, ps, attn_out, ly.out_signs, rot_buf, gs_buf, M, vd, hdr.had_block, 0u);
-                    enc_q2(e, ps, rot_buf, gs_buf, ly.out_proj, proj_out, M);
+                    enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.out_proj, proj_out, M, prefill_fp16);
                 } else {
                     enc_fwht(e, ps, norm_buf, ly.qkv_signs, rot_buf, gs_buf, M, D, hdr.had_block, 0u);
-                    enc_q2(e, ps, rot_buf, gs_buf, ly.qkv_proj, qkv_buf, M);
-                    enc_q35_attn(e, ps, hdr, ly, qkv_buf, attn_out, M, pos, max_seq);
+                    enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.qkv_proj, qkv_buf, M, prefill_fp16);
+                    enc_q35_attn(e, ps, hdr, ly, qkv_buf, attn_out, M, pos, max_seq, attn_qrot, attn_part);
                     enc_fwht(e, ps, attn_out, ly.o_signs, rot_buf, gs_buf, M, hdr.nh * hdr.hd, hdr.had_block, 0u);
-                    enc_q2(e, ps, rot_buf, gs_buf, ly.o_proj, proj_out, M);
+                    enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.o_proj, proj_out, M, prefill_fp16);
                 }
                 enc_norm(e, ps, x_buf, proj_out, ly.post_norm, norm_buf, M, D, hdr.eps);
                 enc_fwht(e, ps, norm_buf, ly.gu_signs, rot_buf, gs_buf, M, D, hdr.had_block, 0u);
-                enc_q2(e, ps, rot_buf, gs_buf, ly.gu_proj, gu_buf, M);
+                enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.gu_proj, gu_buf, M, prefill_fp16);
                 uint32_t sp[2] = {M, Dff};
                 [e setComputePipelineState:ps.swiglu];
                 [e setBuffer:gu_buf offset:0 atIndex:0]; [e setBuffer:act_buf offset:0 atIndex:1];
                 [e setBytes:sp length:sizeof(sp) atIndex:2];
                 [e dispatchThreadgroups:MTLSizeMake((Dff + 15u) / 16u, M, 1) threadsPerThreadgroup:MTLSizeMake(16, 1, 1)];
                 enc_fwht(e, ps, act_buf, ly.down_signs, rot_buf, gs_buf, M, Dff, hdr.had_block, 0u);
-                enc_q2(e, ps, rot_buf, gs_buf, ly.down_proj, proj_out, M);
+                enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.down_proj, proj_out, M, prefill_fp16);
             }
         };
 
@@ -463,7 +1219,7 @@ int main(int argc, char** argv) { @autoreleasepool {
             @autoreleasepool {
                 id<MTLCommandBuffer> cb = [q commandBuffer];
                 id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
-                enc_mtp_forward(e, mtp, ps.embed, ps.cat2, ps.q4, ps.q4_m2, ps.full_attn, ps.swiglu,
+                enc_mtp_forward(e, mtp, ps.embed, ps.cat2, ps.q4, ps.q4_m2, ps.full_attn, ps.swiglu, ps.attn_kv, ps.fused_add_rms,
                     emb.w, emb.s, emb_signs, V, hdr.had_block, hdr.rotary_dim, hdr.eps, hdr.rope_theta,
                     gs_buf, M, mtp.mtp_pos,
                     [&](id<MTLComputeCommandEncoder> en, id<MTLBuffer> x, id<MTLBuffer> sg, id<MTLBuffer> o, id<MTLBuffer> gs, uint32_t m, uint32_t d, uint32_t b, uint32_t inv) {
@@ -529,15 +1285,43 @@ int main(int argc, char** argv) { @autoreleasepool {
             @autoreleasepool {
                 id<MTLCommandBuffer> cb = [q commandBuffer];
                 id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
-                uint32_t ep[4] = {M, D, V, 0};
-                [e setComputePipelineState:ps.embed];
-                [e setBuffer:tok_buf offset:0 atIndex:0]; [e setBuffer:emb.w offset:0 atIndex:1];
-                [e setBuffer:emb.s offset:0 atIndex:2]; [e setBuffer:x_buf offset:0 atIndex:3];
-                [e setBytes:ep length:sizeof(ep) atIndex:4];
-                [e dispatchThreadgroups:MTLSizeMake(((D / 16u) + 127u) / 128u, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                enc_fwht(e, ps, x_buf, emb_signs, x_buf, gs_buf, M, D, hdr.had_block, 1u);
-                enc_layers(e, M, pos, 0, snap_mode);
-                enc_norm(e, ps, x_buf, proj_out, final_norm, norm_buf, M, D, hdr.eps);
+                const bool chunked = (snap_mode == 0u) && !(want_logits_all && M == 2u) && chunk_enabled_for(M);
+                uint32_t head_row = M - 1u;   // row in norm_buf holding the last token's final norm
+                if (chunked) {
+                    const uint32_t C = uint32_t(prefill_chunk);
+                    // MTP head consumes final-norm hiddens for the whole prompt via norm_buf[0..M);
+                    // non-MTP paths only need the last token, so only the last chunk is normed.
+                    const bool keep_all_norm = mtp.loaded;
+                    for (uint32_t c0 = 0u; c0 < M; c0 += C) {
+                        const uint32_t clen = std::min(C, M - c0);
+                        const bool is_last = (c0 + clen >= M);
+                        uint32_t ep[4] = {clen, D, V, 0};
+                        [e setComputePipelineState:ps.embed];
+                        [e setBuffer:tok_buf offset:NSUInteger(c0) * 4u atIndex:0]; [e setBuffer:emb.w offset:0 atIndex:1];
+                        [e setBuffer:emb.s offset:0 atIndex:2]; [e setBuffer:x_buf offset:0 atIndex:3];
+                        [e setBytes:ep length:sizeof(ep) atIndex:4];
+                        [e dispatchThreadgroups:MTLSizeMake(((D / 16u) + 127u) / 128u, clen, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        enc_fwht(e, ps, x_buf, emb_signs, x_buf, gs_buf, clen, D, hdr.had_block, 1u);
+                        enc_layers(e, clen, pos + c0, 0, 0u);
+                        if (keep_all_norm)
+                            enc_norm_off(e, ps, x_buf, 0, proj_out, 0, final_norm, norm_buf,
+                                         NSUInteger(c0) * D * 2, clen, D, hdr.eps);
+                        else if (is_last) {
+                            enc_norm_off(e, ps, x_buf, 0, proj_out, 0, final_norm, norm_buf, 0, clen, D, hdr.eps);
+                            head_row = clen - 1u;
+                        }
+                    }
+                } else {
+                    uint32_t ep[4] = {M, D, V, 0};
+                    [e setComputePipelineState:ps.embed];
+                    [e setBuffer:tok_buf offset:0 atIndex:0]; [e setBuffer:emb.w offset:0 atIndex:1];
+                    [e setBuffer:emb.s offset:0 atIndex:2]; [e setBuffer:x_buf offset:0 atIndex:3];
+                    [e setBytes:ep length:sizeof(ep) atIndex:4];
+                    [e dispatchThreadgroups:MTLSizeMake(((D / 16u) + 127u) / 128u, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    enc_fwht(e, ps, x_buf, emb_signs, x_buf, gs_buf, M, D, hdr.had_block, 1u);
+                    enc_layers(e, M, pos, 0, snap_mode);
+                    enc_norm(e, ps, x_buf, proj_out, final_norm, norm_buf, M, D, hdr.eps);
+                }
                 if (want_logits_all && M == 2u) {
                     enc_fwht(e, ps, norm_buf, lm_signs, rot_buf, gs_buf, 2u, D, hdr.had_block, 0u);
                     uint32_t vp[2] = {V, D};
@@ -550,7 +1334,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                         [e dispatchThreadgroups:MTLSizeMake((V + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     }
                 } else if (want_logits_all && !all_toks) {
-                    const NSUInteger loff = NSUInteger(M - 1u) * D * 2;
+                    const NSUInteger loff = NSUInteger(head_row) * D * 2;
                     Q35FwhtParams fp{1u, D, hdr.had_block, 0u, 1.0f / std::sqrt(float(hdr.had_block)), 0, 0, 0};
                     [e setComputePipelineState:ps.fwht];
                     [e setBuffer:norm_buf offset:loff atIndex:0]; [e setBuffer:lm_signs offset:0 atIndex:1];
@@ -565,7 +1349,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                     [e dispatchThreadgroups:MTLSizeMake((V + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 } else if (all_toks && M >= 2u && M <= 4u) enc_lm_arg_mt(e, M);
                 else {
-                    const NSUInteger loff = NSUInteger(M - 1u) * D * 2;
+                    const NSUInteger loff = NSUInteger(head_row) * D * 2;
                     [e setComputePipelineState:ps.fwht];
                     Q35FwhtParams fp{1u, D, hdr.had_block, 0u, 1.0f / std::sqrt(float(hdr.had_block)), 0, 0, 0};
                     [e setBuffer:norm_buf offset:loff atIndex:0]; [e setBuffer:lm_signs offset:0 atIndex:1];
@@ -628,16 +1412,33 @@ int main(int argc, char** argv) { @autoreleasepool {
             @autoreleasepool {
                 id<MTLCommandBuffer> cb = [q commandBuffer];
                 id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
-                uint32_t ep[4] = {M, D, V, 0};
-                [e setComputePipelineState:ps.embed];
-                [e setBuffer:tok_buf offset:0 atIndex:0]; [e setBuffer:emb.w offset:0 atIndex:1];
-                [e setBuffer:emb.s offset:0 atIndex:2]; [e setBuffer:x_buf offset:0 atIndex:3];
-                [e setBytes:ep length:sizeof(ep) atIndex:4];
-                [e dispatchThreadgroups:MTLSizeMake(((D / 16u) + 127u) / 128u, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                enc_fwht(e, ps, x_buf, emb_signs, x_buf, gs_buf, M, D, hdr.had_block, 1u);
-                enc_layers(e, M, pos, 0);
+                uint32_t last_len = M;
+                if (chunk_enabled_for(M)) {
+                    const uint32_t C = uint32_t(prefill_chunk);
+                    for (uint32_t c0 = 0u; c0 < M; c0 += C) {
+                        last_len = std::min(C, M - c0);
+                        uint32_t ep[4] = {last_len, D, V, 0};
+                        [e setComputePipelineState:ps.embed];
+                        [e setBuffer:tok_buf offset:NSUInteger(c0) * 4u atIndex:0]; [e setBuffer:emb.w offset:0 atIndex:1];
+                        [e setBuffer:emb.s offset:0 atIndex:2]; [e setBuffer:x_buf offset:0 atIndex:3];
+                        [e setBytes:ep length:sizeof(ep) atIndex:4];
+                        [e dispatchThreadgroups:MTLSizeMake(((D / 16u) + 127u) / 128u, last_len, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        enc_fwht(e, ps, x_buf, emb_signs, x_buf, gs_buf, last_len, D, hdr.had_block, 1u);
+                        enc_layers(e, last_len, pos + c0, 0);
+                    }
+                } else {
+                    uint32_t ep[4] = {M, D, V, 0};
+                    [e setComputePipelineState:ps.embed];
+                    [e setBuffer:tok_buf offset:0 atIndex:0]; [e setBuffer:emb.w offset:0 atIndex:1];
+                    [e setBuffer:emb.s offset:0 atIndex:2]; [e setBuffer:x_buf offset:0 atIndex:3];
+                    [e setBytes:ep length:sizeof(ep) atIndex:4];
+                    [e dispatchThreadgroups:MTLSizeMake(((D / 16u) + 127u) / 128u, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    enc_fwht(e, ps, x_buf, emb_signs, x_buf, gs_buf, M, D, hdr.had_block, 1u);
+                    enc_layers(e, M, pos, 0);
+                }
                 // Final fused residual_add + rmsnorm on last token -> FWHT -> lm_head
-                const NSUInteger loff = NSUInteger(M - 1u) * D * 2;
+                // (last chunk's rows live at x_buf/proj_out[0..last_len) after chunked prefill)
+                const NSUInteger loff = NSUInteger(last_len - 1u) * D * 2;
                 Q35NormParams np{1u, D, hdr.eps, 0};
                 [e setComputePipelineState:ps.fused_add_rms];
                 [e setBuffer:x_buf offset:loff atIndex:0]; [e setBuffer:proj_out offset:loff atIndex:1];
@@ -669,6 +1470,495 @@ int main(int argc, char** argv) { @autoreleasepool {
                 return want_logits ? 0u : static_cast<const uint32_t*>(out_tok.contents)[0];
             }
         };
+
+        // ===================================================================
+        // T05: thin OpenAI-compatible HTTP SSE server (--serve <port>)
+        //   GET  /health
+        //   GET  /v1/models
+        //   POST /v1/chat/completions   (greedy temp=0; stream:true -> SSE)
+        // Request JSON: "prompt_ids":[int,...] (deterministic parity extension)
+        //               or "messages":[{"role":..,"content":str | [{"type":..,"text":str}]}]
+        //               (bytes map to token ids 1000+byte; messages joined by id 999),
+        //               "max_tokens":int, "stream":bool.
+        // Prefix reuse: snapshot of the last completed request's prompt state
+        // (KV rows + active GDN slot 0 conv/SSM per layer). A request whose
+        // prompt_ids strictly extend that cached prompt restores the snapshot
+        // and prefills only the suffix; otherwise the full prompt is prefilled.
+        // ===================================================================
+        if (serve_port > 0) {
+            struct LayerSnap { id<MTLBuffer> k = nil, v = nil, conv = nil, ssm = nil; };
+            std::vector<LayerSnap> snaps(hdr.num_layers);
+            const std::size_t conv_slot_bytes = std::size_t(3u) * conv_dim * 2u;
+            const std::size_t ssm_slot_bytes  = std::size_t(hdr.nv) * hdr.dv * hdr.dk * 4u;
+            const std::size_t kv_slot_bytes   = std::size_t(max_seq) * hdr.nkv * hdr.hd * 2u;
+            for (uint32_t i = 0; i < hdr.num_layers; ++i) {
+                auto& sn = snaps[i];
+                if (layers[i].is_linear) { sn.conv = mk(conv_slot_bytes); sn.ssm = mk(ssm_slot_bytes); }
+                else { sn.k = mk(kv_slot_bytes); sn.v = mk(kv_slot_bytes); }
+            }
+            std::vector<uint32_t> snap_prompt;
+            bool snap_valid = false;
+            // T25 (c): pending async GPU snapshot copy (prompt-state blit committed
+            // right after prefill, before decode mutates the active GDN slot). Host
+            // reads of snaps (restore_snapshot) must join it first.
+            id<MTLCommandBuffer> snap_cb = nil;
+            auto wait_snap = [&]() {
+                if (snap_cb) { [snap_cb waitUntilCompleted]; snap_cb = nil; }
+            };
+
+            auto reset_gdn_state = [&]() {
+                wait_snap();  // host memset of GDN slots must not race a pending snapshot blit
+                for (auto& ly : layers) {
+                    if (!ly.is_linear) continue;
+                    ly.cur_slot = 0u;
+                    std::memset(ly.conv_pool.contents, 0, conv_slot_bytes);
+                    std::memset(ly.ssm_pool.contents, 0, ssm_slot_bytes);
+                }
+            };
+            auto restore_snapshot = [&](uint32_t len) {
+                wait_snap();
+                for (uint32_t i = 0; i < hdr.num_layers; ++i) {
+                    auto& ly = layers[i];
+                    auto& sn = snaps[i];
+                    if (ly.is_linear) {
+                        ly.cur_slot = 0u;
+                        std::memcpy(ly.conv_pool.contents, sn.conv.contents, conv_slot_bytes);
+                        std::memcpy(ly.ssm_pool.contents, sn.ssm.contents, ssm_slot_bytes);
+                    } else {
+                        const std::size_t kv_bytes = std::size_t(len) * hdr.nkv * hdr.hd * 2u;
+                        std::memcpy(ly.k_cache.contents, sn.k.contents, kv_bytes);
+                        std::memcpy(ly.v_cache.contents, sn.v.contents, kv_bytes);
+                    }
+                }
+            };
+            // T25 (c): non-blocking snapshot. Copies the exact same byte ranges as the
+            // former host memcpy (~187 MB: 48 GDN conv+SSM slots + 16 FullAttn KV rows
+            // 0..P-1) with a GPU blit command buffer committed immediately after the
+            // prefill CB and BEFORE any decode CB (same FIFO queue => pre-decode GDN/KV
+            // state, no race with decode mutation). The host returns without waiting so
+            // SSE headers/role/first token are not stalled by ~187 MB of memcpy; the
+            // copy is joined before any host read of snaps (restore_snapshot).
+            auto save_snapshot = [&](const std::vector<uint32_t>& pids) {
+                wait_snap();
+                const uint32_t len = uint32_t(pids.size());
+                @autoreleasepool {
+                    id<MTLCommandBuffer> cb = [q commandBuffer];
+                    id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+                    for (uint32_t i = 0; i < hdr.num_layers; ++i) {
+                        auto& ly = layers[i];
+                        auto& sn = snaps[i];
+                        if (ly.is_linear) {
+                            ly.cur_slot = 0u;
+                            [be copyFromBuffer:ly.conv_pool sourceOffset:0 toBuffer:sn.conv
+                                destinationOffset:0 size:conv_slot_bytes];
+                            [be copyFromBuffer:ly.ssm_pool sourceOffset:0 toBuffer:sn.ssm
+                                destinationOffset:0 size:ssm_slot_bytes];
+                        } else {
+                            const std::size_t kv_bytes = std::size_t(len) * hdr.nkv * hdr.hd * 2u;
+                            [be copyFromBuffer:ly.k_cache sourceOffset:0 toBuffer:sn.k
+                                destinationOffset:0 size:kv_bytes];
+                            [be copyFromBuffer:ly.v_cache sourceOffset:0 toBuffer:sn.v
+                                destinationOffset:0 size:kv_bytes];
+                        }
+                    }
+                    [be endEncoding];
+                    [cb commit];
+                    snap_cb = cb;
+                }
+                snap_prompt = pids;
+                snap_valid = true;
+            };
+
+            const std::string model_id = "bonsai-2.5-27b";
+            uint64_t req_counter = 0;
+            // T25 (b): decode command buffers kept in flight ahead of host token
+            // consumption (SSE formatting/socket writes overlap GPU execution).
+            // 1 = serialized baseline; default 4 matches CLI --async-depth.
+            int serve_async_depth = 4;
+            if (const char* env = std::getenv("BONSAI2_SERVE_ASYNC_DEPTH")) {
+                const int v = std::atoi(env);
+                if (v >= 1 && v <= 16) serve_async_depth = v;
+            }
+
+            auto handle_http = [&](int cfd, const HttpRequest& req) {
+                std::string path = req.path;
+                const std::size_t qpos = path.find('?');
+                if (qpos != std::string::npos) path = path.substr(0, qpos);
+
+                if (path == "/health" && req.method == "GET") {
+                    send_json(cfd, 200, "{\"status\":\"ok\",\"model\":\"" + model_id + "\"}");
+                    return;
+                }
+                if (path == "/v1/models" && req.method == "GET") {
+                    const long long created = static_cast<long long>(std::time(nullptr));
+                    std::ostringstream body;
+                    body << "{\"object\":\"list\",\"data\":[{\"id\":\"" << model_id
+                         << "\",\"object\":\"model\",\"created\":" << created
+                         << ",\"owned_by\":\"ternary-metal-engine\"}]}";
+                    send_json(cfd, 200, body.str());
+                    return;
+                }
+                if (path.rfind("/v1/models/", 0) == 0) {
+                    if (req.method != "GET") {
+                        send_json(cfd, 405, json_error("method not allowed; use GET"));
+                        return;
+                    }
+                    const std::string id = path.substr(std::string("/v1/models/").size());
+                    if (id != model_id) {
+                        send_json(cfd, 404, json_error("model not found: " + id));
+                        return;
+                    }
+                    const long long created = static_cast<long long>(std::time(nullptr));
+                    send_json(cfd, 200, "{\"id\":\"" + model_id + "\",\"object\":\"model\",\"created\":" +
+                                        std::to_string(created) + ",\"owned_by\":\"ternary-metal-engine\"}");
+                    return;
+                }
+                if (path == "/v1/chat/completions") {
+                    if (req.method != "POST") {
+                        send_json(cfd, 405, json_error("method not allowed; use POST"));
+                        return;
+                    }
+                    const JVal root = JsonParser(req.body).parse();
+
+                    std::vector<uint32_t> prompt_ids;
+                    const JVal* pids = root.get("prompt_ids");
+                    if (pids && pids->type == JVal::ARR) {
+                        prompt_ids = json_ids_array(*pids);
+                    } else if (const JVal* msgs = root.get("messages"); msgs && msgs->type == JVal::ARR) {
+                        for (const auto& m : msgs->arr) {
+                            if (m.type != JVal::OBJ) continue;
+                            const JVal* c = m.get("content");
+                            if (!c) continue;
+                            std::string text;
+                            if (c->type == JVal::STR) {
+                                text = c->str;
+                            } else if (c->type == JVal::ARR) {
+                                for (const auto& part : c->arr) {
+                                    if (part.type == JVal::STR) text += part.str;
+                                    else if (part.type == JVal::OBJ) {
+                                        if (const JVal* t = part.get("text"); t && t->type == JVal::STR) text += t->str;
+                                    }
+                                }
+                            }
+                            if (!prompt_ids.empty()) prompt_ids.push_back(999u);
+                            for (unsigned char ch : text) prompt_ids.push_back(1000u + uint32_t(ch));
+                        }
+                    } else if (const JVal* pr = root.get("prompt"); pr && pr->type == JVal::STR) {
+                        for (unsigned char ch : pr->str) prompt_ids.push_back(1000u + uint32_t(ch));
+                    }
+                    if (prompt_ids.empty()) {
+                        send_json(cfd, 400, json_error("empty prompt: provide prompt_ids or messages"));
+                        return;
+                    }
+                    const uint32_t P = uint32_t(prompt_ids.size());
+                    if (P > max_seq) {
+                        send_json(cfd, 400, json_error("prompt length exceeds max_seq"));
+                        return;
+                    }
+                    for (uint32_t id : prompt_ids) {
+                        if (id >= V) {
+                            send_json(cfd, 400, json_error("prompt token id out of range (must be < vocab " +
+                                                           std::to_string(V) + "): " + std::to_string(id)));
+                            return;
+                        }
+                    }
+                    // Greedy decoding only: temperature/top_p accepted for API compatibility but ignored
+                    // (still validated as finite by the JSON parser).
+                    const JVal* temp_v = root.get("temperature");
+                    const JVal* topp_v = root.get("top_p");
+                    if ((temp_v && temp_v->type == JVal::NUM && !std::isfinite(temp_v->num)) ||
+                        (topp_v && topp_v->type == JVal::NUM && !std::isfinite(topp_v->num))) {
+                        send_json(cfd, 400, json_error("non-finite sampling parameter"));
+                        return;
+                    }
+                    int max_tokens = max_new;
+                    if (const JVal* mt = root.get("max_tokens"); mt) {
+                        if (mt->type == JVal::NUM) {
+                            if (!std::isfinite(mt->num)) {
+                                send_json(cfd, 400, json_error("non-finite max_tokens"));
+                                return;
+                            }
+                            const double clamped = std::clamp(std::floor(mt->num), 1.0, 1000000.0);
+                            max_tokens = int(clamped);
+                        } else if (mt->type != JVal::NUL) {
+                            send_json(cfd, 400, json_error("max_tokens must be a number"));
+                            return;
+                        }
+                    }
+                    const int max_possible = int(max_seq - P) + 1;  // token0 from prefill, rest at pos P..
+                    max_tokens = std::clamp(max_tokens, 1, std::max(1, max_possible));
+                    bool stream = false;
+                    if (const JVal* st = root.get("stream"); st && st->type == JVal::BOOL) stream = st->b;
+                    bool include_usage = false;
+                    if (const JVal* so = root.get("stream_options"); so && so->type == JVal::OBJ) {
+                        if (const JVal* iu = so->get("include_usage"); iu && iu->type == JVal::BOOL)
+                            include_usage = iu->b;
+                    }
+                    // Stop sequences: match generated token id decimal strings (or integer ids).
+                    std::vector<std::string> stop_strings;
+                    if (const JVal* sp = root.get("stop"); sp && sp->type != JVal::NUL) {
+                        auto add_stop = [&](const JVal& e) -> bool {
+                            if (e.type != JVal::STR) return false;
+                            if (e.str.size() > 64u || stop_strings.size() >= 32u) return false;
+                            stop_strings.push_back(e.str);
+                            return true;
+                        };
+                        bool stop_ok = true;
+                        if (sp->type == JVal::STR) stop_ok = add_stop(*sp);
+                        else if (sp->type == JVal::ARR) {
+                            for (const auto& e : sp->arr) if (!add_stop(e)) { stop_ok = false; break; }
+                        } else stop_ok = false;
+                        if (!stop_ok) {
+                            send_json(cfd, 400, json_error("invalid stop: expected string or array of strings (max 32, 64 chars)"));
+                            return;
+                        }
+                    }
+                    auto stop_match = [&](uint32_t tk) -> bool {
+                        if (stop_strings.empty()) return false;
+                        const std::string ts = std::to_string(tk);
+                        for (const auto& s : stop_strings) {
+                            if (s == ts) return true;
+                            if (!s.empty() && s.size() <= 10u) {
+                                bool digits = true, fits = true;
+                                unsigned long long v = 0;
+                                for (char ch : s) {
+                                    if (ch < '0' || ch > '9') { digits = false; break; }
+                                    v = v * 10u + static_cast<unsigned long long>(ch - '0');
+                                    if (v > 4294967295ULL) { fits = false; break; }
+                                }
+                                if (digits && fits && static_cast<uint32_t>(v) == tk) return true;
+                            }
+                        }
+                        return false;
+                    };
+
+                    // Prefix decision: reuse only if the new prompt strictly extends the snapshot.
+                    uint32_t reuse_len = 0;
+                    if (snap_valid && P > uint32_t(snap_prompt.size())) {
+                        bool match = true;
+                        for (std::size_t i = 0; i < snap_prompt.size(); ++i)
+                            if (prompt_ids[i] != snap_prompt[i]) { match = false; break; }
+                        if (match) reuse_len = uint32_t(snap_prompt.size());
+                    }
+                    const uint32_t suffix_len = P - reuse_len;
+                    const bool prefix_reused = (reuse_len > 0);
+
+                    double ttft_ms = 0.0;
+                    if (prefix_reused) restore_snapshot(reuse_len);
+                    else reset_gdn_state();
+                    for (auto& ly : layers) if (ly.is_linear) ly.cur_slot = 0u;
+                    std::memcpy(tok_buf.contents, prompt_ids.data() + reuse_len, std::size_t(suffix_len) * 4u);
+                    run_target_all(suffix_len, reuse_len, 0u, false, ttft_ms);
+                    uint32_t cur = static_cast<const uint32_t*>(out_tok.contents)[0];
+                    // Snapshot prompt state at position P BEFORE decode mutates state.
+                    save_snapshot(prompt_ids);
+
+                    const uint64_t cid = ++req_counter;
+                    const std::string cmpl_id = "chatcmpl-" + std::to_string(cid);
+                    const long long created = static_cast<long long>(std::time(nullptr));
+                    const char* reused_str = prefix_reused ? "1" : "0";
+
+                    bool send_failed = false;
+                    auto send_or_fail = [&](const std::string& s) -> bool {
+                        if (send_failed) return false;
+                        if (!send_all(cfd, s.data(), s.size())) { send_failed = true; return false; }
+                        return true;
+                    };
+                    std::vector<uint32_t> gen;
+                    gen.reserve(std::size_t(max_tokens));
+                    auto emit = [&](uint32_t tk) -> bool {
+                        gen.push_back(tk);
+                        if (!stream) return true;
+                        const std::string ev = "data: {\"id\":\"" + cmpl_id +
+                            "\",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created) +
+                            ",\"model\":\"" + model_id +
+                            "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" +
+                            std::to_string(tk) + "\"},\"finish_reason\":null}],\"token_id\":" +
+                            std::to_string(tk) + "}\n\n";
+                        return send_or_fail(ev);
+                    };
+                    const char* finish_reason = "stop";
+                    bool stopped = false;   // stop sequence / EOS / disconnect
+                    uint32_t pos = P;
+
+                    // T25 (b): pipelined decode. Each step is enqueue_decode_m1 (the exact
+                    // same M=1 argmax command graph as run_step(1u, pos, false)); CBs are
+                    // ordered on queue q, so the token-ring dependency (step s writes
+                    // ring[s], step s+1 reads ring[s] as its input token) resolves on GPU.
+                    // The host issues up to serve_async_depth steps ahead and only waits
+                    // for the oldest CB when it must consume/log/emit that token, so SSE
+                    // header/role/content formatting + socket writes overlap GPU decode.
+                    const bool prefill_stop = (stop_match(cur) || cur == hdr.eos_token_id);
+                    int dec_cap = 0;
+                    if (!prefill_stop && max_tokens > 1 && pos < max_seq)
+                        dec_cap = std::min(max_tokens - 1, int(max_seq - pos));
+                    id<MTLBuffer> dec_ring = nil;
+                    uint32_t* dec_rp = nullptr;
+                    struct ServeInflight { id<MTLCommandBuffer> cb; int step; };
+                    std::vector<ServeInflight> serve_inflight;
+                    std::size_t serve_head = 0;
+                    int serve_issued = 0;
+                    if (dec_cap > 0) {
+                        dec_ring = mk(std::max<std::size_t>(16, std::size_t(dec_cap) + 8) * 4);
+                        dec_rp = static_cast<uint32_t*>(dec_ring.contents);
+                        dec_rp[0] = cur;
+                        serve_inflight.reserve(std::size_t(serve_async_depth) + 2);
+                        while (serve_issued < dec_cap && serve_issued < serve_async_depth) {
+                            id<MTLCommandBuffer> cb = enqueue_decode_m1(pos, dec_ring, NSUInteger(serve_issued) * 4,
+                                                                        dec_ring, NSUInteger(serve_issued + 1) * 4);
+                            serve_inflight.push_back({cb, serve_issued + 1});
+                            ++serve_issued; ++pos;
+                        }
+                    }
+                    if (stream) {
+                        std::ostringstream h;
+                        h << "HTTP/1.1 200 OK\r\n"
+                          << "Content-Type: text/event-stream\r\n"
+                          << "Cache-Control: no-cache\r\n"
+                          << "Connection: close\r\n"
+                          << "X-Prefix-Reused: " << reused_str << "\r\n\r\n";
+                        if (send_or_fail(h.str())) {
+                            // Standard OpenAI SSE shape: first chunk carries delta.role = assistant.
+                            const std::string role_ev = "data: {\"id\":\"" + cmpl_id +
+                                "\",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created) +
+                                ",\"model\":\"" + model_id +
+                                "\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n";
+                            send_or_fail(role_ev);
+                        }
+                    }
+                    // Prefill token: stop before emitting a matched stop token or EOS.
+                    if (prefill_stop) {
+                        stopped = true;
+                    } else if (!emit(cur)) {
+                        stopped = true;
+                    }
+                    // Consume pipelined tokens in order: top up to depth, wait oldest,
+                    // then stop-check/emit (host work overlaps the still-running CBs).
+                    while (dec_cap > 0 && !stopped && !send_failed && int(serve_head) < dec_cap) {
+                        while (serve_issued < dec_cap && serve_issued - int(serve_head) < serve_async_depth) {
+                            id<MTLCommandBuffer> cb = enqueue_decode_m1(pos, dec_ring, NSUInteger(serve_issued) * 4,
+                                                                        dec_ring, NSUInteger(serve_issued + 1) * 4);
+                            serve_inflight.push_back({cb, serve_issued + 1});
+                            ++serve_issued; ++pos;
+                        }
+                        const ServeInflight d = serve_inflight[serve_head++];
+                        [d.cb waitUntilCompleted];
+                        const uint32_t tk = dec_rp[d.step];
+                        if (stop_match(tk) || tk == hdr.eos_token_id) { stopped = true; break; }
+                        if (!emit(tk)) { stopped = true; break; }
+                    }
+                    // Join every in-flight decode CB before returning: work buffers and
+                    // GDN/KV state are reused by the next (serialized) request.
+                    for (; serve_head < serve_inflight.size(); ++serve_head)
+                        [serve_inflight[serve_head].cb waitUntilCompleted];
+                    if (send_failed) finish_reason = "stop";
+                    else if (!stopped && int(gen.size()) >= max_tokens) finish_reason = "length";
+                    const char* reason_str = finish_reason;
+                    if (stream) {
+                        if (!send_failed) {
+                            const std::string fin = "data: {\"id\":\"" + cmpl_id +
+                                "\",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created) +
+                                ",\"model\":\"" + model_id +
+                                "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" + reason_str + "\"}],\"prefix_reused\":" +
+                                (prefix_reused ? "true" : "false") + "}\n\n";
+                            if (send_or_fail(fin) && include_usage) {
+                                const std::string usage = "data: {\"id\":\"" + cmpl_id +
+                                    "\",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created) +
+                                    ",\"model\":\"" + model_id +
+                                    "\",\"choices\":[],\"usage\":{\"prompt_tokens\":" + std::to_string(P) +
+                                    ",\"completion_tokens\":" + std::to_string(gen.size()) +
+                                    ",\"total_tokens\":" + std::to_string(std::size_t(P) + gen.size()) + "}}\n\n";
+                                send_or_fail(usage);
+                            }
+                            send_or_fail("data: [DONE]\n\n");
+                        }
+                    } else {
+                        std::ostringstream body;
+                        body << "{\"id\":\"" << cmpl_id << "\",\"object\":\"chat.completion\",\"created\":"
+                             << created << ",\"model\":\"" << model_id
+                             << "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"";
+                        for (std::size_t i = 0; i < gen.size(); ++i) body << (i ? "," : "") << gen[i];
+                        body << "\"},\"finish_reason\":\"" << reason_str << "\"}],\"usage\":{\"prompt_tokens\":" << P
+                             << ",\"completion_tokens\":" << gen.size()
+                             << ",\"total_tokens\":" << (P + gen.size())
+                             << "},\"prefix_reused\":" << (prefix_reused ? "true" : "false")
+                             << ",\"token_ids\":[";
+                        for (std::size_t i = 0; i < gen.size(); ++i) body << (i ? "," : "") << gen[i];
+                        body << "]}";
+                        send_json(cfd, 200, body.str(), std::string("X-Prefix-Reused: ") + reused_str + "\r\n");
+                    }
+                    std::fprintf(stderr, "[serve] req#%llu prompt=%u reuse=%u suffix=%u max_tokens=%d stream=%d gen=%zu ttft=%.1fms finish=%s client_disconnected=%d stop_seqs=%zu sampling=greedy\n",
+                                 (unsigned long long)cid, P, reuse_len, suffix_len, max_tokens, stream ? 1 : 0, gen.size(), ttft_ms,
+                                 reason_str, send_failed ? 1 : 0, stop_strings.size());
+                    std::fflush(stderr);
+                    return;
+                }
+                send_json(cfd, 404, json_error("unknown endpoint: " + path));
+            };
+
+            std::signal(SIGPIPE, SIG_IGN);
+            const int srv = ::socket(AF_INET, SOCK_STREAM, 0);
+            if (srv < 0) throw std::runtime_error("socket() failed");
+            const int one = 1;
+            ::setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+            sockaddr_in sa{};
+            sa.sin_family = AF_INET;
+            sa.sin_port = htons(static_cast<uint16_t>(serve_port));
+            if (::inet_pton(AF_INET, bind_addr.c_str(), &sa.sin_addr) != 1) {
+                ::close(srv);
+                throw std::runtime_error("Invalid --bind address: " + bind_addr);
+            }
+            if (::bind(srv, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) < 0) {
+                const std::string err = std::strerror(errno);
+                ::close(srv);
+                throw std::runtime_error("bind() failed: " + err);
+            }
+            if (::listen(srv, 16) < 0) {
+                ::close(srv);
+                throw std::runtime_error("listen() failed");
+            }
+            std::fprintf(stderr, "[serve] listening on http://%s:%d (loopback-only) | model=%s | max_seq=%u | body_cap=%zuMiB | decode=base%s | OpenAI-compatible greedy SSE\n",
+                         bind_addr.c_str(), serve_port, model_id.c_str(), max_seq,
+                         kMaxBodyBytes >> 20, mtp.loaded ? " (--mtp loaded; server uses base run_step path)" : "");
+            std::fflush(stderr);
+
+            for (;;) {
+                sockaddr_in ca{};
+                socklen_t cl = sizeof(ca);
+                const int cfd = ::accept(srv, reinterpret_cast<sockaddr*>(&ca), &cl);
+                if (cfd < 0) { if (errno == EINTR) continue; break; }
+                const timeval rtv{120, 0};
+                const timeval stv{30, 0};
+                ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
+                ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
+#ifdef SO_NOSIGPIPE
+                const int nsp = 1;
+                ::setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &nsp, sizeof(nsp));
+#endif
+                try {
+                    HttpRequest req;
+                    const int rs = read_http_request(cfd, req);
+                    if (rs == HR_OK) {
+                        handle_http(cfd, req);
+                    } else if (rs == HR_TOO_LARGE) {
+                        send_json(cfd, 413, json_error("request body too large: Content-Length exceeds " +
+                                                       std::to_string(kMaxBodyBytes >> 20) + " MiB cap"));
+                    } else if (rs == HR_UNSUPPORTED) {
+                        send_json(cfd, 501, json_error("Transfer-Encoding (including chunked) is not supported; send a Content-Length body"));
+                    } else if (rs == HR_HEADERS_TOO_LARGE) {
+                        send_json(cfd, 431, json_error("request headers too large or too many"));
+                    } else if (rs == HR_BAD_REQUEST) {
+                        send_json(cfd, 400, json_error("malformed HTTP request (bad request line or Content-Length)"));
+                    }
+                } catch (const std::exception& ex) {
+                    send_json(cfd, 400, json_error(ex.what()));
+                }
+                ::close(cfd);
+            }
+            wait_snap();
+            ::close(srv);
+            return 0;
+        }
 
         std::mt19937 rng(seed);
         std::memcpy(tok_buf.contents, prompt.data(), prompt.size() * 4);
@@ -811,8 +2101,39 @@ int main(int argc, char** argv) { @autoreleasepool {
                          rounds ? 100.0 * total_accepted / rounds : 0.0,
                          rounds ? double(dsteps) / rounds : 0.0);
         } else {
-            bool want_l = (temp > 0.0f) || top5;
-            uint32_t next_tok = run_step(uint32_t(prompt.size()), 0u, ttft_ms, want_l);
+            const uint32_t P = uint32_t(prompt.size());
+            uint32_t prefill_M = P, prefill_pos = 0u;
+            double prefix_load_ms = 0.0, prefix_file_mb = 0.0;
+            // Computed lazily only when prefix snapshots are used, so the normal CLI path is untouched.
+            uint64_t model_fp = 0u;
+            if (!load_prefix_path.empty() || !save_prefix_path.empty())
+                model_fp = model_fingerprint(model_path, hdr);
+            if (!load_prefix_path.empty()) {
+                PrefixRestoreInfo pi = load_prefix_snapshot(load_prefix_path, hdr, layers, flags, prompt, max_seq, model_fp);
+                prefill_M = P - pi.prefix_len;
+                prefill_pos = pi.prefix_len;
+                prefix_load_ms = pi.load_ms;
+                prefix_file_mb = pi.file_mb;
+                std::memcpy(tok_buf.contents, prompt.data() + pi.prefix_len, std::size_t(prefill_M) * 4u);
+            }
+            bool want_l = (temp > 0.0f) || top5 || !dump_logits_path.empty();
+            if (!save_prefix_path.empty()) {
+                double pf_ms = 0.0;
+                run_step(P, 0u, pf_ms, false);
+                write_prefix_snapshot(save_prefix_path, hdr, layers, flags, prompt, max_seq, P, model_fp);
+                std::fprintf(stderr, "PREFIX saved pos=%u -> %s (%.1f MB) | prefill %.2f ms\n",
+                             P, save_prefix_path.c_str(), file_size_mb(save_prefix_path), pf_ms);
+                std::fprintf(stderr, "TTFT (%zu prompt tok): %.2f ms | Decode (0 tok): 0.00 ms/tok GPU (0.0 tok/s) | 0.00 ms/tok wall (0.0 tok/s)\n",
+                             prompt.size(), pf_ms);
+                return 0;
+            }
+            double prefill_gpu_ms = 0.0;
+            uint32_t next_tok = run_step(prefill_M, prefill_pos, prefill_gpu_ms, want_l);
+            ttft_ms = prefix_load_ms + prefill_gpu_ms;
+            if (!load_prefix_path.empty())
+                std::fprintf(stderr, "PREFIX restored pos=%u from %s (%.1f MB) in %.2f ms | suffix %u tok prefill %.2f ms | total TTFT %.2f ms\n",
+                             prefill_pos, load_prefix_path.c_str(), prefix_file_mb, prefix_load_ms,
+                             prefill_M, prefill_gpu_ms, ttft_ms);
             if (want_l) {
                 const float* lp = static_cast<const float*>(logits.contents);
                 if (top5) {
@@ -822,7 +2143,22 @@ int main(int argc, char** argv) { @autoreleasepool {
                     for (int k = 0; k < 5; ++k) std::fprintf(stderr, " (%u: %.3f)", ord[k], lp[ord[k]]);
                     std::fprintf(stderr, "\n");
                     next_tok = ord[0];
-                } else next_tok = sample_dist(build_top_p_dist(lp, V, temp, top_p), rng);
+                } else if (temp > 0.0f) next_tok = sample_dist(build_top_p_dist(lp, V, temp, top_p), rng);
+                if (!dump_logits_path.empty()) {
+                    // Audit-only: dump final-token logits as raw native float32 [V]; greedy argmax
+                    // (lowest id on ties) feeds the normal decode path when temp<=0 and !top5.
+                    uint32_t am = 0u; float best = lp[0];
+                    for (uint32_t i = 1u; i < V; ++i)
+                        if (lp[i] > best || (lp[i] == best && i < am)) { best = lp[i]; am = i; }
+                    std::ofstream ofs(dump_logits_path, std::ios::binary | std::ios::trunc);
+                    if (!ofs) throw std::runtime_error("Cannot open --dump-logits file for write: " + dump_logits_path);
+                    ofs.write(reinterpret_cast<const char*>(lp), std::streamsize(std::size_t(V) * sizeof(float)));
+                    ofs.flush();
+                    if (!ofs) throw std::runtime_error("Failed writing --dump-logits file: " + dump_logits_path);
+                    if (!top5 && temp <= 0.0f) next_tok = am;
+                    std::fprintf(stderr, "LOGITS dumped V=%u float32 (%.2f MB) -> %s | greedy_argmax=%u (%.4f)\n",
+                                 V, double(std::size_t(V) * sizeof(float)) / 1e6, dump_logits_path.c_str(), am, best);
+                }
             }
             gen.push_back(next_tok);
             if (temp <= 0.0f && async_depth >= 2 && next_tok != hdr.eos_token_id && max_new > 1) {
