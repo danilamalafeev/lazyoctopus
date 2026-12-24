@@ -362,23 +362,38 @@ void TernaryTransformerBlock::encode(
         proj_gate_up_.encode(compute_encoder, ws.norm_out.view(), ws.gate_up_out.view(), M, lin_k);
     }
 
-    FfnParamsGPU fp{static_cast<uint32_t>(M), static_cast<uint32_t>(D_ff), static_cast<uint32_t>(cfg_.ffn_act), 0u};
-    id<MTLComputePipelineState> ffn_pso = (__bridge id<MTLComputePipelineState>)ctx_->get_pipeline("ffn_act_mul_f16");
-    [enc setComputePipelineState:ffn_pso];
-    [enc setBuffer:(__bridge id<MTLBuffer>)ws.gate_up_out.view().mtl_buffer offset:0 atIndex:0];
-    [enc setBuffer:(__bridge id<MTLBuffer>)ws.ffn_act_out.view().mtl_buffer offset:0 atIndex:1];
-    [enc setBytes:&fp length:sizeof(fp) atIndex:2];
-    [enc dispatchThreadgroups:MTLSizeMake((D_ff + 255) / 256, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-    if (cfg_.has_subln) {
-        if (use_fused_i8) {
-            encode_rmsnorm_quant_i8(enc, *ctx_, ws.ffn_act_out.view(), ffn_sub_norm_buf_.view(), ws.q_scratch_i8.view(), ws.q_scale_f16.view(), M, D_ff, cfg_.rms_norm_eps);
-            proj_down_.encode_prequantized_i8(compute_encoder, ws.q_scratch_i8.view(), ws.q_scale_f16.view(), ws.proj_out.view(), M, lin_k);
-        } else {
-            encode_rmsnorm(enc, *ctx_, ws.ffn_act_out.view(), ffn_sub_norm_buf_.view(), ws.norm_out.view(), M, D_ff, cfg_.rms_norm_eps);
-            proj_down_.encode(compute_encoder, ws.norm_out.view(), ws.proj_out.view(), M, lin_k);
-        }
+    if (cfg_.has_subln && !use_fused_i8) {
+        // Fused FP32 activation (ReLU2/SwiGLU) + ffn_sub_norm prevents FP16 overflow at >1e9 activations!
+        struct alignas(16) FfnSubGPU { uint32_t M, D_ff, act_mode; float eps; } fsp{
+            static_cast<uint32_t>(M), static_cast<uint32_t>(D_ff), static_cast<uint32_t>(cfg_.ffn_act), cfg_.rms_norm_eps};
+        id<MTLComputePipelineState> fs_pso = (__bridge id<MTLComputePipelineState>)ctx_->get_pipeline("ffn_act_subnorm_f16");
+        [enc setComputePipelineState:fs_pso];
+        [enc setBuffer:(__bridge id<MTLBuffer>)ws.gate_up_out.view().mtl_buffer offset:0 atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)ffn_sub_norm_buf_.view().mtl_buffer offset:0 atIndex:1];
+        [enc setBuffer:(__bridge id<MTLBuffer>)ws.norm_out.view().mtl_buffer offset:0 atIndex:2];
+        [enc setBytes:&fsp length:sizeof(fsp) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        proj_down_.encode(compute_encoder, ws.norm_out.view(), ws.proj_out.view(), M, lin_k);
+    } else if (cfg_.has_subln) {
+        // Also use FP32 fused activation+subnorm before quantizing for W4A8/W8A8!
+        struct alignas(16) FfnSubGPU { uint32_t M, D_ff, act_mode; float eps; } fsp{
+            static_cast<uint32_t>(M), static_cast<uint32_t>(D_ff), static_cast<uint32_t>(cfg_.ffn_act), cfg_.rms_norm_eps};
+        id<MTLComputePipelineState> fs_pso = (__bridge id<MTLComputePipelineState>)ctx_->get_pipeline("ffn_act_subnorm_f16");
+        [enc setComputePipelineState:fs_pso];
+        [enc setBuffer:(__bridge id<MTLBuffer>)ws.gate_up_out.view().mtl_buffer offset:0 atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)ffn_sub_norm_buf_.view().mtl_buffer offset:0 atIndex:1];
+        [enc setBuffer:(__bridge id<MTLBuffer>)ws.ffn_act_out.view().mtl_buffer offset:0 atIndex:2];
+        [enc setBytes:&fsp length:sizeof(fsp) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        proj_down_.encode(compute_encoder, ws.ffn_act_out.view(), ws.proj_out.view(), M, lin_k);
     } else {
+        FfnParamsGPU fp{static_cast<uint32_t>(M), static_cast<uint32_t>(D_ff), static_cast<uint32_t>(cfg_.ffn_act), 0u};
+        id<MTLComputePipelineState> ffn_pso = (__bridge id<MTLComputePipelineState>)ctx_->get_pipeline("ffn_act_mul_f16");
+        [enc setComputePipelineState:ffn_pso];
+        [enc setBuffer:(__bridge id<MTLBuffer>)ws.gate_up_out.view().mtl_buffer offset:0 atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)ws.ffn_act_out.view().mtl_buffer offset:0 atIndex:1];
+        [enc setBytes:&fp length:sizeof(fp) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake((D_ff + 255) / 256, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         proj_down_.encode(compute_encoder, ws.ffn_act_out.view(), ws.proj_out.view(), M, lin_k);
     }
     encode_residual_add(enc, *ctx_, Y, ws.proj_out.view(), M * D);

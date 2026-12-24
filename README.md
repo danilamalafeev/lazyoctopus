@@ -95,3 +95,30 @@ Zero-allocation `TernaryTransformerBlock` (`include/ternary/transformer_block.hp
 | **Llama-3-8B Ternary** (32L, `W8A8`, `SwiGLU`) | 286.43 MB (**9.17 GB**) | **266.4 µs/L** (8.52 ms, **117.3 tok/s**) | 528.8 µs/L (**236.4 tok/s**) | 1.52 ms/L (**2,632 tok/s**) | 2.58 ms/L (**3,106 tok/s**) | 5.73 ms/L (**2,793 tok/s**) |
 
 - **Fused `rmsnorm_quantize_int8` ablation:** Slightly improves `Llama-3-8B` at `M=32..256` (`1175.5 → 1161.1 µs/L` at `M=32`, `2581.6 → 2575.4 µs/L` at `M=256`) and is neutral (`±1–4 µs`) on `2B-4T`, showing that `M ≥ 32` prefill is now dominated by attention and matmul rather than RMSNorm traffic.
+
+## End-to-End Live Inference (`microsoft/BitNet-b1.58-2B-4T`)
+
+Full zero-framework C++20 + Metal 4.1 LLM runner (`src/llm_main.mm`, `scripts/convert_bitnet.py`, `scripts/run_bitnet.py`) — `embed_lookup_f16 → 30 × TernaryTransformerBlock (per-layer KV cache) → final rmsnorm → tied FP16 lm_head (128,256 vocab) → GPU argmax_f32`.
+
+```bash
+python3 scripts/convert_bitnet.py --model-dir <hf-snapshot> --out models/bitnet-2b-4t.loct
+python3 scripts/run_bitnet.py --prompt "The capital of France is" --max-new 48
+```
+
+### Real-World Apple M5 Pro Numbers (Weights: `1.63 GB` + Tied Embed/LM Head: `0.66 GB`)
+
+- **Model Load Time:** **2.81–2.85 s**
+- **TTFT:** **22.03 ms** (16-token prefill via Metal 4.1 MPP `W4A8`) | **24.87 ms** (9-token prompt via `gemv_2bit`)
+- **End-to-End Decode Speed (incl. full 128k FP16 `lm_head` + `argmax`):** **6.80–6.90 ms/tok → `145.0–147.1 tok/s`**
+- **Parity vs PyTorch FP32 reference:** First token `' Paris'` logit = **`2.314`** vs expected `18.63 × 0.125 = 2.329` (**0.6% delta** across all 30 real layers).
+- **Numerical Stability Discovery (Why `BitNet-2B-4T` overflows naive FP16):**
+  - On real weights, `relu(gate)² * up` hits **`8.29 × 10⁹`** in Layer 0, and residual streams reach **`132,167`** (> FP16 max `65,504`) in Layers 20–29.
+  - Solved cleanly with **zero extra memory/dtype cost**: (1) **`ffn_act_subnorm_f16`** fuses `ReLU²/SwiGLU` + `ffn_sub_norm` strictly in FP32 (using max-abs scaling so even `>10²⁰` cannot overflow), and (2) **`0.125×` (`2⁻³`) residual scaling** on `embed_tokens`, `o_proj`, and `down_proj` (with `eps' = eps / 64`), exploiting `RMSNorm` scale invariance.
+
+### Sample Generations
+
+```text
+> The capital of France is Paris. Paris is a city in the north of France, and it is the most important city in the country. It is a very beautiful city with many famous landmarks, such as the Eiffel Tower, the Louvre Museum, and
+
+> In 1969, Apollo 11 landed on the moon. The mission was a major success, and the crew returned safely to Earth. The moon landing was a significant achievement for humanity, and it marked the beginning of a new era in space exploration.
+```

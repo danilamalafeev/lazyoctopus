@@ -97,3 +97,9 @@ add_executable(ternary_block_bench
 )
 
 target_link_libraries(ternary_block_bench PRIVATE ternary_metal)
+
+add_executable(ternary_llm
+    src/llm_main.mm
+)
+set_source_files_properties(src/llm_main.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+target_link_libraries(ternary_llm PRIVATE ternary_metal)

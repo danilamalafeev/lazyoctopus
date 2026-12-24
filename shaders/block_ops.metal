@@ -523,3 +523,175 @@ kernel void copy_f16(
 ) {
     if (gid < count) dst[gid] = src[gid];
 }
+
+// 10. Embedding lookup: out[m, d] = table[token_ids[m], d]
+struct EmbedParams {
+    uint M;
+    uint D;
+    uint vocab_size;
+    uint pad;
+};
+
+kernel void embed_lookup_f16(
+    device const uint*  token_ids [[buffer(0)]],
+    device const half*  table     [[buffer(1)]],
+    device half*        out       [[buffer(2)]],
+    constant EmbedParams& p       [[buffer(3)]],
+    uint2               gid       [[thread_position_in_grid]]
+) {
+    const uint m = gid.y;
+    const uint d = gid.x;
+    if (m >= p.M || d >= p.D) return;
+    const uint tid = token_ids[m];
+    out[m * p.D + d] = (tid < p.vocab_size) ? table[ulong(tid) * p.D + d] : 0.0h;
+}
+
+// 11. Tied FP16 LM Head GEMV: logits[v] = dot(x[D], W[v, D]) accumulated in FP32
+//     4 simdgroups / TG -> 4 vocab rows / TG, coalesced half4 loads
+kernel void lm_head_gemv_f16(
+    device const half*  x      [[buffer(0)]],
+    device const half*  W      [[buffer(1)]],
+    device float*       logits [[buffer(2)]],
+    constant uint2&     vp     [[buffer(3)]], // .x = vocab_size, .y = D
+    uint                sg_id  [[simdgroup_index_in_threadgroup]],
+    uint                lane   [[thread_index_in_simdgroup]],
+    uint                tg_id  [[threadgroup_position_in_grid]]
+) {
+    const uint v = tg_id * 4u + sg_id;
+    const uint V = vp.x;
+    const uint D = vp.y;
+    if (v >= V) return;
+
+    const uint d4 = D >> 2;
+    device const half4* x4 = reinterpret_cast<device const half4*>(x);
+    device const half4* w4 = reinterpret_cast<device const half4*>(W + ulong(v) * D);
+
+    float acc = 0.0f;
+    for (uint i = lane; i < d4; i += 32u) {
+        const float4 xv = float4(x4[i]);
+        const float4 wv = float4(w4[i]);
+        acc += dot(xv, wv);
+    }
+    const float sum = simd_sum(acc);
+    if (lane == 0u) {
+        logits[v] = sum;
+    }
+}
+
+// 12. GPU greedy argmax over logits[V] -> out_token[0]
+kernel void argmax_f32(
+    device const float* logits    [[buffer(0)]],
+    device uint*        out_token [[buffer(1)]],
+    constant uint&      V         [[buffer(2)]],
+    uint                tid       [[thread_index_in_threadgroup]]
+) {
+    float best_v = -INFINITY;
+    uint  best_i = 0u;
+    for (uint i = tid; i < V; i += 256u) {
+        const float val = logits[i];
+        if (val > best_v) {
+            best_v = val;
+            best_i = i;
+        }
+    }
+    threadgroup float sg_v[8];
+    threadgroup uint  sg_i[8];
+    const uint sg   = tid >> 5;
+    const uint lane = tid & 31u;
+    for (uint off = 16u; off > 0u; off >>= 1) {
+        const float ov = simd_shuffle_xor(best_v, off);
+        const uint  oi = simd_shuffle_xor(best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+    if (lane == 0u) {
+        sg_v[sg] = best_v;
+        sg_i[sg] = best_i;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float fv = sg_v[0];
+        uint  fi = sg_i[0];
+        for (uint s = 1u; s < 8u; ++s) {
+            if (sg_v[s] > fv || (sg_v[s] == fv && sg_i[s] < fi)) {
+                fv = sg_v[s];
+                fi = sg_i[s];
+            }
+        }
+        out_token[0] = fi;
+    }
+}
+
+// 13. Fused FFN activation (SwiGLU / ReLU2) + SubLN RMSNorm computed strictly in FP32
+//     Prevents FP16 overflow when BitNet ReLU2 activations reach >1e9 before ffn_sub_norm!
+struct FfnSubNormParams {
+    uint  M;
+    uint  D_ff;
+    uint  act_mode; // 0 = SwiGLU, 1 = ReLU2
+    float eps;
+};
+
+kernel void ffn_act_subnorm_f16(
+    device const half*        GU   [[buffer(0)]], // [M, 2 * D_ff]
+    device const half*        W    [[buffer(1)]], // [D_ff] ffn_sub_norm weight
+    device half*              Out  [[buffer(2)]], // [M, D_ff]
+    constant FfnSubNormParams& p   [[buffer(3)]],
+    uint                      tid  [[thread_index_in_threadgroup]],
+    uint                      sg   [[simdgroup_index_in_threadgroup]],
+    uint                      lane [[thread_index_in_simdgroup]],
+    uint                      row  [[threadgroup_position_in_grid]]
+) {
+    if (row >= p.M) return;
+    device const half* g_ptr = GU + ulong(row) * (2u * p.D_ff);
+    device const half* u_ptr = g_ptr + p.D_ff;
+    device half*       o_ptr = Out + ulong(row) * p.D_ff;
+
+    // Pass 1: scale by max(|act|) in FP32? Even simpler: compute variance in double/float safely using max abs!
+    float local_max = 0.0f;
+    for (uint i = tid; i < p.D_ff; i += 128u) {
+        const float g = float(g_ptr[i]);
+        const float u = float(u_ptr[i]);
+        const float a = (p.act_mode == 0u) ? (g / (1.0f + exp(-g))) : (max(g, 0.0f) * max(g, 0.0f));
+        const float v = fabs(a * u);
+        local_max = max(local_max, v);
+    }
+    threadgroup float sg_red[4];
+    float m_val = simd_max(local_max);
+    if (lane == 0u) sg_red[sg] = m_val;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        sg_red[0] = max(max(sg_red[0], sg_red[1]), max(sg_red[2], sg_red[3]));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float amax = sg_red[0];
+    const float inv_amax = (amax > 0.0f) ? (1.0f / amax) : 0.0f;
+
+    // Pass 2: sum of squares of normalized values (no FP32 overflow even at 1e20!)
+    float sum_sq = 0.0f;
+    for (uint i = tid; i < p.D_ff; i += 128u) {
+        const float g = float(g_ptr[i]);
+        const float u = float(u_ptr[i]);
+        const float a = (p.act_mode == 0u) ? (g / (1.0f + exp(-g))) : (max(g, 0.0f) * max(g, 0.0f));
+        const float vn = (a * u) * inv_amax;
+        sum_sq += vn * vn;
+    }
+    float s_val = simd_sum(sum_sq);
+    if (lane == 0u) sg_red[sg] = s_val;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        const float mean_sq = (sg_red[0] + sg_red[1] + sg_red[2] + sg_red[3]) / float(p.D_ff);
+        const float scaled_eps = p.eps * inv_amax * inv_amax;
+        sg_red[0] = (amax > 0.0f) ? (inv_amax * rsqrt(mean_sq + scaled_eps)) : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_rms = sg_red[0];
+
+    for (uint i = tid; i < p.D_ff; i += 128u) {
+        const float g = float(g_ptr[i]);
+        const float u = float(u_ptr[i]);
+        const float a = (p.act_mode == 0u) ? (g / (1.0f + exp(-g))) : (max(g, 0.0f) * max(g, 0.0f));
+        o_ptr[i] = half((a * u) * inv_rms * float(W[i]));
+    }
+}
