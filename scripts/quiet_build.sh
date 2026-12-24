@@ -17,7 +17,7 @@ fi
 LOG="$(mktemp "${TMPDIR:-/tmp}/quiet_build.XXXXXX")"
 START="$(python3 -c 'import time; print(time.time())')"
 
-if cmake --build build -j >"$LOG" 2>&1; then
+if cmake --build build -j4 >"$LOG" 2>&1; then
   END="$(python3 -c 'import time; print(time.time())')"
   ELAPSED="$(python3 -c "print(f'{$END-$START:.2f}')")"
   echo "BUILD_OK (${ELAPSED}s)"
