@@ -109,7 +109,16 @@ kernel void rmsnorm_f16_q35(
     device const half4* w4 = reinterpret_cast<device const half4*>(W);
     device half4*       o4 = reinterpret_cast<device half4*>(Out + ulong(row) * p.D);
     float ss = 0.0f;
-    for (uint i = tid; i < d4; i += 128u) { float4 xv = float4(x4[i]); ss += dot(xv, xv); }
+    {
+        uint i = tid;
+        // 4x batched loads (same accumulation order i, i+128, i+256, i+384)
+        for (; i + 384u < d4; i += 512u) {
+            const float4 a = float4(x4[i]);          const float4 b = float4(x4[i + 128u]);
+            const float4 c = float4(x4[i + 256u]);   const float4 d = float4(x4[i + 384u]);
+            ss += dot(a, a); ss += dot(b, b); ss += dot(c, c); ss += dot(d, d);
+        }
+        for (; i < d4; i += 128u) { float4 xv = float4(x4[i]); ss += dot(xv, xv); }
+    }
     threadgroup float sr[4];
     float sv = simd_sum(ss);
     if (ln == 0u) sr[sg] = sv;
@@ -117,7 +126,20 @@ kernel void rmsnorm_f16_q35(
     if (tid == 0u) sr[0] = rsqrt(((sr[0] + sr[1]) + (sr[2] + sr[3])) / float(p.D) + p.eps);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float ir = sr[0];
-    for (uint i = tid; i < d4; i += 128u) o4[i] = half4(float4(x4[i]) * ir * float4(w4[i]));
+    {
+        uint i = tid;
+        for (; i + 384u < d4; i += 512u) {
+            const float4 xa = float4(x4[i]),        wa = float4(w4[i]);
+            const float4 xb = float4(x4[i + 128u]), wb = float4(w4[i + 128u]);
+            const float4 xc = float4(x4[i + 256u]), wc = float4(w4[i + 256u]);
+            const float4 xd = float4(x4[i + 384u]), wd = float4(w4[i + 384u]);
+            o4[i]        = half4(xa * ir * wa);
+            o4[i + 128u] = half4(xb * ir * wb);
+            o4[i + 256u] = half4(xc * ir * wc);
+            o4[i + 384u] = half4(xd * ir * wd);
+        }
+        for (; i < d4; i += 128u) o4[i] = half4(float4(x4[i]) * ir * float4(w4[i]));
+    }
 }
 
 kernel void fused_add_rmsnorm_f16_q35(
@@ -138,10 +160,22 @@ kernel void fused_add_rmsnorm_f16_q35(
     device const half4* w4 = reinterpret_cast<device const half4*>(W);
     device half4*       o4 = reinterpret_cast<device half4*>(Out + ulong(row) * p.D);
     float ss = 0.0f;
-    for (uint i = tid; i < d4; i += 128u) {
-        const float4 s = float4(y4[i]) + float4(r4[i]);
-        y4[i] = half4(s);
-        ss += dot(s, s);
+    {
+        uint i = tid;
+        for (; i + 384u < d4; i += 512u) {
+            const float4 sa = float4(y4[i]) + float4(r4[i]);
+            const float4 sb = float4(y4[i + 128u]) + float4(r4[i + 128u]);
+            const float4 sc = float4(y4[i + 256u]) + float4(r4[i + 256u]);
+            const float4 sd = float4(y4[i + 384u]) + float4(r4[i + 384u]);
+            y4[i] = half4(sa); y4[i + 128u] = half4(sb);
+            y4[i + 256u] = half4(sc); y4[i + 384u] = half4(sd);
+            ss += dot(sa, sa); ss += dot(sb, sb); ss += dot(sc, sc); ss += dot(sd, sd);
+        }
+        for (; i < d4; i += 128u) {
+            const float4 s = float4(y4[i]) + float4(r4[i]);
+            y4[i] = half4(s);
+            ss += dot(s, s);
+        }
     }
     threadgroup float sr[4];
     float sv = simd_sum(ss);
@@ -150,7 +184,20 @@ kernel void fused_add_rmsnorm_f16_q35(
     if (tid == 0u) sr[0] = rsqrt(((sr[0] + sr[1]) + (sr[2] + sr[3])) / float(p.D) + p.eps);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float ir = sr[0];
-    for (uint i = tid; i < d4; i += 128u) o4[i] = half4(float4(y4[i]) * ir * float4(w4[i]));
+    {
+        uint i = tid;
+        for (; i + 384u < d4; i += 512u) {
+            const float4 ya = float4(y4[i]),        wa = float4(w4[i]);
+            const float4 yb = float4(y4[i + 128u]), wb = float4(w4[i + 128u]);
+            const float4 yc = float4(y4[i + 256u]), wc = float4(w4[i + 256u]);
+            const float4 yd = float4(y4[i + 384u]), wd = float4(w4[i + 384u]);
+            o4[i]        = half4(ya * ir * wa);
+            o4[i + 128u] = half4(yb * ir * wb);
+            o4[i + 256u] = half4(yc * ir * wc);
+            o4[i + 384u] = half4(yd * ir * wd);
+        }
+        for (; i < d4; i += 128u) o4[i] = half4(float4(y4[i]) * ir * float4(w4[i]));
+    }
 }
 
 // 3. Small dense FP16 matvec/matmul for GDN in_proj_a & in_proj_b ([nv, D])
@@ -175,6 +222,48 @@ kernel void dense_matvec_f16_q35(
     if (ln == 0u) Y[ulong(m) * p.N + n] = half(s);
 }
 
+// 3b. Fused pair of GDN in_proj_a & in_proj_b ([nv, D]) in one dispatch.
+// Grid: ((N+3)/4, M, 2); tg.z selects (W0,Y0) vs (W1,Y1). Exact same per-row dot
+// order and 32-lane simd_sum as dense_matvec_f16_q35 -> bitwise identical outputs.
+kernel void dense_matvec2_f16_q35(
+    device const half*     X   [[buffer(0)]], // [M, K]
+    device const half*     W0  [[buffer(1)]], // [N, K]
+    device const half*     W1  [[buffer(2)]], // [N, K]
+    device half*           Y0  [[buffer(3)]], // [M, N]
+    device half*           Y1  [[buffer(4)]], // [M, N]
+    constant Q35LinearParams& p [[buffer(5)]],
+    uint3                  tg  [[threadgroup_position_in_grid]],
+    uint                   sg  [[simdgroup_index_in_threadgroup]],
+    uint                   ln  [[thread_index_in_simdgroup]]
+) {
+    const uint n = tg.x * 4u + sg;
+    const uint m = tg.y;
+    if (m >= p.M || n >= p.N) return;
+    const bool second = (tg.z != 0u);
+    device const half* W = second ? W1 : W0;
+    device half*       Y = second ? Y1 : Y0;
+    const uint k4 = p.K >> 2;
+    device const half4* x4 = reinterpret_cast<device const half4*>(X + ulong(m) * p.K);
+    device const half4* w4 = reinterpret_cast<device const half4*>(W + ulong(n) * p.K);
+    float acc = 0.0f;
+    uint i = ln;
+    // 4x batched loads to overlap global-load latency; accumulation order is
+    // identical to the scalar loop (i, i+32, i+64, i+96) -> bitwise same acc.
+    for (; i + 96u < k4; i += 128u) {
+        const float4 xa = float4(x4[i]);       const float4 wa = float4(w4[i]);
+        const float4 xb = float4(x4[i + 32u]); const float4 wb = float4(w4[i + 32u]);
+        const float4 xc = float4(x4[i + 64u]); const float4 wc = float4(w4[i + 64u]);
+        const float4 xd = float4(x4[i + 96u]); const float4 wd = float4(w4[i + 96u]);
+        acc += dot(xa, wa);
+        acc += dot(xb, wb);
+        acc += dot(xc, wc);
+        acc += dot(xd, wd);
+    }
+    for (; i < k4; i += 32u) acc += dot(float4(x4[i]), float4(w4[i]));
+    const float s = simd_sum(acc);
+    if (ln == 0u) Y[ulong(m) * p.N + n] = half(s);
+}
+
 // 4. SwiGLU for fused Gate+Up [M, 2 * D_ff] -> [M, D_ff]
 kernel void swiglu_f16_q35(
     device const half* GU  [[buffer(0)]],
@@ -188,6 +277,79 @@ kernel void swiglu_f16_q35(
     const float g = float(GU[row_in + d]);
     const float u = float(GU[row_in + p.y + d]);
     Out[ulong(m) * p.y + d] = half((g / (1.0f + exp(-g))) * u);
+}
+
+// 4b. Fused SwiGLU(gate,up) + forward block FWHT (down_proj input) in one dispatch.
+// Grid: (D/B, M), tg (B/4) threads. Output and group sums are bitwise identical to
+// swiglu_f16_q35 followed by fwht_block_f16(inverse=0) (same per-element math, same
+// butterfly order, same signs and grp_sum layout).
+kernel void swiglu_fwht_block_f16(
+    device const half*      GU       [[buffer(0)]], // [M, 2*Dff]
+    device const half*      signs    [[buffer(1)]], // [Dff]
+    device half*            Out      [[buffer(2)]], // [M, Dff]
+    device float*           grp_sum  [[buffer(3)]], // [M, Dff/128]
+    constant Q35FwhtParams& p        [[buffer(4)]], // D = Dff, block = had_block
+    uint2                   tgid     [[threadgroup_position_in_grid]],
+    uint                    tid      [[thread_index_in_threadgroup]],
+    uint                    sg       [[simdgroup_index_in_threadgroup]],
+    uint                    lane     [[thread_index_in_simdgroup]]
+) {
+    const uint b_idx = tgid.x, m = tgid.y, B = p.block, D = p.D;
+    if (m >= p.M || (b_idx + 1u) * B > D || (B != 512u && B != 1024u)) return;
+    const ulong off4 = (ulong(m) * D + b_idx * B) >> 2;
+    const uint  soff4 = (b_idx * B) >> 2;
+    device const half* gu_row = GU + ulong(m) * (2u * D) + b_idx * B;
+    half hv[4];
+    #pragma clang loop unroll(full)
+    for (uint j = 0u; j < 4u; ++j) {
+        const uint d = tid * 4u + j;
+        const float g = float(gu_row[d]);
+        const float u = float(gu_row[D + d]);
+        hv[j] = half((g / (1.0f + exp(-g))) * u);
+    }
+    device const half4* g4 = reinterpret_cast<device const half4*>(signs) + soff4;
+    device half4*       o4 = reinterpret_cast<device half4*>(Out) + off4;
+    float4 v = float4(half4(hv[0], hv[1], hv[2], hv[3]));
+    v *= float4(g4[tid]);
+    float a0 = v.x + v.y, b0 = v.x - v.y, a1 = v.z + v.w, b1 = v.z - v.w;
+    v = float4(a0 + a1, b0 + b1, a0 - a1, b0 - b1);
+    #pragma clang loop unroll(full)
+    for (uint d = 1u; d < 32u; d <<= 1) {
+        const float4 o = simd_shuffle_xor(v, d);
+        v = ((lane & d) == 0u) ? (v + o) : (o - v);
+    }
+    threadgroup float4 s[256];
+    s[tid] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (B == 512u) {
+        float4 t0 = s[lane], t1 = s[32u + lane], t2 = s[64u + lane], t3 = s[96u + lane];
+        float4 u0 = t0 + t1, u1 = t0 - t1, u2 = t2 + t3, u3 = t2 - t3;
+        float4 r = (sg == 0u) ? (u0 + u2) : (sg == 1u) ? (u1 + u3) : (sg == 2u) ? (u0 - u2) : (u1 - u3);
+        r *= p.inv_sqrt_b;
+        const half4 hr = half4(r);
+        o4[tid] = hr;
+        const float gs = simd_sum(float(hr.x + hr.y) + float(hr.z + hr.w));
+        if (lane == 0u) grp_sum[ulong(m) * (D >> 7) + b_idx * (B >> 7) + sg] = gs;
+    } else {
+        float4 t[8];
+        #pragma clang loop unroll(full)
+        for (uint k = 0u; k < 8u; ++k) t[k] = s[k * 32u + lane];
+        #pragma clang loop unroll(full)
+        for (uint h = 1u; h < 8u; h <<= 1) {
+            float4 nxt[8];
+            #pragma clang loop unroll(full)
+            for (uint k = 0u; k < 8u; ++k) {
+                nxt[k] = ((k & h) == 0u) ? (t[k] + t[k ^ h]) : (t[k ^ h] - t[k]);
+            }
+            #pragma clang loop unroll(full)
+            for (uint k = 0u; k < 8u; ++k) t[k] = nxt[k];
+        }
+        float4 r = t[sg] * p.inv_sqrt_b;
+        const half4 hr = half4(r);
+        o4[tid] = hr;
+        const float gs = simd_sum(float(hr.x + hr.y) + float(hr.z + hr.w));
+        if (lane == 0u) grp_sum[ulong(m) * (D >> 7) + b_idx * (B >> 7) + sg] = gs;
+    }
 }
 
 // 5. Hadamard g128 Embedding lookup (dequant + write raw; caller runs fwht_block_f16 inverse=1)
@@ -220,14 +382,14 @@ inline void gemv_2bit_g128_q35_impl(
     device const half*        S_row,
     device half*              Y,
     constant Q35LinearParams& p,
-    uint row, uint sl, uint m_base
+    uint N_eff, uint row, uint sl, uint m_base
 ) {
     const uint num_g = p.num_g;
     float acc[MT];
     #pragma clang loop unroll(full)
     for (uint m = 0u; m < MT; ++m) acc[m] = 0.0f;
 
-    if (row < p.N) {
+    if (row < N_eff) {
         for (uint g = sl; g < num_g; g += 8u) {
             const uint4 r0 = W_row[g * 2u + 0u];
             const uint4 r1 = W_row[g * 2u + 1u];
@@ -284,7 +446,7 @@ inline void gemv_2bit_g128_q35_impl(
     for (uint m = 0u; m < MT; ++m) {
         float v = acc[m];
         v += simd_shuffle_xor(v, 4u); v += simd_shuffle_xor(v, 2u); v += simd_shuffle_xor(v, 1u);
-        if (sl == 0u && row < p.N) Y[ulong(m_base + m) * p.N + row] = half(v);
+        if (sl == 0u && row < N_eff) Y[ulong(m_base + m) * N_eff + row] = half(v);
     }
 }
 
@@ -298,7 +460,7 @@ kernel void nm( \
     const uint row = tg_pos.x * 8u + sg_id * 4u + (lane >> 3); \
     const uint sl  = lane & 7u; \
     const uint m_base = (MT == 4u) ? (tg_pos.y * 4u) : 0u; \
-    gemv_2bit_g128_q35_impl<MT>(X, GS, W + ulong(row) * (p.num_g * 2u), scales + ulong(row) * p.num_g, Y, p, row, sl, m_base); \
+    gemv_2bit_g128_q35_impl<MT>(X, GS, W + ulong(row) * (p.num_g * 2u), scales + ulong(row) * p.num_g, Y, p, p.N, row, sl, m_base); \
 }
 
 DEF_Q2_M(gemv_2bit_g128_q35_m1, 1u)
@@ -410,6 +572,43 @@ kernel void nm( \
 }
 
 DEF_Q2_XS(gemv_2bit_g128_q35_xs_m4, 4u, 32u, 8u)
+// 6b. Fused pair of two GDN projections sharing X/GROUP-SUMS (in_qkv + in_z).
+// Rows [0,N1) use (W1,S1,Y1); rows [N1,N1+N2) use (W2,S2,Y2). Each row keeps the
+// exact same 8-lane/row group order and reduction as gemv_2bit_g128_q35_m{1,2,3}.
+template <uint MT>
+inline void gemv_2bit_g128_pair_impl(
+    device const half* X, device const float* GS,
+    device const uint4* W1, device const half* S1, device half* Y1, uint N1,
+    device const uint4* W2, device const half* S2, device half* Y2, uint N2,
+    constant Q35LinearParams& p, uint row, uint sl, uint m_base
+) {
+    if (row < N1) {
+        gemv_2bit_g128_q35_impl<MT>(X, GS, W1 + ulong(row) * (p.num_g * 2u), S1 + ulong(row) * p.num_g, Y1, p, N1, row, sl, m_base);
+    } else {
+        const uint r2 = row - N1;
+        gemv_2bit_g128_q35_impl<MT>(X, GS, W2 + ulong(r2) * (p.num_g * 2u), S2 + ulong(r2) * p.num_g, Y2, p, N2, r2, sl, m_base);
+    }
+}
+
+#define DEF_Q2_PAIR(nm, MT) \
+kernel void nm( \
+    device const half* X [[buffer(0)]], \
+    device const uint4* W1 [[buffer(1)]], device const half* S1 [[buffer(2)]], device half* Y1 [[buffer(3)]], \
+    device const uint4* W2 [[buffer(4)]], device const half* S2 [[buffer(5)]], device half* Y2 [[buffer(6)]], \
+    device const float* GS [[buffer(7)]], constant Q35LinearParams& p [[buffer(8)]], \
+    constant uint& N2 [[buffer(9)]], \
+    uint sg_id [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], \
+    uint2 tg_pos [[threadgroup_position_in_grid]]) { \
+    const uint row = tg_pos.x * 8u + sg_id * 4u + (lane >> 3); \
+    const uint sl  = lane & 7u; \
+    const uint N1 = p.N; \
+    if (row < N1 + N2) gemv_2bit_g128_pair_impl<MT>(X, GS, W1, S1, Y1, N1, W2, S2, Y2, N2, p, row, sl, 0u); \
+}
+
+DEF_Q2_PAIR(gemv_2bit_g128_pair_q35_m1, 1u)
+DEF_Q2_PAIR(gemv_2bit_g128_pair_q35_m2, 2u)
+DEF_Q2_PAIR(gemv_2bit_g128_pair_q35_m3, 3u)
+
 
 // 7. 248k-vocab g128 LM head (+ fused TG argmax)
 kernel void lm_head_gemv_2bit_g128_q35(
@@ -1317,7 +1516,16 @@ kernel void rmsnorm_concat2_f16_q35(
     device const half4* w4 = reinterpret_cast<device const half4*>(part == 0u ? wA : wB);
     device half4*       o4 = reinterpret_cast<device half4*>(Out + ulong(row) * (2u * p.D) + part * p.D);
     float ss = 0.0f;
-    for (uint i = tid; i < d4; i += 128u) { float4 xv = float4(x4[i]); ss += dot(xv, xv); }
+    {
+        uint i = tid;
+        // 4x batched loads (same accumulation order i, i+128, i+256, i+384)
+        for (; i + 384u < d4; i += 512u) {
+            const float4 a = float4(x4[i]);          const float4 b = float4(x4[i + 128u]);
+            const float4 c = float4(x4[i + 256u]);   const float4 d = float4(x4[i + 384u]);
+            ss += dot(a, a); ss += dot(b, b); ss += dot(c, c); ss += dot(d, d);
+        }
+        for (; i < d4; i += 128u) { float4 xv = float4(x4[i]); ss += dot(xv, xv); }
+    }
     threadgroup float sr[4];
     float sv = simd_sum(ss);
     if (ln == 0u) sr[sg] = sv;
@@ -1325,7 +1533,20 @@ kernel void rmsnorm_concat2_f16_q35(
     if (tid == 0u) sr[0] = rsqrt(((sr[0] + sr[1]) + (sr[2] + sr[3])) / float(p.D) + p.eps);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float ir = sr[0];
-    for (uint i = tid; i < d4; i += 128u) o4[i] = half4(float4(x4[i]) * ir * float4(w4[i]));
+    {
+        uint i = tid;
+        for (; i + 384u < d4; i += 512u) {
+            const float4 xa = float4(x4[i]),        wa = float4(w4[i]);
+            const float4 xb = float4(x4[i + 128u]), wb = float4(w4[i + 128u]);
+            const float4 xc = float4(x4[i + 256u]), wc = float4(w4[i + 256u]);
+            const float4 xd = float4(x4[i + 384u]), wd = float4(w4[i + 384u]);
+            o4[i]        = half4(xa * ir * wa);
+            o4[i + 128u] = half4(xb * ir * wb);
+            o4[i + 256u] = half4(xc * ir * wc);
+            o4[i + 384u] = half4(xd * ir * wd);
+        }
+        for (; i < d4; i += 128u) o4[i] = half4(float4(x4[i]) * ir * float4(w4[i]));
+    }
 }
 
 // 13. Multi-row argmax reduction: grid=(M,1,1), tg=(256,1,1) -> out_tok[0..M-1]

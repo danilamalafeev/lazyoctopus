@@ -155,7 +155,7 @@ static uint32_t sample_residual(const ProbDist& p, const ProbDist& q, std::mt199
 }
 
 struct Q35Psos {
-    id<MTLComputePipelineState> fwht, rms, fused_add_rms, dense_mv, swiglu, embed, q2_m1, q2_m2, q2_m3, q2_m4;
+    id<MTLComputePipelineState> fwht, rms, fused_add_rms, dense_mv, dense_mv2, swiglu, swiglu_fwht, embed, q2_m1, q2_m2, q2_m3, q2_m4, q2_pair_m1, q2_pair_m2, q2_pair_m3;
     id<MTLComputePipelineState> lm, lm_arg, arg_red, lm_top2, top2_red, lm2, lm3, lm4, arg_red_mt, q4, q4_m2, cat2;
     id<MTLComputePipelineState> gdn_conv, gdn_rec, full_attn, attn_kv, attn_prefill, attn_prefill16;
     id<MTLComputePipelineState> attn_prep, split_stage1, split_stage1_b2, split_stage1_b3, split_stage1_b4, split_reduce;
@@ -308,6 +308,28 @@ static void enc_q2(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MTLBuff
         [e setBuffer:gs offset:NSUInteger(done) * ng * 4 atIndex:4]; [e setBytes:&lp length:sizeof(lp) atIndex:5];
         [e dispatchThreadgroups:MTLSizeMake(n_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
     }
+}
+
+static void enc_q2_pair(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MTLBuffer> x, id<MTLBuffer> gs,
+                        id<MTLBuffer> xq, id<MTLBuffer> sx, const Q2Proj& pr1, id<MTLBuffer> y1,
+                        const Q2Proj& pr2, id<MTLBuffer> y2, uint32_t M, bool prefill_fp16 = false) {
+    if (!prefill_fp16 && M >= 1u && M <= 3u && pr1.K == pr2.K) {
+        const uint32_t ng = pr1.K >> 7;
+        Q35LinearParams lp{M, pr1.N, pr1.K, ng};
+        uint32_t N2 = pr2.N;
+        id<MTLComputePipelineState> p = (M == 1u) ? ps.q2_pair_m1 : (M == 2u) ? ps.q2_pair_m2 : ps.q2_pair_m3;
+        const uint32_t n_tg = (pr1.N + pr2.N + 7u) / 8u;
+        [e setComputePipelineState:p];
+        [e setBuffer:x offset:0 atIndex:0];
+        [e setBuffer:pr1.w offset:0 atIndex:1]; [e setBuffer:pr1.s offset:0 atIndex:2]; [e setBuffer:y1 offset:0 atIndex:3];
+        [e setBuffer:pr2.w offset:0 atIndex:4]; [e setBuffer:pr2.s offset:0 atIndex:5]; [e setBuffer:y2 offset:0 atIndex:6];
+        [e setBuffer:gs offset:0 atIndex:7]; [e setBytes:&lp length:sizeof(lp) atIndex:8];
+        [e setBytes:&N2 length:sizeof(N2) atIndex:9];
+        [e dispatchThreadgroups:MTLSizeMake(n_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        return;
+    }
+    enc_q2(e, ps, x, gs, xq, sx, pr1, y1, M, prefill_fp16);
+    enc_q2(e, ps, x, gs, xq, sx, pr2, y2, M, prefill_fp16);
 }
 
 static void enc_norm_off(id<MTLComputeCommandEncoder> e, const Q35Psos& ps,
@@ -1034,9 +1056,13 @@ int main(int argc, char** argv) { @autoreleasepool {
         Q35Psos ps{
             make_pso(dev, lib, "fwht_block_f16"), make_pso(dev, lib, "rmsnorm_f16_q35"),
             make_pso(dev, lib, "fused_add_rmsnorm_f16_q35"), make_pso(dev, lib, "dense_matvec_f16_q35"),
-            make_pso(dev, lib, "swiglu_f16_q35"), make_pso(dev, lib, "embed_lookup_2bit_g128_q35"),
+            make_pso(dev, lib, "dense_matvec2_f16_q35"),
+            make_pso(dev, lib, "swiglu_f16_q35"), make_pso(dev, lib, "swiglu_fwht_block_f16"),
+            make_pso(dev, lib, "embed_lookup_2bit_g128_q35"),
             make_pso(dev, lib, "gemv_2bit_g128_q35_m1"), make_pso(dev, lib, "gemv_2bit_g128_q35_m2"),
             make_pso(dev, lib, "gemv_2bit_g128_q35_m3"), make_pso(dev, lib, "gemv_2bit_g128_q35_m4"),
+            make_pso(dev, lib, "gemv_2bit_g128_pair_q35_m1"), make_pso(dev, lib, "gemv_2bit_g128_pair_q35_m2"),
+            make_pso(dev, lib, "gemv_2bit_g128_pair_q35_m3"),
             make_pso(dev, lib, "lm_head_gemv_2bit_g128_q35"),
             make_pso(dev, lib, "lm_head_gemv_2bit_g128_q35_argmax"), make_pso(dev, lib, "argmax_reduce_q35"),
             make_pso(dev, lib, "lm_head_m1_top2_q35"), make_pso(dev, lib, "top2_reduce_q35"),
@@ -1229,15 +1255,14 @@ int main(int argc, char** argv) { @autoreleasepool {
                 enc_norm(e, ps, x_buf, (i == 0 || mode != 0) ? nil : proj_out, ly.in_norm, norm_buf, M, D, hdr.eps);
                 if (ly.is_linear) {
                     enc_fwht(e, ps, norm_buf, ly.gdn_signs, rot_buf, gs_buf, M, D, hdr.had_block, 0u);
-                    enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.in_qkv, qkv_buf, M, prefill_fp16);
-                    enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.in_z, z_buf, M, prefill_fp16);
+                    enc_q2_pair(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.in_qkv, qkv_buf, ly.in_z, z_buf, M, prefill_fp16);
                     Q35LinearParams lp_ab{M, hdr.nv, D, 0};
-                    [e setComputePipelineState:ps.dense_mv];
-                    [e setBuffer:norm_buf offset:0 atIndex:0]; [e setBuffer:ly.in_a offset:0 atIndex:1];
-                    [e setBuffer:a_buf offset:0 atIndex:2]; [e setBytes:&lp_ab length:sizeof(lp_ab) atIndex:3];
-                    [e dispatchThreadgroups:MTLSizeMake((hdr.nv + 3u) / 4u, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                    [e setBuffer:ly.in_b offset:0 atIndex:1]; [e setBuffer:b_buf offset:0 atIndex:2];
-                    [e dispatchThreadgroups:MTLSizeMake((hdr.nv + 3u) / 4u, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    [e setComputePipelineState:ps.dense_mv2];
+                    [e setBuffer:norm_buf offset:0 atIndex:0];
+                    [e setBuffer:ly.in_a offset:0 atIndex:1]; [e setBuffer:ly.in_b offset:0 atIndex:2];
+                    [e setBuffer:a_buf offset:0 atIndex:3]; [e setBuffer:b_buf offset:0 atIndex:4];
+                    [e setBytes:&lp_ab length:sizeof(lp_ab) atIndex:5];
+                    [e dispatchThreadgroups:MTLSizeMake((hdr.nv + 3u) / 4u, M, 2) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     uint32_t so[4] = {ly.cur_slot, ly.cur_slot, ly.cur_slot, ly.cur_slot};
                     if (snap_mode != 0u) {
                         uint32_t k = 0;
@@ -1271,12 +1296,14 @@ int main(int argc, char** argv) { @autoreleasepool {
                 enc_norm(e, ps, x_buf, proj_out, ly.post_norm, norm_buf, M, D, hdr.eps);
                 enc_fwht(e, ps, norm_buf, ly.gu_signs, rot_buf, gs_buf, M, D, hdr.had_block, 0u);
                 enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.gu_proj, gu_buf, M, prefill_fp16);
-                uint32_t sp[2] = {M, Dff};
-                [e setComputePipelineState:ps.swiglu];
-                [e setBuffer:gu_buf offset:0 atIndex:0]; [e setBuffer:act_buf offset:0 atIndex:1];
-                [e setBytes:sp length:sizeof(sp) atIndex:2];
-                [e dispatchThreadgroups:MTLSizeMake((Dff + 15u) / 16u, M, 1) threadsPerThreadgroup:MTLSizeMake(16, 1, 1)];
-                enc_fwht(e, ps, act_buf, ly.down_signs, rot_buf, gs_buf, M, Dff, hdr.had_block, 0u);
+                {
+                    Q35FwhtParams fp{M, Dff, hdr.had_block, 0u, 1.0f / std::sqrt(float(hdr.had_block)), 0, 0, 0};
+                    [e setComputePipelineState:ps.swiglu_fwht];
+                    [e setBuffer:gu_buf offset:0 atIndex:0]; [e setBuffer:ly.down_signs offset:0 atIndex:1];
+                    [e setBuffer:rot_buf offset:0 atIndex:2]; [e setBuffer:gs_buf offset:0 atIndex:3];
+                    [e setBytes:&fp length:sizeof(fp) atIndex:4];
+                    [e dispatchThreadgroups:MTLSizeMake(Dff / hdr.had_block, M, 1) threadsPerThreadgroup:MTLSizeMake(hdr.had_block >> 2, 1, 1)];
+                }
                 enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.down_proj, proj_out, M, prefill_fp16);
             }
         };
@@ -1769,23 +1796,27 @@ int main(int argc, char** argv) { @autoreleasepool {
                     });
                     if (ly.is_linear) {
                         prof_fwht("FWHT.gdn_in", norm_buf, ly.gdn_signs, rot_buf, gs_buf, M_p, D, hdr.had_block, 0u);
-                        prof_q2("GDN.in_qkv", rot_buf, gs_buf, xq_buf, sx_buf, ly.in_qkv, qkv_buf, M_p);
-                        prof_q2("GDN.in_z", rot_buf, gs_buf, xq_buf, sx_buf, ly.in_z, z_buf, M_p);
+                        if (M_p >= 1u && M_p <= 3u) {
+                            const uint64_t b1 = uint64_t(ly.in_qkv.w.length) + uint64_t(ly.in_qkv.s.length);
+                            const uint64_t b2 = uint64_t(ly.in_z.w.length) + uint64_t(ly.in_z.s.length);
+                            prof.op("GDN.in_qkvz", b1 + b2, 2ull * M_p * uint64_t(ly.in_qkv.N + ly.in_z.N) * D, [&](id<MTLComputeCommandEncoder> e) {
+                                enc_q2_pair(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.in_qkv, qkv_buf, ly.in_z, z_buf, M_p, false);
+                            });
+                        } else {
+                            prof_q2("GDN.in_qkv", rot_buf, gs_buf, xq_buf, sx_buf, ly.in_qkv, qkv_buf, M_p);
+                            prof_q2("GDN.in_z", rot_buf, gs_buf, xq_buf, sx_buf, ly.in_z, z_buf, M_p);
+                        }
                         {
                             Q35LinearParams lp_ab{M_p, hdr.nv, D, 0};
-                            const uint64_t ab_bytes = uint64_t(hdr.nv) * D * 2u;
-                            const uint64_t ab_fl = 2ull * M_p * hdr.nv * D;
-                            prof.op("GDN.in_a", ab_bytes, ab_fl, [&](id<MTLComputeCommandEncoder> e) {
-                                [e setComputePipelineState:ps.dense_mv];
-                                [e setBuffer:norm_buf offset:0 atIndex:0]; [e setBuffer:ly.in_a offset:0 atIndex:1];
-                                [e setBuffer:a_buf offset:0 atIndex:2]; [e setBytes:&lp_ab length:sizeof(lp_ab) atIndex:3];
-                                [e dispatchThreadgroups:MTLSizeMake((hdr.nv + 3u) / 4u, M_p, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                            });
-                            prof.op("GDN.in_b", ab_bytes, ab_fl, [&](id<MTLComputeCommandEncoder> e) {
-                                [e setComputePipelineState:ps.dense_mv];
-                                [e setBuffer:norm_buf offset:0 atIndex:0]; [e setBuffer:ly.in_b offset:0 atIndex:1];
-                                [e setBuffer:b_buf offset:0 atIndex:2]; [e setBytes:&lp_ab length:sizeof(lp_ab) atIndex:3];
-                                [e dispatchThreadgroups:MTLSizeMake((hdr.nv + 3u) / 4u, M_p, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                            const uint64_t ab_bytes = 2ull * uint64_t(hdr.nv) * D * 2u;
+                            const uint64_t ab_fl = 4ull * M_p * hdr.nv * D;
+                            prof.op("GDN.in_ab", ab_bytes, ab_fl, [&](id<MTLComputeCommandEncoder> e) {
+                                [e setComputePipelineState:ps.dense_mv2];
+                                [e setBuffer:norm_buf offset:0 atIndex:0];
+                                [e setBuffer:ly.in_a offset:0 atIndex:1]; [e setBuffer:ly.in_b offset:0 atIndex:2];
+                                [e setBuffer:a_buf offset:0 atIndex:3]; [e setBuffer:b_buf offset:0 atIndex:4];
+                                [e setBytes:&lp_ab length:sizeof(lp_ab) atIndex:5];
+                                [e dispatchThreadgroups:MTLSizeMake((hdr.nv + 3u) / 4u, M_p, 2) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                             });
                         }
                         uint32_t so[4] = {ly.cur_slot, ly.cur_slot, ly.cur_slot, ly.cur_slot};
@@ -1827,14 +1858,14 @@ int main(int argc, char** argv) { @autoreleasepool {
                     });
                     prof_fwht("FWHT.gu", norm_buf, ly.gu_signs, rot_buf, gs_buf, M_p, D, hdr.had_block, 0u);
                     prof_q2("MLP.gu_proj", rot_buf, gs_buf, xq_buf, sx_buf, ly.gu_proj, gu_buf, M_p);
-                    prof.op("SwiGLU", uint64_t(M_p) * Dff * 6u, 0u, [&](id<MTLComputeCommandEncoder> e) {
-                        uint32_t sp[2] = {M_p, Dff};
-                        [e setComputePipelineState:ps.swiglu];
-                        [e setBuffer:gu_buf offset:0 atIndex:0]; [e setBuffer:act_buf offset:0 atIndex:1];
-                        [e setBytes:sp length:sizeof(sp) atIndex:2];
-                        [e dispatchThreadgroups:MTLSizeMake((Dff + 15u) / 16u, M_p, 1) threadsPerThreadgroup:MTLSizeMake(16, 1, 1)];
+                    prof.op("SwiGLU.FWHT.down", uint64_t(M_p) * Dff * 6u, 0u, [&](id<MTLComputeCommandEncoder> e) {
+                        Q35FwhtParams fp{M_p, Dff, hdr.had_block, 0u, 1.0f / std::sqrt(float(hdr.had_block)), 0, 0, 0};
+                        [e setComputePipelineState:ps.swiglu_fwht];
+                        [e setBuffer:gu_buf offset:0 atIndex:0]; [e setBuffer:ly.down_signs offset:0 atIndex:1];
+                        [e setBuffer:rot_buf offset:0 atIndex:2]; [e setBuffer:gs_buf offset:0 atIndex:3];
+                        [e setBytes:&fp length:sizeof(fp) atIndex:4];
+                        [e dispatchThreadgroups:MTLSizeMake(Dff / hdr.had_block, M_p, 1) threadsPerThreadgroup:MTLSizeMake(hdr.had_block >> 2, 1, 1)];
                     });
-                    prof_fwht("FWHT.down", act_buf, ly.down_signs, rot_buf, gs_buf, M_p, Dff, hdr.had_block, 0u);
                     prof_q2("MLP.down_proj", rot_buf, gs_buf, xq_buf, sx_buf, ly.down_proj, proj_out, M_p);
                 }
             };
