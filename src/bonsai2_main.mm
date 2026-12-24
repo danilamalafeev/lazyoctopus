@@ -2,6 +2,7 @@
 #import <Metal/Metal.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <cerrno>
@@ -1313,6 +1314,405 @@ static std::vector<uint32_t> json_ids_array(const JVal& v) {
     return out;
 }
 
+// ===========================================================================
+// H10c optional zero-dependency BPE tokenizer loader (tokenizer.json)
+// Minimal HF-tokenizers-compatible ByteLevel BPE for Qwen-style tokenizers:
+//   - model.type == "BPE" with vocab + merges (pair arrays or "a b" strings)
+//   - added_tokens matched literally (ChatML specials) before BPE
+//   - NFC normalization (Foundation), Qwen/LLaMA regex pretokenizer,
+//     GPT-2 byte-level alphabet, BPE merges, ByteLevel decode.
+// Only loaded when --tokenizer <path> is passed; existing byte-fallback for
+// messages/prompt text is untouched otherwise. No external libraries.
+// ===========================================================================
+static void utf8_append_cp(std::string& out, uint32_t cp) {
+    if (cp <= 0x7Fu) out.push_back(char(cp));
+    else if (cp <= 0x7FFu) { out.push_back(char(0xC0u | (cp >> 6))); out.push_back(char(0x80u | (cp & 0x3Fu))); }
+    else if (cp <= 0xFFFFu) {
+        out.push_back(char(0xE0u | (cp >> 12)));
+        out.push_back(char(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(char(0x80u | (cp & 0x3Fu)));
+    } else {
+        out.push_back(char(0xF0u | (cp >> 18)));
+        out.push_back(char(0x80u | ((cp >> 12) & 0x3Fu)));
+        out.push_back(char(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(char(0x80u | (cp & 0x3Fu)));
+    }
+}
+static std::vector<uint32_t> utf8_decode_cps(const std::string& s) {
+    std::vector<uint32_t> out;
+    out.reserve(s.size());
+    std::size_t i = 0;
+    while (i < s.size()) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        uint32_t cp = 0; std::size_t len = 0;
+        if (c < 0x80u) { cp = c; len = 1; }
+        else if ((c >> 5) == 0x6u) { cp = c & 0x1Fu; len = 2; }
+        else if ((c >> 4) == 0xEu) { cp = c & 0x0Fu; len = 3; }
+        else if ((c >> 3) == 0x1Eu) { cp = c & 0x07u; len = 4; }
+        else { out.push_back(0xFFFDu); ++i; continue; }
+        if (i + len > s.size()) { out.push_back(0xFFFDu); ++i; continue; }
+        bool ok = true;
+        for (std::size_t k = 1; k < len; ++k) {
+            const unsigned char cc = static_cast<unsigned char>(s[i + k]);
+            if ((cc >> 6) != 0x2u) { ok = false; break; }
+            cp = (cp << 6) | (cc & 0x3Fu);
+        }
+        if (!ok) { out.push_back(0xFFFDu); ++i; continue; }
+        out.push_back(cp);
+        i += len;
+    }
+    return out;
+}
+static std::string nfc_normalize_utf8(const std::string& s) {
+    NSString* ns = [[NSString alloc] initWithBytes:s.data() length:(NSUInteger)s.size()
+                                          encoding:NSUTF8StringEncoding];
+    if (!ns) return s;
+    NSString* pre = [ns precomposedStringWithCanonicalMapping];
+    NSData* d = [pre dataUsingEncoding:NSUTF8StringEncoding];
+    if (!d) return s;
+    return std::string(static_cast<const char*>(d.bytes), static_cast<std::size_t>(d.length));
+}
+static bool u_is_letter(uint32_t cp) {
+    static NSCharacterSet* set = [NSCharacterSet letterCharacterSet];
+    return [set longCharacterIsMember:static_cast<UTF32Char>(cp)] != NO;
+}
+static bool u_is_mark(uint32_t cp) {
+    static NSCharacterSet* set = [NSCharacterSet nonBaseCharacterSet];
+    return [set longCharacterIsMember:static_cast<UTF32Char>(cp)] != NO;
+}
+static bool u_is_number(uint32_t cp) {
+    if (cp >= '0' && cp <= '9') return true;
+    static NSCharacterSet* set = [NSCharacterSet decimalDigitCharacterSet];
+    return [set longCharacterIsMember:static_cast<UTF32Char>(cp)] != NO;
+}
+static bool u_is_space(uint32_t cp) {
+    if (cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == '\v' || cp == '\f') return true;
+    static NSCharacterSet* set = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    return [set longCharacterIsMember:static_cast<UTF32Char>(cp)] != NO;
+}
+
+struct Gpt2ByteMap {
+    std::array<uint32_t, 256> cp_of{};
+    std::array<uint8_t, 512> byte_of{};
+    std::array<std::string, 256> sym{};
+    Gpt2ByteMap() {
+        byte_of.fill(0xFFu);
+        std::array<bool, 256> direct{};
+        for (int b = 33; b <= 126; ++b) direct[std::size_t(b)] = true;
+        for (int b = 161; b <= 172; ++b) direct[std::size_t(b)] = true;
+        for (int b = 174; b <= 255; ++b) direct[std::size_t(b)] = true;
+        uint32_t n = 0;
+        for (int b = 0; b < 256; ++b) {
+            const uint32_t cp = direct[std::size_t(b)] ? uint32_t(b) : (256u + n++);
+            cp_of[std::size_t(b)] = cp;
+            if (cp < byte_of.size()) byte_of[cp] = static_cast<uint8_t>(b);
+            utf8_append_cp(sym[std::size_t(b)], cp);
+        }
+    }
+};
+static const Gpt2ByteMap& gpt2_map() { static Gpt2ByteMap m; return m; }
+
+struct BpeTokenizer {
+    bool loaded = false;
+    std::unordered_map<std::string, uint32_t> vocab;
+    std::vector<std::string> id2tok;
+    std::unordered_map<std::string, uint32_t> rank;
+    std::vector<std::pair<std::string, uint32_t>> specials;  // sorted by content length desc
+    std::unordered_map<uint32_t, std::string> added_text;    // id -> decoded text ("" for special tokens)
+    uint32_t im_end_id = 0;
+
+    // Qwen/LLaMA ByteLevel regex pretokenizer, matched leftmost at each position:
+    // (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}|
+    //  ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+    static std::size_t pretoken_end(const std::vector<uint32_t>& cps, std::size_t i) {
+        const std::size_t n = cps.size();
+        auto isL = [](uint32_t c) { return u_is_letter(c); };
+        auto isM = [](uint32_t c) { return u_is_mark(c); };
+        auto isN = [](uint32_t c) { return u_is_number(c); };
+        auto isWS = [](uint32_t c) { return u_is_space(c); };
+        auto isNewline = [](uint32_t c) { return c == '\r' || c == '\n'; };
+        auto isLM = [&](uint32_t c) { return isL(c) || isM(c); };
+        auto lower_ascii = [](uint32_t c) -> uint32_t {
+            return (c >= 'A' && c <= 'Z') ? (c - 'A' + 'a') : c;
+        };
+        const uint32_t c0 = cps[i];
+        // 1) ASCII case-insensitive contractions
+        if (c0 == '\'' && i + 1 < n) {
+            const uint32_t c1 = lower_ascii(cps[i + 1]);
+            const uint32_t c2 = (i + 2 < n) ? lower_ascii(cps[i + 2]) : 0u;
+            if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') return i + 2;
+            if ((c1 == 'r' || c1 == 'v') && c2 == 'e') return i + 3;
+            if (c1 == 'l' && c2 == 'l') return i + 3;
+        }
+        // 2) [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
+        if (isLM(c0)) {
+            std::size_t j = i;
+            while (j < n && isLM(cps[j])) ++j;
+            return j;
+        }
+        if (!(isNewline(c0) || isL(c0) || isN(c0)) && i + 1 < n && isLM(cps[i + 1])) {
+            std::size_t j = i + 1;
+            while (j < n && isLM(cps[j])) ++j;
+            return j;
+        }
+        // 3) \p{N}
+        if (isN(c0)) return i + 1;
+        // 4) ' ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*'
+        auto isE = [&](uint32_t c) { return !isWS(c) && !isL(c) && !isM(c) && !isN(c); };
+        if (c0 == ' ') {
+            if (i + 1 < n && isE(cps[i + 1])) {
+                std::size_t j = i + 1;
+                while (j < n && isE(cps[j])) ++j;
+                while (j < n && isNewline(cps[j])) ++j;
+                return j;
+            }
+        } else if (isE(c0)) {
+            std::size_t j = i;
+            while (j < n && isE(cps[j])) ++j;
+            while (j < n && isNewline(cps[j])) ++j;
+            return j;
+        }
+        // whitespace run
+        std::size_t j = i;
+        while (j < n && isWS(cps[j])) ++j;
+        if (j == i) return i + 1;  // safety: always consume at least one code point
+        // 5) \s*[\r\n]+ -> match through the last newline in the run
+        std::size_t last_nl = 0;
+        bool has_nl = false;
+        for (std::size_t k = i; k < j; ++k) {
+            if (isNewline(cps[k])) { last_nl = k; has_nl = true; }
+        }
+        if (has_nl) return last_nl + 1;
+        // 6) \s+(?!\S)
+        if (j == n) return j;
+        if (j - i >= 2) return j - 1;
+        // 7) \s+
+        return j;
+    }
+
+    void encode_plain(const std::string& norm, std::vector<uint32_t>& out) const {
+        if (norm.empty()) return;
+        const auto cps = utf8_decode_cps(norm);
+        std::vector<std::size_t> off;
+        off.reserve(cps.size() + 1);
+        {
+            std::size_t b = 0;
+            for (uint32_t c : cps) {
+                off.push_back(b);
+                if (c < 0x80u) b += 1;
+                else if (c < 0x800u) b += 2;
+                else if (c < 0x10000u) b += 3;
+                else b += 4;
+            }
+            off.push_back(norm.size());
+        }
+        const auto& gm = gpt2_map();
+        std::size_t i = 0;
+        while (i < cps.size()) {
+            std::size_t j = pretoken_end(cps, i);
+            if (j <= i) j = i + 1;
+            if (j > cps.size()) j = cps.size();
+            const std::string pt = norm.substr(off[i], off[j] - off[i]);
+            std::vector<std::string> syms;
+            syms.reserve(pt.size());
+            for (unsigned char b : pt) syms.push_back(gm.sym[b]);
+            while (syms.size() > 1) {
+                std::size_t best_i = std::string::npos;
+                uint32_t best_r = UINT32_MAX;
+                for (std::size_t k = 0; k + 1 < syms.size(); ++k) {
+                    std::string key = syms[k];
+                    key.push_back('\0');
+                    key += syms[k + 1];
+                    auto it = rank.find(key);
+                    if (it != rank.end() && it->second < best_r) { best_r = it->second; best_i = k; }
+                }
+                if (best_i == std::string::npos) break;
+                const std::string a = syms[best_i], b = syms[best_i + 1];
+                std::vector<std::string> ns;
+                ns.reserve(syms.size());
+                for (std::size_t k = 0; k < syms.size();) {
+                    if (k + 1 < syms.size() && syms[k] == a && syms[k + 1] == b) {
+                        ns.push_back(a + b);
+                        k += 2;
+                    } else {
+                        ns.push_back(syms[k]);
+                        ++k;
+                    }
+                }
+                syms.swap(ns);
+            }
+            for (const auto& sym : syms) {
+                auto it = vocab.find(sym);
+                if (it == vocab.end())
+                    throw std::runtime_error("tokenizer: BPE symbol not in vocab (unsupported tokenizer?)");
+                out.push_back(it->second);
+            }
+            i = j;
+        }
+    }
+
+    std::vector<uint32_t> encode(const std::string& text) const {
+        if (!loaded) throw std::runtime_error("tokenizer not loaded");
+        std::vector<uint32_t> out;
+        std::string plain;
+        auto flush = [&]() {
+            if (plain.empty()) return;
+            encode_plain(nfc_normalize_utf8(plain), out);
+            plain.clear();
+        };
+        std::size_t i = 0;
+        while (i < text.size()) {
+            bool hit = false;
+            for (const auto& sp : specials) {
+                const std::string& c = sp.first;
+                if (!c.empty() && text[i] == c[0] && text.size() - i >= c.size() &&
+                    text.compare(i, c.size(), c) == 0) {
+                    flush();
+                    out.push_back(sp.second);
+                    i += c.size();
+                    hit = true;
+                    break;
+                }
+            }
+            if (hit) continue;
+            plain.push_back(text[i++]);
+        }
+        flush();
+        return out;
+    }
+
+    void append_token_bytes(uint32_t id, std::string& out) const {
+        auto ait = added_text.find(id);
+        if (ait != added_text.end()) { out += ait->second; return; }
+        if (id >= id2tok.size()) return;  // unknown/special tokens skipped by ByteLevel decoder
+        const std::string& t = id2tok[id];
+        if (t.empty()) return;
+        const auto& gm = gpt2_map();
+        for (uint32_t cp : utf8_decode_cps(t)) {
+            if (cp < gm.byte_of.size() && gm.byte_of[cp] != 0xFFu) out.push_back(char(gm.byte_of[cp]));
+        }
+    }
+    std::string decode_ids(const std::vector<uint32_t>& ids) const {
+        std::string out;
+        for (uint32_t id : ids) append_token_bytes(id, out);
+        return out;
+    }
+};
+
+static BpeTokenizer load_bpe_tokenizer(const std::string& path) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) throw std::runtime_error("Cannot open tokenizer file: " + path);
+    std::string data((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    const JVal root = JsonParser(data).parse();
+    const JVal* model = root.get("model");
+    if (!model || model->type != JVal::OBJ) throw std::runtime_error("--tokenizer: missing BPE model");
+    const JVal* typ = model->get("type");
+    if (!typ || typ->type != JVal::STR || typ->str != "BPE")
+        throw std::runtime_error("--tokenizer: only BPE tokenizer.json models are supported");
+    const JVal* vocab = model->get("vocab");
+    if (!vocab || vocab->type != JVal::OBJ || vocab->obj.empty())
+        throw std::runtime_error("--tokenizer: missing model.vocab");
+    BpeTokenizer t;
+    t.vocab.reserve(vocab->obj.size() * 2 + 16);
+    uint32_t max_id = 0;
+    for (const auto& kv : vocab->obj) {
+        if (kv.second.type != JVal::NUM || !std::isfinite(kv.second.num) || kv.second.num < 0) continue;
+        const uint32_t id = static_cast<uint32_t>(kv.second.num);
+        t.vocab.emplace(kv.first, id);
+        if (id > max_id) max_id = id;
+    }
+    t.id2tok.assign(std::size_t(max_id) + 1u, std::string());
+    for (const auto& kv : t.vocab) t.id2tok[kv.second] = kv.first;
+    const JVal* merges = model->get("merges");
+    if (!merges || merges->type != JVal::ARR)
+        throw std::runtime_error("--tokenizer: missing model.merges");
+    t.rank.reserve(merges->arr.size() * 2 + 16);
+    for (std::size_t i = 0; i < merges->arr.size(); ++i) {
+        const JVal& m = merges->arr[i];
+        std::string a, b;
+        if (m.type == JVal::ARR && m.arr.size() == 2 && m.arr[0].type == JVal::STR && m.arr[1].type == JVal::STR) {
+            a = m.arr[0].str; b = m.arr[1].str;
+        } else if (m.type == JVal::STR) {
+            const std::size_t sp = m.str.find(' ');
+            if (sp == std::string::npos) continue;
+            a = m.str.substr(0, sp); b = m.str.substr(sp + 1);
+        } else {
+            continue;
+        }
+        std::string key = a;
+        key.push_back('\0');
+        key += b;
+        t.rank.emplace(std::move(key), static_cast<uint32_t>(i));
+    }
+    const JVal* at = root.get("added_tokens");
+    if (at && at->type == JVal::ARR) {
+        for (const auto& e : at->arr) {
+            if (e.type != JVal::OBJ) continue;
+            const JVal* ct = e.get("content");
+            const JVal* id = e.get("id");
+            if (!ct || ct->type != JVal::STR || ct->str.empty()) continue;
+            if (!id || id->type != JVal::NUM || !std::isfinite(id->num) || id->num < 0) continue;
+            const uint32_t tid = static_cast<uint32_t>(id->num);
+            t.specials.emplace_back(ct->str, tid);
+            bool is_special = false;
+            if (const JVal* sp = e.get("special"); sp && sp->type == JVal::BOOL) is_special = sp->b;
+            t.added_text[tid] = is_special ? std::string() : ct->str;
+            if (ct->str == "<|im_end|>") t.im_end_id = tid;
+        }
+        std::stable_sort(t.specials.begin(), t.specials.end(),
+                         [](const auto& x, const auto& y) { return x.first.size() > y.first.size(); });
+    }
+    // ByteLevel BPE requires every GPT-2 byte symbol in the vocab.
+    const auto& gm = gpt2_map();
+    for (int b = 0; b < 256; ++b) {
+        if (t.vocab.find(gm.sym[std::size_t(b)]) == t.vocab.end())
+            throw std::runtime_error("--tokenizer: BPE vocab lacks GPT-2 byte-level alphabet (only ByteLevel BPE supported)");
+    }
+    t.loaded = true;
+    return t;
+}
+
+static std::string utf8_take_ready(std::string& pending, bool flush_all) {
+    std::string out;
+    std::size_t i = 0;
+    while (i < pending.size()) {
+        const unsigned char c = static_cast<unsigned char>(pending[i]);
+        std::size_t need = 1;
+        if (c < 0x80u) need = 1;
+        else if ((c >> 5) == 0x6u) need = 2;
+        else if ((c >> 4) == 0xEu) need = 3;
+        else if ((c >> 3) == 0x1Eu) need = 4;
+        else need = 0;
+        if (need == 0) { out += "\xEF\xBF\xBD"; ++i; continue; }
+        if (i + need > pending.size()) {
+            if (!flush_all) break;
+            out += "\xEF\xBF\xBD";
+            i = pending.size();
+            break;
+        }
+        bool ok = true;
+        for (std::size_t k = 1; k < need; ++k) {
+            if ((static_cast<unsigned char>(pending[i + k]) >> 6) != 0x2u) { ok = false; break; }
+        }
+        if (!ok) { out += "\xEF\xBF\xBD"; ++i; continue; }
+        out.append(pending, i, need);
+        i += need;
+    }
+    pending.erase(0, i);
+    return out;
+}
+static std::string utf8_sanitize(const std::string& s) {
+    std::string p = s;
+    return utf8_take_ready(p, true);
+}
+static std::string trim_ws_ascii(const std::string& s) {
+    std::size_t a = 0, b = s.size();
+    auto ws = [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v'; };
+    while (a < b && ws(s[a])) ++a;
+    while (b > a && ws(s[b - 1])) --b;
+    return s.substr(a, b - a);
+}
+
 } // namespace
 
 int main(int argc, char** argv) { @autoreleasepool {
@@ -1329,11 +1729,16 @@ int main(int argc, char** argv) { @autoreleasepool {
         int serve_port = 0;
         int prefill_chunk = 1024;  // T19/W2: auto-chunk prefill M > C (0 disables; --prefill-chunk overrides)
         std::string bind_addr = "127.0.0.1";
+        std::string tokenizer_path, tokenize_text, detokenize_csv;
+        bool draft_k_given = false;
         for (int i = 1; i < argc; ++i) {
             std::string a = argv[i];
             if (a == "--model" && i + 1 < argc) model_path = argv[++i];
             else if (a == "--mtp" && i + 1 < argc) mtp_path = argv[++i];
-            else if (a == "--draft-k" && i + 1 < argc) draft_k = static_cast<uint32_t>(std::clamp(std::atoi(argv[++i]), 0, 3));
+            else if (a == "--tokenizer" && i + 1 < argc) tokenizer_path = argv[++i];
+            else if (a == "--tokenize-text" && i + 1 < argc) tokenize_text = argv[++i];
+            else if (a == "--detokenize-ids" && i + 1 < argc) detokenize_csv = argv[++i];
+            else if (a == "--draft-k" && i + 1 < argc) { draft_k = static_cast<uint32_t>(std::clamp(std::atoi(argv[++i]), 0, 3)); draft_k_given = true; }
             else if (a == "--adapt-thresh" && i + 1 < argc) adapt_thresh = std::stof(argv[++i]);
             else if (a == "--prompt-ids" && i + 1 < argc) prompt_csv = argv[++i];
             else if (a == "--max-new" && i + 1 < argc) max_new = std::atoi(argv[++i]);
@@ -1380,6 +1785,35 @@ int main(int argc, char** argv) { @autoreleasepool {
             if ((ntohl(baddr.s_addr) >> 24) != 127u)
                 throw std::runtime_error("Refusing to bind non-loopback address: " + bind_addr +
                                          " (server is loopback-only; use 127.0.0.1)");
+            // H10c: --serve + --mtp defaults to adaptive K in {1,2} (k=0) unless --draft-k
+            // was explicitly given; CLI default stays draft_k=1 for backward compatibility.
+            if (!mtp_path.empty() && !draft_k_given) draft_k = 0u;
+        }
+        if (!tokenize_text.empty() && !detokenize_csv.empty())
+            throw std::runtime_error("Use either --tokenize-text or --detokenize-ids, not both");
+        const bool tok_debug = (!tokenize_text.empty() || !detokenize_csv.empty());
+        if (!tokenizer_path.empty() && serve_port <= 0 && !tok_debug)
+            throw std::runtime_error("--tokenizer is only supported together with --serve (or --tokenize-text/--detokenize-ids)");
+        if (tok_debug && tokenizer_path.empty())
+            throw std::runtime_error("--tokenize-text/--detokenize-ids require --tokenizer <tokenizer.json>");
+        BpeTokenizer tok;
+        if (!tokenizer_path.empty()) {
+            tok = load_bpe_tokenizer(tokenizer_path);
+            std::fprintf(stderr, "Loaded BPE tokenizer (%s) | vocab=%zu merges=%zu specials=%zu im_end_id=%u\n",
+                         tokenizer_path.c_str(), tok.vocab.size(), tok.rank.size(), tok.specials.size(), tok.im_end_id);
+            if (tok_debug) {
+                if (!detokenize_csv.empty()) {
+                    std::vector<uint32_t> ids = parse_ids(detokenize_csv);
+                    std::string txt = utf8_sanitize(tok.decode_ids(ids));
+                    std::fwrite(txt.data(), 1, txt.size(), stdout);
+                    std::printf("\n");
+                } else {
+                    std::vector<uint32_t> ids = tok.encode(tokenize_text);
+                    for (std::size_t i = 0; i < ids.size(); ++i) std::printf("%s%u", i ? "," : "", ids[i]);
+                    std::printf("\n");
+                }
+                return 0;
+            }
         }
         auto prompt = parse_ids(prompt_csv);
         if (prompt.empty()) throw std::runtime_error("Empty prompt");
@@ -2707,6 +3141,18 @@ int main(int argc, char** argv) { @autoreleasepool {
             }
             std::vector<uint32_t> snap_prompt;
             bool snap_valid = false;
+            // H10c: MTP head state snapshot for prefix reuse. MTP KV rows [0..P-2] match a
+            // strict extension (row P-1 depends on the prompt's own bonus token); the last
+            // prompt hidden state (D fp16) seeds the incremental MTP prefill row P-1.
+            id<MTLBuffer> mtp_sn_k = nil, mtp_sn_v = nil;
+            std::vector<uint8_t> snap_last_hidden, restored_last_hidden;
+            if (mtp.loaded) {
+                const std::size_t mtp_kv_bytes = std::size_t(max_seq) * mtp.nkv * mtp.hd * 2u;
+                mtp_sn_k = mk(mtp_kv_bytes);
+                mtp_sn_v = mk(mtp_kv_bytes);
+                snap_last_hidden.assign(std::size_t(D) * 2u, 0u);
+                restored_last_hidden.assign(std::size_t(D) * 2u, 0u);
+            }
             // T25 (c): pending async GPU snapshot copy (prompt-state blit committed
             // right after prefill, before decode mutates the active GDN slot). Host
             // reads of snaps (restore_snapshot) must join it first.
@@ -2723,6 +3169,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                     std::memset(ly.conv_pool.contents, 0, conv_slot_bytes);
                     std::memset(ly.ssm_pool.contents, 0, ssm_slot_bytes);
                 }
+                if (mtp.loaded) { mtp.mtp_pos = 0u; mtp.has_seed = false; }
             };
             auto restore_snapshot = [&](uint32_t len) {
                 wait_snap();
@@ -2738,6 +3185,16 @@ int main(int argc, char** argv) { @autoreleasepool {
                         std::memcpy(ly.k_cache.contents, sn.k.contents, kv_bytes);
                         std::memcpy(ly.v_cache.contents, sn.v.contents, kv_bytes);
                     }
+                }
+                if (mtp.loaded) {
+                    if (len >= 2u) {
+                        const std::size_t mtp_bytes = std::size_t(len - 1u) * mtp.nkv * mtp.hd * 2u;
+                        std::memcpy(mtp.k_cache.contents, mtp_sn_k.contents, mtp_bytes);
+                        std::memcpy(mtp.v_cache.contents, mtp_sn_v.contents, mtp_bytes);
+                    }
+                    mtp.mtp_pos = (len >= 1u) ? (len - 1u) : 0u;
+                    mtp.has_seed = false;
+                    std::memcpy(restored_last_hidden.data(), snap_last_hidden.data(), std::size_t(D) * 2u);
                 }
             };
             // T25 (c): non-blocking snapshot. Copies the exact same byte ranges as the
@@ -2769,6 +3226,13 @@ int main(int argc, char** argv) { @autoreleasepool {
                             [be copyFromBuffer:ly.v_cache sourceOffset:0 toBuffer:sn.v
                                 destinationOffset:0 size:kv_bytes];
                         }
+                    }
+                    if (mtp.loaded && len >= 2u) {
+                        const std::size_t mtp_bytes = std::size_t(len - 1u) * mtp.nkv * mtp.hd * 2u;
+                        [be copyFromBuffer:mtp.k_cache sourceOffset:0 toBuffer:mtp_sn_k
+                            destinationOffset:0 size:mtp_bytes];
+                        [be copyFromBuffer:mtp.v_cache sourceOffset:0 toBuffer:mtp_sn_v
+                            destinationOffset:0 size:mtp_bytes];
                     }
                     [be endEncoding];
                     [cb commit];
@@ -2829,31 +3293,82 @@ int main(int argc, char** argv) { @autoreleasepool {
                     }
                     const JVal root = JsonParser(req.body).parse();
 
+                    auto extract_content = [](const JVal* c) -> std::string {
+                        if (!c) return std::string();
+                        std::string text;
+                        if (c->type == JVal::STR) {
+                            text = c->str;
+                        } else if (c->type == JVal::ARR) {
+                            for (const auto& part : c->arr) {
+                                if (part.type == JVal::STR) text += part.str;
+                                else if (part.type == JVal::OBJ) {
+                                    if (const JVal* t = part.get("text"); t && t->type == JVal::STR) text += t->str;
+                                }
+                            }
+                        }
+                        return text;
+                    };
                     std::vector<uint32_t> prompt_ids;
                     const JVal* pids = root.get("prompt_ids");
                     if (pids && pids->type == JVal::ARR) {
                         prompt_ids = json_ids_array(*pids);
                     } else if (const JVal* msgs = root.get("messages"); msgs && msgs->type == JVal::ARR) {
-                        for (const auto& m : msgs->arr) {
-                            if (m.type != JVal::OBJ) continue;
-                            const JVal* c = m.get("content");
-                            if (!c) continue;
-                            std::string text;
-                            if (c->type == JVal::STR) {
-                                text = c->str;
-                            } else if (c->type == JVal::ARR) {
-                                for (const auto& part : c->arr) {
-                                    if (part.type == JVal::STR) text += part.str;
-                                    else if (part.type == JVal::OBJ) {
-                                        if (const JVal* t = part.get("text"); t && t->type == JVal::STR) text += t->str;
-                                    }
+                        if (tok.loaded) {
+                            // H10c tokenizer: render Qwen3.5 ChatML chat template and BPE-encode it.
+                            bool thinking = true;
+                            if (const JVal* et = root.get("enable_thinking"); et && et->type == JVal::BOOL) thinking = et->b;
+                            else if (const JVal* ck = root.get("chat_template_kwargs"); ck && ck->type == JVal::OBJ) {
+                                if (const JVal* et = ck->get("enable_thinking"); et && et->type == JVal::BOOL) thinking = et->b;
+                            }
+                            auto role_of = [](const JVal& m) -> std::string {
+                                if (m.type != JVal::OBJ) return std::string();
+                                const JVal* r = m.get("role");
+                                return (r && r->type == JVal::STR) ? r->str : std::string();
+                            };
+                            std::string chat;
+                            const auto& arr = msgs->arr;
+                            for (std::size_t mi = 0; mi < arr.size(); ++mi) {
+                                const JVal& m = arr[mi];
+                                if (m.type != JVal::OBJ) continue;
+                                const std::string role = role_of(m);
+                                const std::string text = trim_ws_ascii(extract_content(m.get("content")));
+                                if (role == "system" || role == "user") {
+                                    chat += "<|im_start|>" + role + "\n" + text + "<|im_end|>\n";
+                                } else if (role == "assistant") {
+                                    std::string reasoning;
+                                    if (const JVal* rc = m.get("reasoning_content"); rc && rc->type == JVal::STR)
+                                        reasoning = trim_ws_ascii(rc->str);
+                                    chat += "<|im_start|>assistant\n<think>\n" + reasoning +
+                                            "\n</think>\n\n" + text + "<|im_end|>\n";
+                                } else if (role == "tool") {
+                                    const bool prev_tool = (mi > 0 && role_of(arr[mi - 1]) == "tool");
+                                    const bool next_tool = (mi + 1 < arr.size() && role_of(arr[mi + 1]) == "tool");
+                                    if (!prev_tool) chat += "<|im_start|>user";
+                                    chat += "\n<tool_response>\n" + text + "\n</tool_response>";
+                                    if (!next_tool) chat += "<|im_end|>\n";
+                                } else {
+                                    throw std::runtime_error("Unexpected message role: " + role);
                                 }
                             }
-                            if (!prompt_ids.empty()) prompt_ids.push_back(999u);
-                            for (unsigned char ch : text) prompt_ids.push_back(1000u + uint32_t(ch));
+                            chat += "<|im_start|>assistant\n";
+                            chat += thinking ? "<think>\n" : "<think>\n\n</think>\n\n";
+                            prompt_ids = tok.encode(chat);
+                        } else {
+                            for (const auto& m : msgs->arr) {
+                                if (m.type != JVal::OBJ) continue;
+                                const JVal* c = m.get("content");
+                                if (!c) continue;
+                                const std::string text = extract_content(c);
+                                if (!prompt_ids.empty()) prompt_ids.push_back(999u);
+                                for (unsigned char ch : text) prompt_ids.push_back(1000u + uint32_t(ch));
+                            }
                         }
                     } else if (const JVal* pr = root.get("prompt"); pr && pr->type == JVal::STR) {
-                        for (unsigned char ch : pr->str) prompt_ids.push_back(1000u + uint32_t(ch));
+                        if (tok.loaded) {
+                            prompt_ids = tok.encode(pr->str);
+                        } else {
+                            for (unsigned char ch : pr->str) prompt_ids.push_back(1000u + uint32_t(ch));
+                        }
                     }
                     if (prompt_ids.empty()) {
                         send_json(cfd, 400, json_error("empty prompt: provide prompt_ids or messages"));
@@ -2940,6 +3455,9 @@ int main(int argc, char** argv) { @autoreleasepool {
                         }
                         return false;
                     };
+                    auto is_stop_eos = [&](uint32_t tk) -> bool {
+                        return tk == hdr.eos_token_id || (tok.loaded && tok.im_end_id != 0u && tk == tok.im_end_id);
+                    };
 
                     // Prefix decision: reuse only if the new prompt strictly extends the snapshot.
                     uint32_t reuse_len = 0;
@@ -2959,6 +3477,36 @@ int main(int argc, char** argv) { @autoreleasepool {
                     std::memcpy(tok_buf.contents, prompt_ids.data() + reuse_len, std::size_t(suffix_len) * 4u);
                     run_target_all(suffix_len, reuse_len, 0u, false, ttft_ms);
                     uint32_t cur = static_cast<const uint32_t*>(out_tok.contents)[0];
+                    double mtp_pf_ms = 0.0;
+                    if (mtp.loaded) {
+                        // H10c: MTP prefill state for speculative decoding. Main norm_buf holds
+                        // final-norm hidden rows [0..suffix_len) for the prefilled suffix.
+                        const std::size_t hrow = std::size_t(suffix_len - 1u) * D * 2u;
+                        std::memcpy(snap_last_hidden.data(),
+                                    static_cast<const char*>(norm_buf.contents) + hrow, std::size_t(D) * 2u);
+                        uint32_t* mt = static_cast<uint32_t*>(mtp.tok_buf.contents);
+                        char* mh = static_cast<char*>(mtp.h_in_buf.contents);
+                        if (prefix_reused) {
+                            // MTP rows [0..L-2] restored from snapshot; recompute rows L-1..P-1
+                            // (M = suffix_len + 1) with token stream suffix+bonus and hidden rows
+                            // [hidden(L-1), hidden(L)..hidden(P-1)].
+                            const uint32_t L = reuse_len;
+                            for (uint32_t i = 0u; i < suffix_len; ++i) mt[i] = prompt_ids[L + i];
+                            mt[suffix_len] = cur;
+                            std::memcpy(mh, restored_last_hidden.data(), std::size_t(D) * 2u);
+                            std::memcpy(mh + std::size_t(D) * 2u, norm_buf.contents, std::size_t(suffix_len) * D * 2u);
+                            mtp.mtp_pos = L - 1u;
+                            run_mtp(suffix_len + 1u, mtp_pf_ms);
+                        } else {
+                            const uint32_t Pp = P;
+                            for (uint32_t i = 0u; i + 1u < Pp; ++i) mt[i] = prompt_ids[i + 1u];
+                            mt[Pp - 1u] = cur;
+                            std::memcpy(mh, norm_buf.contents, std::size_t(Pp) * D * 2u);
+                            mtp.mtp_pos = 0u;
+                            run_mtp(Pp, mtp_pf_ms);
+                        }
+                        ttft_ms += mtp_pf_ms;
+                    }
                     // Snapshot prompt state at position P BEFORE decode mutates state.
                     save_snapshot(prompt_ids);
 
@@ -2975,14 +3523,24 @@ int main(int argc, char** argv) { @autoreleasepool {
                     };
                     std::vector<uint32_t> gen;
                     gen.reserve(std::size_t(max_tokens));
+                    std::string stream_pending;
                     auto emit = [&](uint32_t tk) -> bool {
                         gen.push_back(tk);
                         if (!stream) return true;
+                        std::string content_str;
+                        if (tok.loaded) {
+                            std::string tb;
+                            tok.append_token_bytes(tk, tb);
+                            stream_pending += tb;
+                            content_str = utf8_take_ready(stream_pending, false);
+                        } else {
+                            content_str = std::to_string(tk);
+                        }
                         const std::string ev = "data: {\"id\":\"" + cmpl_id +
                             "\",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created) +
                             ",\"model\":\"" + model_id +
                             "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" +
-                            std::to_string(tk) + "\"},\"finish_reason\":null}],\"token_id\":" +
+                            json_escape(content_str) + "\"},\"finish_reason\":null}],\"token_id\":" +
                             std::to_string(tk) + "}\n\n";
                         return send_or_fail(ev);
                     };
@@ -2990,36 +3548,8 @@ int main(int argc, char** argv) { @autoreleasepool {
                     bool stopped = false;   // stop sequence / EOS / disconnect
                     uint32_t pos = P;
 
-                    // T25 (b): pipelined decode. Each step is enqueue_decode_m1 (the exact
-                    // same M=1 argmax command graph as run_step(1u, pos, false)); CBs are
-                    // ordered on queue q, so the token-ring dependency (step s writes
-                    // ring[s], step s+1 reads ring[s] as its input token) resolves on GPU.
-                    // The host issues up to serve_async_depth steps ahead and only waits
-                    // for the oldest CB when it must consume/log/emit that token, so SSE
-                    // header/role/content formatting + socket writes overlap GPU decode.
-                    const bool prefill_stop = (stop_match(cur) || cur == hdr.eos_token_id);
-                    int dec_cap = 0;
-                    if (!prefill_stop && max_tokens > 1 && pos < max_seq)
-                        dec_cap = std::min(max_tokens - 1, int(max_seq - pos));
-                    id<MTLBuffer> dec_ring = nil;
-                    uint32_t* dec_rp = nullptr;
-                    struct ServeInflight { id<MTLCommandBuffer> cb; int step; };
-                    std::vector<ServeInflight> serve_inflight;
-                    std::size_t serve_head = 0;
-                    int serve_issued = 0;
-                    if (dec_cap > 0) {
-                        dec_ring = mk(std::max<std::size_t>(16, std::size_t(dec_cap) + 8) * 4);
-                        dec_rp = static_cast<uint32_t*>(dec_ring.contents);
-                        dec_rp[0] = cur;
-                        serve_inflight.reserve(std::size_t(serve_async_depth) + 2);
-                        while (serve_issued < dec_cap && serve_issued < serve_async_depth) {
-                            id<MTLCommandBuffer> cb = enqueue_decode_m1(pos, dec_ring, NSUInteger(serve_issued) * 4,
-                                                                        dec_ring, NSUInteger(serve_issued + 1) * 4);
-                            serve_inflight.push_back({cb, serve_issued + 1});
-                            ++serve_issued; ++pos;
-                        }
-                    }
-                    if (stream) {
+                    auto send_stream_head = [&]() {
+                        if (!stream) return;
                         std::ostringstream h;
                         h << "HTTP/1.1 200 OK\r\n"
                           << "Content-Type: text/event-stream\r\n"
@@ -3034,37 +3564,166 @@ int main(int argc, char** argv) { @autoreleasepool {
                                 "\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n";
                             send_or_fail(role_ev);
                         }
-                    }
-                    // Prefill token: stop before emitting a matched stop token or EOS.
-                    if (prefill_stop) {
-                        stopped = true;
-                    } else if (!emit(cur)) {
-                        stopped = true;
-                    }
-                    // Consume pipelined tokens in order: top up to depth, wait oldest,
-                    // then stop-check/emit (host work overlaps the still-running CBs).
-                    while (dec_cap > 0 && !stopped && !send_failed && int(serve_head) < dec_cap) {
-                        while (serve_issued < dec_cap && serve_issued - int(serve_head) < serve_async_depth) {
-                            id<MTLCommandBuffer> cb = enqueue_decode_m1(pos, dec_ring, NSUInteger(serve_issued) * 4,
-                                                                        dec_ring, NSUInteger(serve_issued + 1) * 4);
-                            serve_inflight.push_back({cb, serve_issued + 1});
-                            ++serve_issued; ++pos;
+                    };
+                    if (!mtp.loaded) {
+                        // T25 (b): pipelined decode. Each step is enqueue_decode_m1 (the exact
+                        // same M=1 argmax command graph as run_step(1u, pos, false)); CBs are
+                        // ordered on queue q, so the token-ring dependency (step s writes
+                        // ring[s], step s+1 reads ring[s] as its input token) resolves on GPU.
+                        // The host issues up to serve_async_depth steps ahead and only waits
+                        // for the oldest CB when it must consume/log/emit that token, so SSE
+                        // header/role/content formatting + socket writes overlap GPU decode.
+                        const bool prefill_stop = (stop_match(cur) || is_stop_eos(cur));
+                        int dec_cap = 0;
+                        if (!prefill_stop && max_tokens > 1 && pos < max_seq)
+                            dec_cap = std::min(max_tokens - 1, int(max_seq - pos));
+                        id<MTLBuffer> dec_ring = nil;
+                        uint32_t* dec_rp = nullptr;
+                        struct ServeInflight { id<MTLCommandBuffer> cb; int step; };
+                        std::vector<ServeInflight> serve_inflight;
+                        std::size_t serve_head = 0;
+                        int serve_issued = 0;
+                        if (dec_cap > 0) {
+                            dec_ring = mk(std::max<std::size_t>(16, std::size_t(dec_cap) + 8) * 4);
+                            dec_rp = static_cast<uint32_t*>(dec_ring.contents);
+                            dec_rp[0] = cur;
+                            serve_inflight.reserve(std::size_t(serve_async_depth) + 2);
+                            while (serve_issued < dec_cap && serve_issued < serve_async_depth) {
+                                id<MTLCommandBuffer> cb = enqueue_decode_m1(pos, dec_ring, NSUInteger(serve_issued) * 4,
+                                                                            dec_ring, NSUInteger(serve_issued + 1) * 4);
+                                serve_inflight.push_back({cb, serve_issued + 1});
+                                ++serve_issued; ++pos;
+                            }
                         }
-                        const ServeInflight d = serve_inflight[serve_head++];
-                        [d.cb waitUntilCompleted];
-                        const uint32_t tk = dec_rp[d.step];
-                        if (stop_match(tk) || tk == hdr.eos_token_id) { stopped = true; break; }
-                        if (!emit(tk)) { stopped = true; break; }
+                        send_stream_head();
+                        // Prefill token: stop before emitting a matched stop token or EOS.
+                        if (prefill_stop) {
+                            stopped = true;
+                        } else if (!emit(cur)) {
+                            stopped = true;
+                        }
+                        // Consume pipelined tokens in order: top up to depth, wait oldest,
+                        // then stop-check/emit (host work overlaps the still-running CBs).
+                        while (dec_cap > 0 && !stopped && !send_failed && int(serve_head) < dec_cap) {
+                            while (serve_issued < dec_cap && serve_issued - int(serve_head) < serve_async_depth) {
+                                id<MTLCommandBuffer> cb = enqueue_decode_m1(pos, dec_ring, NSUInteger(serve_issued) * 4,
+                                                                            dec_ring, NSUInteger(serve_issued + 1) * 4);
+                                serve_inflight.push_back({cb, serve_issued + 1});
+                                ++serve_issued; ++pos;
+                            }
+                            const ServeInflight d = serve_inflight[serve_head++];
+                            [d.cb waitUntilCompleted];
+                            const uint32_t tk = dec_rp[d.step];
+                            if (stop_match(tk) || is_stop_eos(tk)) { stopped = true; break; }
+                            if (!emit(tk)) { stopped = true; break; }
+                        }
+                        // Join every in-flight decode CB before returning: work buffers and
+                        // GDN/KV state are reused by the next (serialized) request.
+                        for (; serve_head < serve_inflight.size(); ++serve_head)
+                            [serve_inflight[serve_head].cb waitUntilCompleted];
+                    } else {
+                        // H10c: speculative MTP decode for greedy serve requests. Same adaptive
+                        // K in {1,2} round structure as the CLI MTP loop (draft -> target verify
+                        // with GDN slot snapshots -> rollback/keep -> catch-up), with server
+                        // stop/EOS/max_tokens/streaming/disconnect semantics applied per token.
+                        double mtp_rgpu_ms = 0.0;
+                        uint32_t mtp_rounds = 0, mtp_accepted = 0, mtp_drafted = 0;
+                        send_stream_head();
+                        const bool prefill_stop = (stop_match(cur) || is_stop_eos(cur));
+                        if (prefill_stop) stopped = true;
+                        else if (!emit(cur)) stopped = true;
+                        auto emit_checked = [&](uint32_t tk) -> bool {
+                            if (int(gen.size()) >= max_tokens) return false;
+                            if (stop_match(tk) || is_stop_eos(tk)) { stopped = true; return false; }
+                            if (!emit(tk)) { stopped = true; return false; }
+                            return true;
+                        };
+                        uint32_t drafts[3] = {0, 0, 0};
+                        while (!stopped && !send_failed && int(gen.size()) < max_tokens &&
+                               pos + max_k + 1u <= max_seq) {
+                            const uint32_t cur_k = adaptive_k ? ((mtp.seed_margin >= adapt_thresh) ? 2u : 1u) : draft_k;
+                            drafts[0] = mtp.seed_token;
+                            mtp.round_appended = 0;
+                            for (uint32_t j = 1u; j < cur_k; ++j) {
+                                static_cast<uint32_t*>(mtp.tok_buf.contents)[0] = drafts[j - 1u];
+                                const void* hsrc = (j == 1u) ? mtp.seed_hidden.contents : mtp.out_buf.contents;
+                                std::memcpy(mtp.h_in_buf.contents, hsrc, std::size_t(D) * 2u);
+                                drafts[j] = run_mtp(1u, mtp_rgpu_ms);
+                                ++mtp.round_appended;
+                            }
+                            const uint32_t Mv = cur_k + 1u;
+                            uint32_t* tb = static_cast<uint32_t*>(tok_buf.contents);
+                            tb[0] = gen.back();
+                            for (uint32_t j = 0u; j < cur_k; ++j) tb[j + 1u] = drafts[j];
+                            run_target_all(Mv, pos, 1u, true, mtp_rgpu_ms);
+                            const uint32_t* y = static_cast<const uint32_t*>(out_tok.contents);
+                            uint32_t accepted = 0;
+                            while (accepted < cur_k && y[accepted] == drafts[accepted]) ++accepted;
+                            for (auto& ly : layers) if (ly.is_linear) ly.cur_slot = gdn_snap_slots[accepted];
+                            pos += accepted + 1u;
+                            ++mtp_rounds; mtp_drafted += cur_k; mtp_accepted += accepted;
+                            bool cont = true;
+                            for (uint32_t j = 0u; j < accepted; ++j) {
+                                if (!emit_checked(drafts[j])) { cont = false; break; }
+                                if (int(gen.size()) >= max_tokens) { cont = false; break; }
+                            }
+                            if (cont) {
+                                if (!emit_checked(y[accepted])) cont = false;
+                            }
+                            if (!cont || stopped || send_failed || int(gen.size()) >= max_tokens) break;
+                            if (pos + max_k + 1u > max_seq) break;  // remaining positions -> fallback
+                            // MTP catch-up: roll back rejected draft rows, append accepted+1 real tokens.
+                            const uint32_t keep = std::min(accepted, mtp.round_appended);
+                            mtp.mtp_pos -= (mtp.round_appended - keep);
+                            uint32_t n_up = 0;
+                            uint32_t* mt = static_cast<uint32_t*>(mtp.tok_buf.contents);
+                            char* mh = static_cast<char*>(mtp.h_in_buf.contents);
+                            const char* vh = static_cast<const char*>(norm_buf.contents);
+                            for (uint32_t j = keep; j < accepted; ++j) {
+                                mt[n_up] = drafts[j];
+                                std::memcpy(mh + std::size_t(n_up) * D * 2u,
+                                            vh + std::size_t(j) * D * 2u, std::size_t(D) * 2u);
+                                ++n_up;
+                            }
+                            mt[n_up] = y[accepted];
+                            std::memcpy(mh + std::size_t(n_up) * D * 2u,
+                                        vh + std::size_t(accepted) * D * 2u, std::size_t(D) * 2u);
+                            ++n_up;
+                            run_mtp(n_up, mtp_rgpu_ms);
+                        }
+                        // Near --max-seq boundary fall back to exact base M=1 greedy steps.
+                        while (!stopped && !send_failed && int(gen.size()) < max_tokens && pos < max_seq) {
+                            static_cast<uint32_t*>(tok_buf.contents)[0] = gen.back();
+                            double fgpu = 0.0;
+                            run_target_all(1u, pos, 0u, false, fgpu);
+                            const uint32_t tk = static_cast<const uint32_t*>(out_tok.contents)[0];
+                            ++pos;
+                            if (!emit_checked(tk)) break;
+                        }
+                        if (mtp_rounds > 0u) {
+                            std::fprintf(stderr,
+                                         "[serve] req#%llu mtp_rounds=%u accept=%u/%u (%.1f%%) mtp_gpu=%.1fms\n",
+                                         (unsigned long long)req_counter, mtp_rounds, mtp_accepted, mtp_drafted,
+                                         mtp_drafted ? 100.0 * mtp_accepted / mtp_drafted : 0.0, mtp_rgpu_ms);
+                            std::fflush(stderr);
+                        }
                     }
-                    // Join every in-flight decode CB before returning: work buffers and
-                    // GDN/KV state are reused by the next (serialized) request.
-                    for (; serve_head < serve_inflight.size(); ++serve_head)
-                        [serve_inflight[serve_head].cb waitUntilCompleted];
                     if (send_failed) finish_reason = "stop";
                     else if (!stopped && int(gen.size()) >= max_tokens) finish_reason = "length";
                     const char* reason_str = finish_reason;
                     if (stream) {
                         if (!send_failed) {
+                            if (tok.loaded && !stream_pending.empty()) {
+                                const std::string tail = utf8_take_ready(stream_pending, true);
+                                if (!tail.empty()) {
+                                    const std::string tev = "data: {\"id\":\"" + cmpl_id +
+                                        "\",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created) +
+                                        ",\"model\":\"" + model_id +
+                                        "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" +
+                                        json_escape(tail) + "\"},\"finish_reason\":null}]}\n\n";
+                                    send_or_fail(tev);
+                                }
+                            }
                             const std::string fin = "data: {\"id\":\"" + cmpl_id +
                                 "\",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created) +
                                 ",\"model\":\"" + model_id +
@@ -3086,7 +3745,11 @@ int main(int argc, char** argv) { @autoreleasepool {
                         body << "{\"id\":\"" << cmpl_id << "\",\"object\":\"chat.completion\",\"created\":"
                              << created << ",\"model\":\"" << model_id
                              << "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"";
-                        for (std::size_t i = 0; i < gen.size(); ++i) body << (i ? "," : "") << gen[i];
+                        if (tok.loaded) {
+                            body << json_escape(utf8_sanitize(tok.decode_ids(gen)));
+                        } else {
+                            for (std::size_t i = 0; i < gen.size(); ++i) body << (i ? "," : "") << gen[i];
+                        }
                         body << "\"},\"finish_reason\":\"" << reason_str << "\"}],\"usage\":{\"prompt_tokens\":" << P
                              << ",\"completion_tokens\":" << gen.size()
                              << ",\"total_tokens\":" << (P + gen.size())
@@ -3126,9 +3789,15 @@ int main(int argc, char** argv) { @autoreleasepool {
                 ::close(srv);
                 throw std::runtime_error("listen() failed");
             }
-            std::fprintf(stderr, "[serve] listening on http://%s:%d (loopback-only) | model=%s | max_seq=%u | body_cap=%zuMiB | decode=base%s | OpenAI-compatible greedy SSE\n",
+            if (mtp.loaded && adaptive_k)
+                std::fprintf(stderr, "[serve] MTP speculative decode ENABLED: %s | draft_k=adaptive(1..2, thr=%.2f) | gdn_slots=%u | prefix snapshot includes MTP head state\n",
+                             mtp_path.c_str(), adapt_thresh, n_gdn_slots);
+            else if (mtp.loaded)
+                std::fprintf(stderr, "[serve] MTP speculative decode ENABLED: %s | draft_k=%u | gdn_slots=%u | prefix snapshot includes MTP head state\n",
+                             mtp_path.c_str(), draft_k, n_gdn_slots);
+            std::fprintf(stderr, "[serve] listening on http://%s:%d (loopback-only) | model=%s | max_seq=%u | body_cap=%zuMiB | decode=%s | OpenAI-compatible greedy SSE\n",
                          bind_addr.c_str(), serve_port, model_id.c_str(), max_seq,
-                         kMaxBodyBytes >> 20, mtp.loaded ? " (--mtp loaded; server uses base run_step path)" : "");
+                         kMaxBodyBytes >> 20, mtp.loaded ? "mtp" : "base");
             std::fflush(stderr);
 
             for (;;) {

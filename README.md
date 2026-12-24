@@ -113,6 +113,16 @@ python3 scripts/convert_bonsai2_mtp.py --mtp-file <hf-snapshot>/mtp/mtp-v2-head.
 # GET /health, GET /v1/models, POST /v1/chat/completions (stream:true SSE or stream:false)
 ./build/bonsai2_llm --model models/bonsai-2.5-27b.bq35 --serve 8080 --max-seq 8192 --max-new 64
 
+# Serve with speculative MTP decode (--mtp; adaptive K in {1,2} by default in --serve,
+# override with --draft-k 0..3; exact greedy parity + prefix reuse with MTP head snapshot)
+./build/bonsai2_llm --model models/bonsai-2.5-27b.bq35 --mtp models/bonsai-2.5-27b-mtp.bm2 \
+  --serve 8080 --max-seq 8192 --max-new 64
+
+# Optional zero-dep BPE tokenizer for text `messages`/`prompt` requests (Qwen/Bonsai
+# tokenizer.json; ChatML template + decoded SSE/JSON text content; no pip deps)
+./build/bonsai2_llm --model models/bonsai-2.5-27b.bq35 --mtp models/bonsai-2.5-27b-mtp.bm2 \
+  --tokenizer <snapshot>/tokenizer.json --serve 8080 --max-seq 8192 --max-new 64
+
 # 1.7B -> 8B cross-model speculative decoding (LOCT v2 Qwen3 models, shared tokenizer)
 ./build/ternary_llm --model models/ternary-bonsai-8b.loct --draft-model models/ternary-bonsai-1.7b.loct --spec-k 2 --max-new 64 --max-seq 1024
 ```
@@ -149,6 +159,7 @@ flowchart LR
 - **1-barrier FWHT+NOSX & zero-copy GDN rollback:** each 32-thread SIMD group owns one 128-element `g128` group and emits its exact sum via `simd_sum` — the 248k `lm_head` (`338 MB`) hits **`1.20 ms` (`281 GB/s` = `97.3%` of DRAM ceiling)**. GDN conv/SSM state lives in a slot-indexed `(K+2)` pool; committing any accepted prefix `0..K` is one integer index swap over the 151 MB FP32 SSM state (zero bytes copied).
 - **Tail-only MTP prefill:** one `qwen35_attn_kv_prolog` for all K/V rows + tail-pair attention / `o_proj` / FFN, removing the first-verify launch stall: `pos4096` MTP Wall **`49.7 → 53.3 tok/s`** (`+7.2%`, `1.072×`), TTFT **`−1.33 s`** (`14.38 → 13.05 s`), GPU flat, exact parity.
 - **Hardened loopback OpenAI-compatible SSE server (`--serve <port>`):** loopback-only `127.0.0.1` enforced, `/health`, `/v1/models`, `/v1/chat/completions` SSE + non-stream, caps (`413`/`431`/`501`), JSON checks, disconnect abort, `stop` / `finish_reason` / `usage` / `X-Prefix-Reused`. A shared 4K prefix gives **`~34×` TTFT reuse** (`213.9` vs `7248 ms`; `214.2` vs `7316.8 ms`), exact parity; pipelined decode (default depth `4`) + async GPU-blit snapshots replace the ~187 MB blocking host memcpy.
+- **Serve MTP + zero-dep BPE tokenizer (`--serve --mtp`, `--tokenizer`):** greedy requests use speculative MTP decode (adaptive `K∈{1,2}`, GDN slot rollback, exact greedy parity vs CLI `--mtp --draft-k 0` and base); prefix reuse snapshots the MTP head (KV rows `[0..P-2]` + last hidden) and incrementally prefills the suffix (`32.9×` TTFT reuse at 4K); optional stdlib-only `tokenizer.json` loader (NFC, Qwen regex pretokenizer, ByteLevel BPE, merges, added tokens, ChatML template) decodes SSE/JSON `content` as text while keeping `token_id`/`token_ids`; existing byte-fallback remains default without `--tokenizer`.
 
 <details>
 <summary><b>vs llama.cpp (Falcon-E-1B) & Short-Prompt MLX Coverage</b></summary>
@@ -269,6 +280,7 @@ scripts/
   bench_daemon.py          # Single-GPU interleaved A/B benchmark daemon
   plot.py / plot_ladder.py / plot_vs_baselines.py / plot_mlx_stage10.py  # Charts
   test_prefix_cache.sh / test_sse_server.sh / test_serve_hardening.sh   # Prefix + SSE tests
+  test_serve_mtp.sh / test_serve_tokenizer.sh                            # Serve MTP + BPE tokenizer tests
   test_sse_overlap.sh / test_longctx_8k_stage10.sh / test_agentic_sse_stage10.sh  # Live tests
 plots/
   scaling_ladder_m5pro.png
