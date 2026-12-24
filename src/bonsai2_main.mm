@@ -1442,14 +1442,6 @@ int main(int argc, char** argv) { @autoreleasepool {
                 ly.in_qkv = read_q2(dev, ifs, b243_model); ly.in_z = read_q2(dev, ifs, b243_model);
                 ly.in_a = read_buf(dev, ifs, std::size_t(hdr.nv) * D * 2);
                 ly.in_b = read_buf(dev, ifs, std::size_t(hdr.nv) * D * 2);
-                if (hdr.nv > 0u && hdr.nv <= 64u) {
-                    const std::size_t pad_bytes = std::size_t(128u) * D * 2u;
-                    ly.in_ab_pad = [dev newBufferWithLength:pad_bytes options:MTLResourceStorageModeShared];
-                    std::memset(ly.in_ab_pad.contents, 0, pad_bytes);
-                    const std::size_t ab_bytes = std::size_t(hdr.nv) * D * 2u;
-                    std::memcpy(ly.in_ab_pad.contents, ly.in_a.contents, ab_bytes);
-                    std::memcpy(static_cast<char*>(ly.in_ab_pad.contents) + ab_bytes, ly.in_b.contents, ab_bytes);
-                }
                 ly.conv_w = read_buf(dev, ifs, std::size_t(conv_dim) * hdr.conv_k * 4);
                 ly.A_log = read_buf(dev, ifs, hdr.nv * 4); ly.dt_bias = read_buf(dev, ifs, hdr.nv * 4);
                 ly.gdn_norm = read_buf(dev, ifs, hdr.dv * 2);
@@ -1478,6 +1470,17 @@ int main(int argc, char** argv) { @autoreleasepool {
         }
         run_copy_jobs();
         if (g_load_fd >= 0) { close(g_load_fd); g_load_fd = -1; }
+        // H1b: build padded FP16 GDN in_proj_a/b concat buffers after queued pread jobs land.
+        for (uint32_t i = 0; i < hdr.num_layers; ++i) {
+            auto& ly = layers[i];
+            if (!ly.is_linear || hdr.nv == 0u || hdr.nv > 64u) continue;
+            const std::size_t pad_bytes = std::size_t(128u) * D * 2u;
+            const std::size_t ab_bytes = std::size_t(hdr.nv) * D * 2u;
+            ly.in_ab_pad = [dev newBufferWithLength:pad_bytes options:MTLResourceStorageModeShared];
+            std::memset(ly.in_ab_pad.contents, 0, pad_bytes);
+            std::memcpy(ly.in_ab_pad.contents, ly.in_a.contents, ab_bytes);
+            std::memcpy(static_cast<char*>(ly.in_ab_pad.contents) + ab_bytes, ly.in_b.contents, ab_bytes);
+        }
         {
             const double ts = load_timing_on() ? load_now_s() : 0.0;
             compute_sma_parallel();
