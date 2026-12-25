@@ -55,6 +55,7 @@ struct Bq35Header {
 static_assert(sizeof(Bq35Header) == 84, "Bq35Header must be 84 bytes");
 
 struct Q35LinearParams { uint32_t M, N, K, num_g; };
+struct Q35NarrowParams { uint32_t M, N, K, ng; };
 struct Q35NormParams   { uint32_t M, D; float eps; uint32_t pad; };
 struct Q35FwhtParams   { uint32_t M, D, block, inverse; float inv_sqrt_b; uint32_t p0, p1, p2; };
 struct Q35GdnParams    { uint32_t M, nk, nv, dk, dv, conv_k; float eps; uint32_t pad; };
@@ -75,6 +76,13 @@ struct Q2Proj {
 
 static id<MTLBuffer> g_b243_lut = nil;
 static id<MTLBuffer> g_b243_code_lut = nil;
+// W8-T2 (w8_narrow_mpp): M=8 narrow MPP matmul2d decode tables (not weights):
+// v1 SWAR-byte -> linear int2b spread LUT (1 KB), v2 Base-243 byte -> 10-bit int2b
+// code LUT (512 B). Used by shaders/qwen35_mpp_narrow.metal.
+static id<MTLBuffer> g_v1_int2_lut = nil;
+static id<MTLBuffer> g_v2_int2_lut = nil;
+// --batch-exact-scalar: restore Wave-7 scalar M=2..8 GEMV path (literal bit-identity).
+static bool g_batch_exact_scalar = false;
 // H1d: reusable cache-hot single int8 device scratch buffer for the per-N-slab
 // unpack + device-tensor W8A8 GEMM path (bounded extra RAM <= cap; serialized
 // unpack->gemm reuses the same buffer so it stays cache-resident, ~2x faster
@@ -152,6 +160,41 @@ static id<MTLBuffer> make_b243_code_lut(id<MTLDevice> dev) {
     }
     id<MTLBuffer> buf = [dev newBufferWithLength:lut.size() * 4 options:MTLResourceStorageModeShared];
     std::memcpy(buf.contents, lut.data(), lut.size() * 4);
+    return buf;
+}
+
+// W8-T2: int2b_format (Metal 4.1) ternary code map {trit+1 = 0,1,2} -> two's complement
+// {3,0,1} (code 2 = -2 unused). v1: 256-entry uint spread table per SWAR byte.
+static id<MTLBuffer> make_v1_int2_lut(id<MTLDevice> dev) {
+    std::vector<uint32_t> lut(256, 0);
+    for (uint32_t b = 0; b < 256; ++b) {
+        uint32_t r = 0;
+        for (int g = 0; g < 4; ++g) {
+            const uint32_t d = (b >> (2 * g)) & 3u;
+            const uint32_t code = (d == 0u) ? 3u : (d == 1u ? 0u : 1u);
+            r |= (code & 3u) << (8 * g);
+        }
+        lut[b] = r;
+    }
+    id<MTLBuffer> buf = [dev newBufferWithLength:lut.size() * 4 options:MTLResourceStorageModeShared];
+    std::memcpy(buf.contents, lut.data(), lut.size() * 4);
+    return buf;
+}
+// v2: 256-entry ushort table: Base-243 byte -> 5 int2b codes packed at bits 2i.
+static id<MTLBuffer> make_v2_int2_lut(id<MTLDevice> dev) {
+    std::vector<uint16_t> lut(256, 0);
+    for (uint32_t b = 0; b < 256; ++b) {
+        uint32_t v = b, r = 0;
+        for (int i = 0; i < 5; ++i) {
+            const uint32_t d = (b < 243u) ? (v % 3u) : 0u;
+            v /= 3u;
+            const uint32_t code = (d == 0u) ? 3u : (d == 1u ? 0u : 1u);
+            r |= (code & 3u) << (2 * i);
+        }
+        lut[b] = uint16_t(r);
+    }
+    id<MTLBuffer> buf = [dev newBufferWithLength:lut.size() * 2 options:MTLResourceStorageModeShared];
+    std::memcpy(buf.contents, lut.data(), lut.size() * 2);
     return buf;
 }
 
@@ -410,6 +453,8 @@ struct Q35Psos {
     id<MTLComputePipelineState> q4_m4 = nil, q4_m8 = nil;
     id<MTLComputePipelineState> attn_prep_batched8 = nil, split_pair_slot_mh = nil;
     id<MTLComputePipelineState> gdn_conv_batched8 = nil;
+    // W8-T2: M=8 narrow MPP matmul2d (Metal 4.1 int2b_format, shaders/qwen35_mpp_narrow.metal).
+    id<MTLComputePipelineState> q2_mpp_v1_m8 = nil, q2_mpp_v2_m8 = nil;
 };
 
 static id<MTLComputePipelineState> make_pso(id<MTLDevice> dev, id<MTLLibrary> lib, const char* nm) {
@@ -566,6 +611,23 @@ static void enc_q2(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MTLBuff
         }
     }
     if (pr.b243) {
+        // W8-T2: M=8 batched-decode narrow MPP matmul2d (int2b_format TG weights, exact
+        // ternary trits, FP32 per-group scale epilogue). --batch-exact-scalar restores
+        // the Wave-7 scalar M=8 GEMV for literal bit-identity to B=1.
+        if (exact_rows && row0 == 0u && M == 8u && !g_batch_exact_scalar &&
+            ps.q2_mpp_v2_m8 != nil && (pr.N & 31u) == 0u && g_v2_int2_lut != nil) {
+            Q35NarrowParams np{8u, pr.N, pr.K, ng};
+            [e setComputePipelineState:ps.q2_mpp_v2_m8];
+            [e setBuffer:x offset:0 atIndex:0];
+            [e setBuffer:pr.wa offset:0 atIndex:1];
+            [e setBuffer:pr.wb offset:0 atIndex:2];
+            [e setBuffer:pr.s offset:0 atIndex:3];
+            [e setBuffer:y offset:0 atIndex:4];
+            [e setBuffer:g_v2_int2_lut offset:0 atIndex:6];
+            [e setBytes:&np length:sizeof(np) atIndex:7];
+            [e dispatchThreadgroups:MTLSizeMake(pr.N / 32u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            return;
+        }
         // W7-T1: exact single-pass M=5..8 decode GEMV (M<8 also short verify/prefill rows;
         // M==8 only for batched decode via exact_rows, prefill M>=8 stays W8A8 MPP).
         if (M >= 5u && M <= 8u && (M < 8u || exact_rows) && b243_mt_single_enabled() && row0 == 0u) {
@@ -647,6 +709,22 @@ static void enc_q2(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MTLBuff
             }
             done += bs;
         }
+        return;
+    }
+    // W8-T2: M=8 batched-decode narrow MPP matmul2d (v1 2-bit SWAR -> int2b_format TG
+    // weights, exact ternary trits, FP32 per-group scale epilogue). --batch-exact-scalar
+    // restores the Wave-7 scalar M=8 GEMV.
+    if (exact_rows && row0 == 0u && M == 8u && !g_batch_exact_scalar &&
+        ps.q2_mpp_v1_m8 != nil && (pr.N & 31u) == 0u && g_v1_int2_lut != nil) {
+        Q35NarrowParams np{8u, pr.N, pr.K, ng};
+        [e setComputePipelineState:ps.q2_mpp_v1_m8];
+        [e setBuffer:x offset:0 atIndex:0];
+        [e setBuffer:pr.w offset:0 atIndex:1];
+        [e setBuffer:pr.s offset:0 atIndex:3];
+        [e setBuffer:y offset:0 atIndex:4];
+        [e setBuffer:g_v1_int2_lut offset:0 atIndex:5];
+        [e setBytes:&np length:sizeof(np) atIndex:7];
+        [e dispatchThreadgroups:MTLSizeMake(pr.N / 32u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         return;
     }
     // W7-T3: v1 2bit_g128 single-pass exact M=6/8 GEMV for batched MTP verify / B=6,8 decode.
@@ -2809,6 +2887,9 @@ int main(int argc, char** argv) { @autoreleasepool {
         // W7-T3: batched K=1 MTP speculative decode for B=2..4 (verify M=2B in {4,6,8}).
         // Off by default -> existing solo/batched paths are byte-identical when unused.
         bool batch_mtp = false;
+        // W8-T2: force the Wave-7 scalar M=2..8 GEMV path (literal bit-identity to B=1)
+        // instead of the M=8 narrow MPP matmul2d decode kernels.
+        bool batch_exact_scalar = false;
         for (int i = 1; i < argc; ++i) {
             std::string a = argv[i];
             if (a == "--model" && i + 1 < argc) model_path = argv[++i];
@@ -2852,10 +2933,14 @@ int main(int argc, char** argv) { @autoreleasepool {
             else if (a == "--bind" && i + 1 < argc) bind_addr = argv[++i];
             else if (a == "--batch-decode") batch_decode = true;
             else if (a == "--batch-mtp") batch_mtp = true;
+            else if (a == "--batch-exact-scalar") batch_exact_scalar = true;
             else if (a == "--batch-slots" && i + 1 < argc) batch_slots = std::atoi(argv[++i]);
             else if (a == "--batch-spec" && i + 1 < argc) { batch_spec_path = argv[++i]; batch_decode = true; }
             else if (a == "--batch-bench-steps" && i + 1 < argc) batch_bench_steps = std::max(1, std::atoi(argv[++i]));
         }
+        if (const char* be = std::getenv("BONSAI2_BATCH_EXACT_SCALAR"))
+            if (be[0] == '1' && be[1] == '\0') batch_exact_scalar = true;
+        g_batch_exact_scalar = batch_exact_scalar;
         if (batch_mtp && mtp_path.empty())
             throw std::runtime_error("--batch-mtp requires --mtp");
         if (batch_mtp && batch_spec_path.empty() && serve_port <= 0)
@@ -3077,6 +3162,8 @@ int main(int argc, char** argv) { @autoreleasepool {
         ps.gdn_conv_batched8 = make_pso(dev, lib, "gdn_conv_silu_batched8_q35");
         g_b243_lut = make_b243_lut(dev);
         g_b243_code_lut = make_b243_code_lut(dev);
+        g_v1_int2_lut = make_v1_int2_lut(dev);
+        g_v2_int2_lut = make_v2_int2_lut(dev);
         {
             bool mpp_ok = false;
             std::string mpp_err_msg;
@@ -3109,6 +3196,26 @@ int main(int argc, char** argv) { @autoreleasepool {
                             ps.attn_prefill_mpp = make_pso(dev, mlib, "qwen35_attn_prefill_mpp");
                             ps.f16_dense_ab = make_pso(dev, mlib, "q35_f16_dense_ab_mpp");
                             mpp_ok = (ps.q2_mpp32 != nil);
+                            // W8-T2: Metal 4.1 narrow M=8 decode library (int2b_format). Optional:
+                            // if the runtime lacks Metal 4.1 / int2b_format, leave PSOs nil and
+                            // fall back to the exact scalar M=8 GEMV path.
+                            std::ifstream nfs("shaders/qwen35_mpp_narrow.metal");
+                            if (nfs) {
+                                std::stringstream nss; nss << nfs.rdbuf();
+                                MTLCompileOptions* nopts = [MTLCompileOptions new];
+                                nopts.languageVersion = MTLLanguageVersion4_1; nopts.mathMode = MTLMathModeFast;
+                                NSError* nerr = nil;
+                                id<MTLLibrary> nlib = [dev newLibraryWithSource:[NSString stringWithUTF8String:nss.str().c_str()]
+                                                                        options:nopts error:&nerr];
+                                if (nlib) {
+                                    try {
+                                        ps.q2_mpp_v1_m8 = make_pso(dev, nlib, "q35_narrow_v1_int2_m8");
+                                        ps.q2_mpp_v2_m8 = make_pso(dev, nlib, "q35_narrow_v2_int2_m8");
+                                    } catch (const std::exception&) {
+                                        ps.q2_mpp_v1_m8 = ps.q2_mpp_v2_m8 = nil;
+                                    }
+                                }
+                            }
                         } catch (const std::exception& ex) {
                             mpp_err_msg = ex.what();
                         }
