@@ -2,12 +2,12 @@
 """W6-T2: verification + benchmark harness for hybrid multi-slot batched decode.
 
 Modes (all run via the single-GPU bench daemon probe; never run bonsai2_llm by hand):
-  parity    exact greedy parity: batched B=2..4 (and dynamic join/leave + solo MTP
+  parity    exact greedy parity: batched B=2..8 (and dynamic join/leave + solo MTP
             hybrid) vs sequential B=1 base greedy, v1 and v2.
-  niah      4 distinct Needle-in-a-Haystack prompts concurrently at B=4: each slot
-            must find its own needle and no other slot's needle (isolation torture).
-  bench     B=1 base / B=1 Adaptive MTP / sequential 4-client queue vs batched
-            B=2,3,4 at pos=512,2048,4096,8192 (aggregate + per-slot tok/s).
+  niah      4 or 8 distinct Needle-in-a-Haystack prompts concurrently at B=4/8: each
+            slot must find its own needle and no other slot's needle (isolation torture).
+  bench     B=1 base / B=1 Adaptive MTP / sequential queue vs batched
+            B=2..8 at pos=512,2048,4096,8192 (aggregate + per-slot tok/s).
   v2parity  run the 12 bonai2 parity suites on the v2 model vs parity_cache.json.
 
 No GPU binaries are executed directly by a person: the script is meant to be passed
@@ -239,6 +239,8 @@ def mode_parity(args) -> int:
     ph = lcg_prompt(400, 8)
     pi = lcg_prompt(512, 9)
     pj = lcg_prompt(768, 10)
+    pk = lcg_prompt(420, 11)
+    pl = lcg_prompt(600, 12)
 
     for mname, model in models:
         print(f"\n=== parity model={mname} ({model.name}) ===")
@@ -253,33 +255,48 @@ def mode_parity(args) -> int:
         overall &= check_slot_parity(f"{mname} A short B=4 (full_attn rows)", model, bA, specsA,
                                      refsA, max_seq, pchunk, False)
 
-        # case B: 4 slots all pos>=256 (per-slot Split-KV path), max_new 12
-        specsB = [{"prompt": p, "max_new": 12} for p in (pe, pf, pg, ph)]
+        # case B: 8 slots all pos>=256 (per-slot Split-KV path), B=2..8, max_new 12
+        specsB = [{"prompt": p, "max_new": 12} for p in (pe, pf, pg, ph, pi, pj, pk, pl)]
         refsB = {i: run_cli(model, s["prompt"], s["max_new"], max_seq,
                             ["--prefill-chunk", str(pchunk)])["tokens"]
                  for i, s in enumerate(specsB)}
-        for B in (2, 3, 4):
+        for B in (2, 3, 4, 5, 6, 7, 8):
             sp = specsB[:B]
             rf = {i: refsB[i] for i in range(B)}
-            b = run_batch(model, sp, 4, max_seq, prefill_chunk=pchunk)
+            slots = max(4, B)
+            b = run_batch(model, sp, slots, max_seq, prefill_chunk=pchunk)
             overall &= check_slot_parity(f"{mname} B={B} long Split-KV", model, b, sp, rf,
                                          max_seq, pchunk, False)
 
-        # case C: dynamic join/leave + slot reuse (5 specs, 4 resident slots), mixed lengths
+        # case B2: mixed short (<256) + long (>=256) positions at B=8
+        specsB2 = [{"prompt": p, "max_new": 10}
+                   for p in (pa, pe, pb, pf, pc, pg, pd, ph)]
+        refsB2 = {i: run_cli(model, s["prompt"], s["max_new"], max_seq,
+                             ["--prefill-chunk", str(pchunk)])["tokens"]
+                  for i, s in enumerate(specsB2)}
+        bB2 = run_batch(model, specsB2, 8, max_seq, prefill_chunk=pchunk)
+        overall &= check_slot_parity(f"{mname} B=8 mixed short/long", model, bB2, specsB2,
+                                     refsB2, max_seq, pchunk, False)
+
+        # case C: dynamic join/leave + slot reuse (9 specs, 8 resident slots), mixed lengths
         specsC = [
             {"prompt": pf, "max_new": 14, "leave": 6},
             {"prompt": pb, "max_new": 12},
             {"prompt": pg, "max_new": 10, "join": 2},
             {"prompt": pa, "max_new": 10, "join": 3},
             {"prompt": pi, "max_new": 8, "join": 5},
+            {"prompt": ph, "max_new": 10, "join": 4},
+            {"prompt": pc, "max_new": 12, "join": 6},
+            {"prompt": pl, "max_new": 8, "join": 7},
+            {"prompt": pd, "max_new": 8, "join": 9, "leave": 4},
         ]
         refsC = {}
         for i, s in enumerate(specsC):
             need = s["max_new"]
             refsC[i] = run_cli(model, s["prompt"], need, max_seq,
                                ["--prefill-chunk", str(pchunk)])["tokens"]
-        bC = run_batch(model, specsC, 4, max_seq, prefill_chunk=pchunk)
-        overall &= check_slot_parity(f"{mname} C dynamic join/leave B=4", model, bC, specsC,
+        bC = run_batch(model, specsC, 8, max_seq, prefill_chunk=pchunk)
+        overall &= check_slot_parity(f"{mname} C dynamic join/leave B=8", model, bC, specsC,
                                      refsC, max_seq, pchunk, False)
 
         # case D: chunked prefill C=512 on a longer prompt crossing 512
@@ -339,8 +356,12 @@ def mode_niah(args) -> int:
         "\n\nQuestion: What is the secret deployment override code for {PROJECT}? "
         "Reply with only the code.\n<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
         tokpath)
-    projects = [("Project Aurora", "7492-KILO"), ("Project Borealis", "3187-DELTA"),
-                ("Project Cygnus", "9021-OMEGA"), ("Project Draco", "5540-SIGMA")]
+    all_projects = [("Project Aurora", "7492-KILO"), ("Project Borealis", "3187-DELTA"),
+                    ("Project Cygnus", "9021-OMEGA"), ("Project Draco", "5540-SIGMA"),
+                    ("Project Eridanus", "6631-VEGA"), ("Project Fornax", "4802-LYRA"),
+                    ("Project Gemini", "8273-ORION"), ("Project Hydra", "2914-PYXIS")]
+    niah_b = args.niah_b
+    projects = all_projects[:niah_b]
     P = args.niah_pos
     specs = []
     for idx, (proj, code) in enumerate(projects):
@@ -351,8 +372,8 @@ def mode_niah(args) -> int:
             "Reply with only the code.\n<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
             tokpath)
         budget = P - len(head) - len(foot) - len(needle)
-        # distinct needle depth per slot (25/50/75/90%) and shifted haystack window
-        depth = (0.25, 0.5, 0.75, 0.9)[idx]
+        # distinct needle depth per slot and shifted haystack window
+        depth = (0.25, 0.5, 0.75, 0.9, 0.35, 0.6, 0.82, 0.12)[idx]
         half = int(budget * depth)
         hay_off = idx * 37
         prompt = head + hay[hay_off:hay_off + half] + needle + hay[hay_off + half:hay_off + budget] + foot
@@ -366,8 +387,8 @@ def mode_niah(args) -> int:
         models = [("v1", V1_MODEL), ("v2", V2_MODEL)]
     overall = True
     for mname, model in models:
-        print(f"\n=== niah model={mname} P={P} B=4 max_new={args.max_new} ===")
-        b = run_batch(model, specs, 4, max_seq=P + 256, prefill_chunk=1024, timeout=900)
+        print(f"\n=== niah model={mname} P={P} B={niah_b} max_new={args.max_new} ===")
+        b = run_batch(model, specs, 8, max_seq=P + 256, prefill_chunk=1024, timeout=1800)
         if b["rc"] != 0:
             print(f"FAIL {mname} niah batch rc={b['rc']} stderr={b['stderr'][-800:]}")
             overall = False
@@ -401,13 +422,15 @@ def mode_bench(args) -> int:
         models = [("v2", V2_MODEL)]
     elif args.model == "both":
         models = [("v1", V1_MODEL), ("v2", V2_MODEL)]
+    batch_list = [int(x) for x in args.batch_list.split(",")]
+    n_prompts = max(8, max(batch_list))
     for mname, model in models:
         print(f"\n=== bench model={mname} max_new={max_new} ===")
         print("pos,mode,B,decode_gpu_ms,decode_wall_ms,total_decode_tok,"
               "agg_gpu_tok_s,agg_wall_tok_s,per_slot_gpu_tok_s,prefill_ms,ttft_ms")
         for pos in positions:
             max_seq = pos + max_new + 256
-            prompts = [lcg_prompt(pos, 100 + k) for k in range(4)]
+            prompts = [lcg_prompt(pos, 100 + k) for k in range(n_prompts)]
             # --- B=1 base (sequential reference, single prompt) ---
             r1 = run_cli(model, prompts[0], max_new, max_seq, timeout=1200)
             t = r1["timing"] or {}
@@ -442,10 +465,10 @@ def mode_bench(args) -> int:
                   f"{1000*seq_dec/seq_gpu_dec if seq_gpu_dec else 0:.2f},"
                   f"{1000*seq_dec/seq_wall_dec if seq_wall_dec else 0:.2f},"
                   f"{t.get('gpu_tok_s',0):.2f},{seq_ttft/4.0:.0f},{seq_ttft:.0f}")
-            # --- batched B=2,3,4 ---
-            for B in (2, 3, 4):
+            # --- batched B in batch_list ---
+            for B in batch_list:
                 specs = [{"prompt": prompts[k], "max_new": max_new} for k in range(B)]
-                b = run_batch(model, specs, 4, max_seq, prefill_chunk=512, timeout=1800)
+                b = run_batch(model, specs, max(8, B), max_seq, prefill_chunk=512, timeout=3600)
                 st = b["stats"]
                 if b["rc"] != 0 or not st:
                     print(f"{pos},batched,{B},FAIL,rc={b['rc']},{b['stderr'][-300:]}")
@@ -470,6 +493,7 @@ STEP_RE = re.compile(
 def mode_stepbench(args) -> int:
     positions = [int(x) for x in args.positions.split(",")]
     reps = args.reps
+    max_b = min(8, max(2, args.max_b))
     models = [("v1", V1_MODEL)]
     if args.model == "v2":
         models = [("v2", V2_MODEL)]
@@ -480,14 +504,14 @@ def mode_stepbench(args) -> int:
         print("pos,mode,B,step_ms,agg_gpu_tok_s,per_slot_gpu_tok_s,ttft_ms")
         for pos in positions:
             max_seq = pos + 512 + 64
-            prompts = [lcg_prompt(pos, 100 + k) for k in range(4)]
+            prompts = [lcg_prompt(pos, 100 + k) for k in range(max_b)]
             lines = [f"{','.join(map(str, p))} 64 0 0" for p in prompts]
             fd, path = tempfile.mkstemp(prefix="stepbench_", suffix=".txt")
             try:
                 with os.fdopen(fd, "w") as f:
                     f.write("\n".join(lines) + "\n")
                 cmd = [str(BIN), "--model", str(model), "--batch-spec", path,
-                       "--batch-slots", "4", "--max-seq", str(max_seq),
+                       "--batch-slots", str(max_b), "--max-seq", str(max_seq),
                        "--prefill-chunk", "512", "--batch-bench-steps", str(reps),
                        "--temp", "0"]
                 p = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True, timeout=1500)
@@ -565,6 +589,9 @@ def main() -> int:
     ap.add_argument("--positions", default="512,2048,4096,8192")
     ap.add_argument("--suites", default="")
     ap.add_argument("--reps", type=int, default=8)
+    ap.add_argument("--max-b", type=int, default=8)
+    ap.add_argument("--batch-list", default="2,3,4,6,8")
+    ap.add_argument("--niah-b", type=int, default=8)
     args = ap.parse_args()
     if args.mode == "parity":
         return mode_parity(args)

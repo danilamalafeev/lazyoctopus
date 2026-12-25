@@ -1160,7 +1160,7 @@ kernel void gdn_conv_silu_batched_q35(
     device half*        conv_pool [[buffer(2)]], // [n_slots, 3, conv_dim]
     device half*        out       [[buffer(3)]], // [B, conv_dim]
     constant uint4&     p         [[buffer(4)]], // .x=B, .y=conv_dim
-    constant uint4&     slot_ids  [[buffer(5)]], // per-row state slot (b=0..3)
+    constant uint*      slot_ids  [[buffer(5)]], // per-row state slot (b=0..7)
     uint                c         [[thread_position_in_grid]]
 ) {
     const uint B = p.x, C = p.y;
@@ -2592,8 +2592,8 @@ kernel void qwen35_attn_prep_batched(
     device const half*      q_norm   [[buffer(4)]],
     device const half*      k_norm   [[buffer(5)]],
     constant Q35AttnParams& p        [[buffer(6)]], // .pad = kv slot stride (halfs), .pos unused
-    constant uint4&         slot_ids [[buffer(7)]],
-    constant uint4&         positions [[buffer(8)]],
+    constant uint*          slot_ids [[buffer(7)]],  // per-row slot (b=0..7)
+    constant uint*          positions [[buffer(8)]], // per-row position (b=0..7)
     uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]], uint sgid [[simdgroup_index_in_threadgroup]]
 ) {
@@ -2660,8 +2660,8 @@ kernel void qwen35_split_kv_stage1_slot_mh(
     device float*           part     [[buffer(3)]],
     constant Q35AttnParams& p        [[buffer(4)]], // .M = B, .pad = kv slot stride (halfs)
     constant uint&          nsplits  [[buffer(5)]],
-    constant uint4&         slot_ids [[buffer(6)]],
-    constant uint4&         positions [[buffer(7)]],
+    constant uint*          slot_ids [[buffer(6)]],  // per-row slot (b=0..7)
+    constant uint*          positions [[buffer(7)]], // per-row position (b=0..7)
     uint3 tgid [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]], uint sgid [[simdgroup_index_in_threadgroup]]
 ) {
