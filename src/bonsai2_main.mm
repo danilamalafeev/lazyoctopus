@@ -2922,19 +2922,21 @@ int main(int argc, char** argv) { @autoreleasepool {
             }
             return (margin >= thr) ? 2u : 1u;
         };
-        // Slot-count/layout unification:
-        //  * serve --slots N (Track1): N resident sequences, each with its own per-slot KV
-        //    buffers and GDN group [slot*n_gdn_group, ...); n_gdn_slots = per-slot group size.
-        //  * --batch-decode/--batch-spec (Track2): slot-major KV slice + global GDN pool
-        //    [0..n_resident) resident, [n_resident..n_gdn_slots) MTP rollback scratch.
+        // Slot-count/layout unification (W6-T4): ONE layout for both serve --slots N and
+        // the --batch-decode/--batch-spec CLI harness:
+        //  * FullAttn KV is slot-major per layer [n_resident_slots][max_seq+128][nkv][hd]
+        //    FP16; slot 0 starts at offset 0 (single-slot/snapshot addressing unchanged)
+        //    and resident slot s is addressed at byte offset s*kv_slice_bytes.
+        //  * GDN conv/SSM pool is global: resident slots [0..n_resident_slots), MTP
+        //    rollback scratch slots [n_resident_slots..n_gdn_slots) (max_k+1). Only the
+        //    single solo decoding stream runs Adaptive MTP, so the scratch slots are shared
+        //    and exported back to the resident slot when that stream joins a batched step.
         const uint32_t serve_n_slots = (serve_port > 0) ? uint32_t(std::max(1, slots_arg)) : 1u;
         const uint32_t batch_n_slots = (batch_decode && batch_slots > 1) ? uint32_t(batch_slots) : 1u;
         const uint32_t n_resident_slots = (serve_port > 0) ? std::max(serve_n_slots, batch_n_slots) : batch_n_slots;
-        const uint32_t n_gdn_slots = (serve_port > 0)
-            ? (mtp_path.empty() ? 1u : (max_k + 2u))
-            : (n_resident_slots + (mtp_path.empty() ? 0u : (max_k + 1u)));
-        const uint32_t gdn_pool_slots = (serve_port > 0) ? (n_gdn_slots * n_resident_slots) : n_gdn_slots;
-        // Multi-slot KV layout for batch path: [n_resident_slots][max_seq+128][nkv][hd] FP16.
+        const uint32_t n_gdn_slots = n_resident_slots + (mtp_path.empty() ? 0u : (max_k + 1u));
+        const uint32_t gdn_pool_slots = n_gdn_slots;
+        // Unified slot-major KV layout: [n_resident_slots][max_seq+128][nkv][hd] FP16.
         const uint32_t kv_slice_rows = max_seq + 128u;
         const uint32_t kv_slice_halfs = kv_slice_rows * hdr.nkv * hdr.hd;
         const std::size_t kv_slice_bytes = std::size_t(kv_slice_halfs) * 2u;
@@ -2964,7 +2966,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                 ly.o_signs = read_buf(dev, ifs, hdr.nh * hdr.hd * 2); ly.o_proj = read_q2(dev, ifs, b243_model);
                 // H3a: MPP attention reads full BK=64 K/V tiles (up to max_seq+63 rows) and needs
                 // unwritten V rows to be zero (0*NaN padding safety). +64 padding rows, V zeroed.
-                const std::size_t kv_bytes = (serve_port > 0) ? kv_slice_bytes : (kv_slice_bytes * std::size_t(n_resident_slots));
+                const std::size_t kv_bytes = kv_slice_bytes * std::size_t(n_resident_slots);
                 ly.k_cache = [dev newBufferWithLength:kv_bytes options:MTLResourceStorageModeShared];
                 ly.v_cache = [dev newBufferWithLength:kv_bytes options:MTLResourceStorageModeShared];
                 std::memset(ly.v_cache.contents, 0, kv_bytes);
@@ -3030,7 +3032,12 @@ int main(int argc, char** argv) { @autoreleasepool {
         const uint32_t lm_tgs = (V + 7u) / 8u;
         // W6-T2: batched decode M=B (up to 4) writes per-row lm_head partials; size the
         // argmax scratch for max(MTP verify rows, batched rows). Default path unchanged.
-        const uint32_t lm_mt_mult = (batch_decode || !batch_spec_path.empty())
+        // W6-T4: the multi-slot server also runs batched M=2..4 decode steps (hybrid
+        // scheduler), so size the lm_head argmax partial scratch for 4 rows in serve mode
+        // too (previously only --batch-decode/--batch-spec enabled it, which truncated
+        // B=4 rows when --mtp sized the scratch to max_k+1=3).
+        const bool mt_multi_rows = batch_decode || !batch_spec_path.empty() || serve_port > 0;
+        const uint32_t lm_mt_mult = mt_multi_rows
             ? std::max<uint32_t>(4u, mtp_path.empty() ? 1u : (max_k + 1u))
             : (mtp_path.empty() ? 1u : (max_k + 1u));
         id<MTLBuffer> tg_v = mk(std::size_t(lm_mt_mult) * lm_tgs * 4);
@@ -3163,13 +3170,14 @@ int main(int argc, char** argv) { @autoreleasepool {
                     // Scratch rollback slots live in [n_resident_slots, n_gdn_slots) so MTP
                     // snapshots never overwrite another resident sequence's state; classic
                     // single-slot (n_resident_slots=1) yields the identical 1,2,3 order.
-                    uint32_t k = 0;
-                    if (serve_port > 0) {
-                        for (uint32_t sl = gdn_slot_base; sl < gdn_slot_base + n_gdn_slots && k < 4u; ++sl) if (sl != ly.cur_slot) so[k++] = sl;
-                    } else {
-                        for (uint32_t sl = n_resident_slots; sl < n_gdn_slots && k < 4u; ++sl) if (sl != ly.cur_slot) so[k++] = sl;
-                        for (uint32_t sl = 0; sl < n_resident_slots && k < 4u; ++sl) if (sl != ly.cur_slot) so[k++] = sl;
-                    }
+                    // so[0] must stay the sequence's current slot: MTP snapshot m=0 writes
+                    // the state after token 0 back to the same slot. Remaining snapshot
+                    // targets so[1..3] come from the shared scratch slots [n_resident, n_gdn),
+                    // never another resident sequence's slot (W6-T4 fix: k=0 overwrote a
+                    // neighbouring resident slot when the solo stream rolled into scratch).
+                    uint32_t k = 1;
+                    for (uint32_t sl = n_resident_slots; sl < n_gdn_slots && k < 4u; ++sl) if (sl != ly.cur_slot) so[k++] = sl;
+                    for (uint32_t sl = 0; sl < n_resident_slots && k < 4u; ++sl) if (sl != ly.cur_slot) so[k++] = sl;
                     if (!saved_snaps) { std::memcpy(gdn_snap_slots, so, sizeof(so)); saved_snaps = true; }
                 }
                 uint32_t cp[4] = {Mm, conv_dim, snap_mode, ly.cur_slot};
@@ -3989,8 +3997,9 @@ int main(int argc, char** argv) { @autoreleasepool {
                             }
                             uint32_t so[4] = {ly.cur_slot, ly.cur_slot, ly.cur_slot, ly.cur_slot};
                             if (snap_mode != 0u) {
-                                uint32_t k = 0;
-                                for (uint32_t sl = gdn_slot_base; sl < gdn_slot_base + n_gdn_slots && k < 4u; ++sl) if (sl != ly.cur_slot) so[k++] = sl;
+                                uint32_t k = 1;
+                                for (uint32_t sl = n_resident_slots; sl < n_gdn_slots && k < 4u; ++sl) if (sl != ly.cur_slot) so[k++] = sl;
+                                for (uint32_t sl = 0; sl < n_resident_slots && k < 4u; ++sl) if (sl != ly.cur_slot) so[k++] = sl;
                                 if (!saved_snaps) { std::memcpy(gdn_snap_slots, so, sizeof(so)); saved_snaps = true; }
                             }
                             uint32_t cp[4] = {M_p, conv_dim, snap_mode, ly.cur_slot};
@@ -4099,8 +4108,9 @@ int main(int argc, char** argv) { @autoreleasepool {
                         }
                         uint32_t so[4] = {ly.cur_slot, ly.cur_slot, ly.cur_slot, ly.cur_slot};
                         if (snap_mode != 0u) {
-                            uint32_t k = 0;
-                            for (uint32_t sl = gdn_slot_base; sl < gdn_slot_base + n_gdn_slots && k < 4u; ++sl) if (sl != ly.cur_slot) so[k++] = sl;
+                            uint32_t k = 1;
+                            for (uint32_t sl = n_resident_slots; sl < n_gdn_slots && k < 4u; ++sl) if (sl != ly.cur_slot) so[k++] = sl;
+                            for (uint32_t sl = 0; sl < n_resident_slots && k < 4u; ++sl) if (sl != ly.cur_slot) so[k++] = sl;
                             if (!saved_snaps) { std::memcpy(gdn_snap_slots, so, sizeof(so)); saved_snaps = true; }
                         }
                         uint32_t cp[4] = {M_p, conv_dim, snap_mode, ly.cur_slot};
@@ -4735,6 +4745,10 @@ int main(int argc, char** argv) { @autoreleasepool {
             std::atomic<int> stat_active_slots{0};
             std::atomic<uint64_t> stat_pool_bytes{0};
             std::atomic<int> stat_pool_entries{0};
+            // W6-T4 hybrid scheduler counters (exposed in /health for observability).
+            std::atomic<uint64_t> stat_sched_batched_steps{0}, stat_sched_solo_steps{0};
+            std::atomic<uint64_t> stat_sched_batch_tokens{0}, stat_sched_prefill_quanta{0};
+            std::atomic<int> stat_sched_max_b{0};
             struct LayerSnap { id<MTLBuffer> k = nil, v = nil, conv = nil, ssm = nil; };
             std::vector<LayerSnap> snaps;
             if (!scheduler_mode) {
@@ -4887,6 +4901,11 @@ int main(int argc, char** argv) { @autoreleasepool {
                    << ",\"prefix_cache_misses\":" << misses
                    << ",\"prefix_cache_hit_rate\":" << rate
                    << ",\"prefix_cache_bytes\":" << stat_pool_bytes.load()
+                   << ",\"sched_batched_steps\":" << stat_sched_batched_steps.load()
+                   << ",\"sched_solo_steps\":" << stat_sched_solo_steps.load()
+                   << ",\"sched_batch_tokens\":" << stat_sched_batch_tokens.load()
+                   << ",\"sched_max_b\":" << stat_sched_max_b.load()
+                   << ",\"sched_prefill_quanta\":" << stat_sched_prefill_quanta.load()
                    << "}";
                 return hb.str();
             };
@@ -5938,6 +5957,10 @@ int main(int argc, char** argv) { @autoreleasepool {
                     bool stream = false;
                     bool include_usage = false;
                     std::vector<std::string> stop_strings;
+                    std::vector<std::string> text_stops;  // non-digit stop strings (tokenizer path)
+                    std::vector<JVal> tool_schema;        // active tools (owned copies of request objects)
+                    bool tools_prompt_enabled = false;
+                    bool tool_parse_enabled = false;
                 };
                 struct SchedJob {
                     std::shared_ptr<ServeConn> conn;
@@ -5974,6 +5997,15 @@ int main(int argc, char** argv) { @autoreleasepool {
                     uint32_t mtp_rounds = 0, mtp_accepted = 0, mtp_drafted = 0;
                     uint32_t drafts[3] = {0, 0, 0};
                     bool in_mtp_fallback = false;
+                    bool needs_rearm = false;  // base pipeline must be re-primed after a batched step
+                    // W6-T3 tools/stop output filter (mirrors legacy handle_http path).
+                    bool proc_active = false;
+                    ToolOutputProcessor proc;
+                    std::vector<const JVal*> tool_ptrs;
+                    std::string proc_content;
+                    std::vector<ToolCallOut> proc_calls;
+                    long long proc_token_id = -1;
+                    bool proc_token_id_sent = false;
                 };
                 struct PoolEntry {
                     uint32_t format = 0;
@@ -5993,8 +6025,10 @@ int main(int argc, char** argv) { @autoreleasepool {
                     bool busy = false;
                     std::shared_ptr<ServeConn> conn;
                     std::unique_ptr<SchedJob> job;
+                    // Absolute GDN pool slot holding this sequence's current conv/SSM state
+                    // (resident base = slot index s; may temporarily be an MTP scratch slot
+                    // in [n_resident_slots, n_gdn_slots) while this slot runs solo MTP).
                     uint32_t gdn_local = 0;
-                    std::vector<id<MTLBuffer>> k_cache, v_cache;
                     id<MTLBuffer> mtp_k = nil, mtp_v = nil, mtp_seed_hidden = nil;
                     uint32_t mtp_pos = 0, mtp_seed_token = 0;
                     float mtp_seed_margin = 0.0f;
@@ -6012,20 +6046,10 @@ int main(int argc, char** argv) { @autoreleasepool {
                 std::vector<SchedSlot> slots(n_slots);
                 for (uint32_t s = 0; s < n_slots; ++s) {
                     auto& sl = slots[s];
-                    sl.k_cache.assign(hdr.num_layers, nil);
-                    sl.v_cache.assign(hdr.num_layers, nil);
-                    for (uint32_t i = 0; i < hdr.num_layers; ++i) {
-                        if (layers[i].is_linear) continue;
-                        if (s == 0u) {
-                            sl.k_cache[i] = layers[i].k_cache;
-                            sl.v_cache[i] = layers[i].v_cache;
-                        } else {
-                            const std::size_t kv_bytes = std::size_t(max_seq + 128u) * hdr.nkv * hdr.hd * 2u;
-                            sl.k_cache[i] = mk(kv_bytes);
-                            sl.v_cache[i] = mk(kv_bytes);
-                            std::memset(sl.v_cache[i].contents, 0, kv_bytes);
-                        }
-                    }
+                    sl.gdn_local = s;  // unified global GDN layout: resident base = slot index
+                    // FullAttn KV lives in the unified slot-major layers[i].k_cache/v_cache
+                    // ([n_resident_slots][max_seq+128][nkv][hd]); bind_slot() addresses slot s
+                    // by byte offset (solo path) or b_slots (batched path) - no per-slot copies.
                     if (mtp.loaded) {
                         if (s == 0u) {
                             sl.mtp_k = mtp.k_cache;
@@ -6047,12 +6071,11 @@ int main(int argc, char** argv) { @autoreleasepool {
                 int active_count = 0;
 
                 int bound_slot = -1;
-                uint32_t bound_base = 0;
                 auto save_bound_scalars = [&]() {
                     if (bound_slot < 0) return;
                     auto& sl = slots[bound_slot];
                     if (!linear_layers.empty())
-                        sl.gdn_local = layers[linear_layers[0]].cur_slot - bound_base;
+                        sl.gdn_local = layers[linear_layers[0]].cur_slot;  // absolute pool slot
                     if (mtp.loaded) {
                         sl.mtp_pos = mtp.mtp_pos;
                         sl.mtp_seed_token = mtp.seed_token;
@@ -6064,15 +6087,15 @@ int main(int argc, char** argv) { @autoreleasepool {
                     if (bound_slot == s) return;
                     save_bound_scalars();
                     bound_slot = s;
-                    bound_base = uint32_t(s) * n_gdn_slots;
-                    gdn_slot_base = bound_base;
+                    gdn_slot_base = 0u;
                     auto& sl = slots[s];
+                    // Unified slot-major KV: solo paths (prefill/MTP/base decode) address
+                    // resident slot s through solo_slot*kv_slice_bytes (enc_q35_attn kv_off);
+                    // batched paths pass b_slots explicitly. GDN state pointer = absolute slot.
+                    solo_slot = uint32_t(s);
                     for (uint32_t i = 0; i < hdr.num_layers; ++i) {
                         if (layers[i].is_linear) {
-                            layers[i].cur_slot = bound_base + sl.gdn_local;
-                        } else {
-                            layers[i].k_cache = sl.k_cache[i];
-                            layers[i].v_cache = sl.v_cache[i];
+                            layers[i].cur_slot = sl.gdn_local;
                         }
                     }
                     if (mtp.loaded) {
@@ -6108,15 +6131,103 @@ int main(int argc, char** argv) { @autoreleasepool {
                         return text;
                     };
                     std::vector<uint32_t> prompt_ids;
+                    std::vector<JVal> active_tool_copies;
+                    bool tools_prompt_enabled = false;
+                    bool tool_parse_enabled = false;
                     const JVal* pids = root.get("prompt_ids");
                     if (pids && pids->type == JVal::ARR) {
                         prompt_ids = json_ids_array(*pids);
                     } else if (const JVal* msgs = root.get("messages"); msgs && msgs->type == JVal::ARR) {
+                        // --- W6-T3 tools / tool_choice validation + prompt selection (parity with
+                        // the legacy server path; long-lived schema copies stored in GenSpec) ---
+                        std::vector<const JVal*> active_tools;
+                        bool tools_is_array = true;
+                        if (const JVal* tv = root.get("tools"); tv && tv->type != JVal::NUL) {
+                            if (tv->type != JVal::ARR) { tools_is_array = false; }
+                            else {
+                                for (const auto& t : tv->arr) {
+                                    if (t.type != JVal::OBJ) { tools_is_array = false; break; }
+                                    active_tools.push_back(&t);
+                                }
+                            }
+                        }
+                        std::vector<const JVal*> request_tools = active_tools;
+                        active_tools.clear();
+                        enum { TC_AUTO, TC_NONE, TC_REQUIRED, TC_NAMED } tc_mode = TC_AUTO;
+                        std::string tc_name;
+                        if (const JVal* tc = root.get("tool_choice"); tc && tc->type != JVal::NUL) {
+                            if (tc->type == JVal::STR) {
+                                if (tc->str == "auto") tc_mode = TC_AUTO;
+                                else if (tc->str == "none") tc_mode = TC_NONE;
+                                else if (tc->str == "required") tc_mode = TC_REQUIRED;
+                                else throw std::runtime_error("invalid tool_choice: " + tc->str);
+                            } else if (tc->type == JVal::OBJ) {
+                                const JVal* fn = tc->get("function");
+                                const JVal* nm = (fn && fn->type == JVal::OBJ) ? fn->get("name") : tc->get("name");
+                                if ((fn && fn->type != JVal::OBJ) || !nm || nm->type != JVal::STR || nm->str.empty())
+                                    throw std::runtime_error("tool_choice function.name is required");
+                                tc_mode = TC_NAMED;
+                                tc_name = nm->str;
+                            } else {
+                                throw std::runtime_error("tool_choice must be 'auto'|'none'|'required' or a function object");
+                            }
+                        }
+                        auto tool_fn_name_of = [](const JVal* t) -> std::string {
+                            if (!t || t->type != JVal::OBJ) return std::string();
+                            const JVal* fn = t->get("function");
+                            if (!fn || fn->type != JVal::OBJ) return std::string();
+                            const JVal* nm = fn->get("name");
+                            return (nm && nm->type == JVal::STR) ? nm->str : std::string();
+                        };
+                        if (tc_mode == TC_NAMED) {
+                            for (const JVal* t : request_tools)
+                                if (tool_fn_name_of(t) == tc_name) active_tools.push_back(t);
+                            if (active_tools.empty())
+                                throw std::runtime_error("tool_choice function not found in tools: " + tc_name);
+                        } else if (tc_mode != TC_NONE) {
+                            active_tools = request_tools;
+                        }
+                        bool has_tool_messages = false;
+                        for (const auto& m : msgs->arr) {
+                            if (m.type != JVal::OBJ) continue;
+                            const JVal* r = m.get("role");
+                            if (r && r->type == JVal::STR && r->str == "tool") has_tool_messages = true;
+                            if (r && r->type == JVal::STR && r->str == "assistant") {
+                                const JVal* tcs = m.get("tool_calls");
+                                if (tcs && tcs->type == JVal::ARR && !tcs->arr.empty()) has_tool_messages = true;
+                            }
+                        }
+                        if (!tools_is_array) throw std::runtime_error("tools must be an array of function objects");
+                        tools_prompt_enabled = !active_tools.empty() && tc_mode != TC_NONE;
+                        tool_parse_enabled = tools_prompt_enabled;
+                        if (!tok.loaded && (tools_prompt_enabled || !request_tools.empty() || tc_mode == TC_NAMED ||
+                                            tc_mode == TC_REQUIRED || has_tool_messages)) {
+                            throw std::runtime_error("--tokenizer is required for tools/tool_choice/tool messages");
+                        }
                         if (tok.loaded) {
                             bool thinking = true;
                             if (const JVal* et = root.get("enable_thinking"); et && et->type == JVal::BOOL) thinking = et->b;
-                            else if (const JVal* ck = root.get("chat_template_kwargs"); ck && ck->type == JVal::OBJ) {
-                                if (const JVal* et = ck->get("enable_thinking"); et && et->type == JVal::BOOL) thinking = et->b;
+                            else if (const JVal* tmp = root.get("chat_template_kwargs"); tmp && tmp->type == JVal::OBJ) {
+                                if (const JVal* et = tmp->get("enable_thinking"); et && et->type == JVal::BOOL) thinking = et->b;
+                            }
+                            std::string reasoning_effort = "xhigh";
+                            if (const JVal* re = root.get("reasoning_effort"); re && re->type == JVal::STR)
+                                reasoning_effort = re->str;
+                            else if (const JVal* tmp = root.get("chat_template_kwargs"); tmp && tmp->type == JVal::OBJ) {
+                                if (const JVal* re = tmp->get("reasoning_effort"); re && re->type == JVal::STR)
+                                    reasoning_effort = re->str;
+                            }
+                            std::string reasoning_instructions;
+                            if (tools_prompt_enabled && thinking) {
+                                if (reasoning_effort == "xhigh")
+                                    reasoning_instructions =
+                                        "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.";
+                                else if (reasoning_effort == "low")
+                                    reasoning_instructions =
+                                        "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.";
+                                else if (reasoning_effort != "medium")
+                                    throw std::runtime_error("Unexpected reasoning effort " + reasoning_effort +
+                                                             ". Supported types are xhigh (default), medium, and low.");
                             }
                             auto role_of = [](const JVal& m) -> std::string {
                                 if (m.type != JVal::OBJ) return std::string();
@@ -6125,19 +6236,23 @@ int main(int argc, char** argv) { @autoreleasepool {
                             };
                             std::string chat;
                             const auto& arr = msgs->arr;
-                            for (std::size_t mi = 0; mi < arr.size(); ++mi) {
+                            auto append_msg = [&](std::size_t mi, bool tools_branch) {
                                 const JVal& m = arr[mi];
-                                if (m.type != JVal::OBJ) continue;
+                                if (m.type != JVal::OBJ) return;
                                 const std::string role = role_of(m);
                                 const std::string text = trim_ws_ascii(extract_content(m.get("content")));
                                 if (role == "system" || role == "user") {
+                                    if (role == "system" && tools_branch)
+                                        throw std::runtime_error("System message must be at the beginning.");
                                     chat += "<|im_start|>" + role + "\n" + text + "<|im_end|>\n";
                                 } else if (role == "assistant") {
                                     std::string reasoning;
                                     if (const JVal* rc = m.get("reasoning_content"); rc && rc->type == JVal::STR)
                                         reasoning = trim_ws_ascii(rc->str);
                                     chat += "<|im_start|>assistant\n<think>\n" + reasoning +
-                                            "\n</think>\n\n" + text + "<|im_end|>\n";
+                                            "\n</think>\n\n" + text;
+                                    chat += render_assistant_tool_calls(m.get("tool_calls"), !text.empty());
+                                    chat += "<|im_end|>\n";
                                 } else if (role == "tool") {
                                     const bool prev_tool = (mi > 0 && role_of(arr[mi - 1]) == "tool");
                                     const bool next_tool = (mi + 1 < arr.size() && role_of(arr[mi + 1]) == "tool");
@@ -6147,6 +6262,27 @@ int main(int argc, char** argv) { @autoreleasepool {
                                 } else {
                                     throw std::runtime_error("Unexpected message role: " + role);
                                 }
+                            };
+                            if (tools_prompt_enabled) {
+                                chat += "<|im_start|>system\n";
+                                if (!reasoning_instructions.empty()) chat += reasoning_instructions + "\n\n";
+                                chat += "# Tools\n\nYou have access to the following functions:\n\n<tools>";
+                                for (const JVal* t : active_tools) {
+                                    chat += "\n";
+                                    chat += py_tojson(*t, true, true);
+                                }
+                                chat += "\n</tools>";
+                                chat += kQwenToolsInstruction;
+                                std::size_t start = 0;
+                                if (!arr.empty() && arr[0].type == JVal::OBJ && role_of(arr[0]) == "system") {
+                                    const std::string sc = trim_ws_ascii(extract_content(arr[0].get("content")));
+                                    if (!sc.empty()) chat += "\n\n" + sc;
+                                    start = 1;
+                                }
+                                chat += "<|im_end|>\n";
+                                for (std::size_t mi = start; mi < arr.size(); ++mi) append_msg(mi, true);
+                            } else {
+                                for (std::size_t mi = 0; mi < arr.size(); ++mi) append_msg(mi, false);
                             }
                             chat += "<|im_start|>assistant\n";
                             chat += thinking ? "<think>\n" : "<think>\n\n</think>\n\n";
@@ -6161,6 +6297,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                                 for (unsigned char ch : text) prompt_ids.push_back(1000u + uint32_t(ch));
                             }
                         }
+                        for (const JVal* t : active_tools) active_tool_copies.push_back(*t);
                     } else if (const JVal* pr = root.get("prompt"); pr && pr->type == JVal::STR) {
                         if (tok.loaded) {
                             prompt_ids = tok.encode(pr->str);
@@ -6192,16 +6329,18 @@ int main(int argc, char** argv) { @autoreleasepool {
                         return false;
                     }
                     int max_tokens = max_new;
-                    if (const JVal* mt = root.get("max_tokens"); mt) {
+                    const JVal* mct = root.get("max_completion_tokens");
+                    if (const JVal* mt = mct ? mct : root.get("max_tokens"); mt) {
+                        const char* mt_name = mct ? "max_completion_tokens" : "max_tokens";
                         if (mt->type == JVal::NUM) {
                             if (!std::isfinite(mt->num)) {
-                                conn_send_json(conn, 400, json_error("non-finite max_tokens"));
+                                conn_send_json(conn, 400, json_error(std::string("non-finite ") + mt_name));
                                 return false;
                             }
                             const double clamped = std::clamp(std::floor(mt->num), 1.0, 1000000.0);
                             max_tokens = int(clamped);
                         } else if (mt->type != JVal::NUL) {
-                            conn_send_json(conn, 400, json_error("max_tokens must be a number"));
+                            conn_send_json(conn, 400, json_error(std::string(mt_name) + " must be a number"));
                             return false;
                         }
                     }
@@ -6238,6 +6377,13 @@ int main(int argc, char** argv) { @autoreleasepool {
                     spec.stream = stream;
                     spec.include_usage = include_usage;
                     spec.stop_strings = std::move(stop_strings);
+                    spec.text_stops.clear();
+                    if (tok.loaded)
+                        for (const auto& s : spec.stop_strings)
+                            if (!s.empty() && !is_ascii_digits(s)) spec.text_stops.push_back(s);
+                    spec.tool_schema = std::move(active_tool_copies);
+                    spec.tools_prompt_enabled = tools_prompt_enabled;
+                    spec.tool_parse_enabled = tool_parse_enabled;
                     return true;
                 };
                 auto stop_match_spec = [&](const GenSpec& spec, uint32_t tk) -> bool {
@@ -6262,8 +6408,36 @@ int main(int argc, char** argv) { @autoreleasepool {
                     return tk == hdr.eos_token_id || (tok.loaded && tok.im_end_id != 0u && tk == tok.im_end_id);
                 };
 
+                auto proc_make_chunk = [&](SchedJob& job, const std::string& delta_json) -> std::string {
+                    std::string tid;
+                    if (job.proc_token_id >= 0 && !job.proc_token_id_sent) {
+                        job.proc_token_id_sent = true;
+                        tid = ",\"token_id\":" + std::to_string(job.proc_token_id);
+                    }
+                    return "data: {\"id\":\"" + job.cmpl_id +
+                        "\",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(job.created) +
+                        ",\"model\":\"" + model_id +
+                        "\",\"choices\":[{\"index\":0,\"delta\":" + delta_json +
+                        ",\"finish_reason\":null}]" + tid + "}\n\n";
+                };
                 auto emit_token = [&](SchedJob& job, uint32_t tk) -> bool {
                     job.gen.push_back(tk);
+                    if (job.proc_active) {
+                        job.proc_token_id = static_cast<long long>(tk);
+                        job.proc_token_id_sent = false;
+                        std::string tb;
+                        tok.append_token_bytes(tk, tb);
+                        job.stream_pending += tb;
+                        const std::string ready = utf8_take_ready(job.stream_pending, false);
+                        if (!ready.empty()) job.proc.feed(ready, false);
+                        if (job.spec.stream && !job.proc_token_id_sent && !job.send_failed) {
+                            if (!conn_append(job.conn.get(), proc_make_chunk(job, "{\"content\":\"\"}"))) {
+                                job.send_failed = true;
+                                return false;
+                            }
+                        }
+                        return !job.proc.stop_hit && !job.send_failed;
+                    }
                     if (!job.spec.stream) return true;
                     std::string content_str;
                     if (tok.loaded) {
@@ -6311,8 +6485,18 @@ int main(int argc, char** argv) { @autoreleasepool {
                 auto finish_job = [&](SchedJob& job) {
                     if (job.logged) return;
                     job.logged = true;
+                    if (job.proc_active) {
+                        job.proc_token_id = -1;
+                        if (!job.spec.stream || !job.send_failed) {
+                            const std::string tailb = utf8_take_ready(job.stream_pending, true);
+                            if (!tailb.empty()) job.proc.feed(tailb, false);
+                            job.proc.finalize();
+                        }
+                    }
                     if (job.send_failed) job.finish_reason = "stop";
                     else if (!job.stopped && int(job.gen.size()) >= job.spec.max_tokens) job.finish_reason = "length";
+                    if (job.proc_active && !job.proc_calls.empty() && std::string(job.finish_reason) == "stop")
+                        job.finish_reason = "tool_calls";
                     const char* reason_str = job.finish_reason;
                     if (mtp.loaded && job.mtp_rounds > 0u) {
                         std::fprintf(stderr,
@@ -6328,7 +6512,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                                 if (!conn_append(job.conn.get(), s)) { job.send_failed = true; return false; }
                                 return true;
                             };
-                            if (tok.loaded && !job.stream_pending.empty()) {
+                            if (!job.proc_active && tok.loaded && !job.stream_pending.empty()) {
                                 const std::string tail = utf8_take_ready(job.stream_pending, true);
                                 if (!tail.empty()) {
                                     const std::string tev = "data: {\"id\":\"" + job.cmpl_id +
@@ -6350,25 +6534,44 @@ int main(int argc, char** argv) { @autoreleasepool {
                                     ",\"model\":\"" + model_id +
                                     "\",\"choices\":[],\"usage\":{\"prompt_tokens\":" + std::to_string(job.P) +
                                     ",\"completion_tokens\":" + std::to_string(job.gen.size()) +
-                                    ",\"total_tokens\":" + std::to_string(std::size_t(job.P) + job.gen.size()) + "}}\n\n";
+                                    ",\"total_tokens\":" + std::to_string(std::size_t(job.P) + job.gen.size()) +
+                                    ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(job.reuse_len) + "}}}\n\n";
                                 send_or_fail(usage);
                             }
                             send_or_fail("data: [DONE]\n\n");
                         }
                     } else {
                         std::ostringstream body;
+                        const bool have_tool_calls = job.proc_active && !job.proc_calls.empty();
                         body << "{\"id\":\"" << job.cmpl_id << "\",\"object\":\"chat.completion\",\"created\":"
                              << job.created << ",\"model\":\"" << model_id
-                             << "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"";
-                        if (tok.loaded) {
-                            body << json_escape(utf8_sanitize(tok.decode_ids(job.gen)));
+                             << "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":";
+                        if (job.proc_active) {
+                            if (have_tool_calls && job.proc_content.empty()) body << "null";
+                            else body << "\"" << json_escape(job.proc_content) << "\"";
+                        } else if (tok.loaded) {
+                            body << "\"" << json_escape(utf8_sanitize(tok.decode_ids(job.gen))) << "\"";
                         } else {
+                            body << "\"";
                             for (std::size_t i = 0; i < job.gen.size(); ++i) body << (i ? "," : "") << job.gen[i];
+                            body << "\"";
                         }
-                        body << "\"},\"finish_reason\":\"" << reason_str << "\"}],\"usage\":{\"prompt_tokens\":" << job.P
+                        if (have_tool_calls) {
+                            body << ",\"tool_calls\":[";
+                            for (std::size_t i = 0; i < job.proc_calls.size(); ++i) {
+                                if (i) body << ",";
+                                body << "{\"id\":\"call_" << job.cid << "_" << i
+                                     << "\",\"type\":\"function\",\"function\":{\"name\":\""
+                                     << json_escape(job.proc_calls[i].name) << "\",\"arguments\":\""
+                                     << json_escape(job.proc_calls[i].arguments) << "\"}}";
+                            }
+                            body << "]";
+                        }
+                        body << "},\"finish_reason\":\"" << reason_str << "\"}],\"usage\":{\"prompt_tokens\":" << job.P
                              << ",\"completion_tokens\":" << job.gen.size()
                              << ",\"total_tokens\":" << (job.P + job.gen.size())
-                             << "},\"prefix_reused\":" << (job.prefix_reused ? "true" : "false")
+                             << ",\"prompt_tokens_details\":{\"cached_tokens\":" << job.reuse_len << "}}"
+                             << ",\"prefix_reused\":" << (job.prefix_reused ? "true" : "false")
                              << ",\"token_ids\":[";
                         for (std::size_t i = 0; i < job.gen.size(); ++i) body << (i ? "," : "") << job.gen[i];
                         body << "]}";
@@ -6454,17 +6657,18 @@ int main(int argc, char** argv) { @autoreleasepool {
                     const std::size_t kv_layer = std::size_t(e.len) * kv_row;
                     const std::size_t mtp_kv_row_l = std::size_t(mtp.nkv) * mtp.hd * 2u;
                     const std::size_t mtp_bytes = (mtp.loaded && e.len >= 2u) ? std::size_t(e.len - 1u) * mtp_kv_row_l : 0u;
-                    const uint32_t dest_gdn = s * n_gdn_slots;
+                    const uint32_t dest_gdn = s;  // unified global GDN pool: resident slot s
+                    const NSUInteger kv_dst_off = NSUInteger(s) * kv_slice_bytes;
                     const auto t0 = std::chrono::steady_clock::now();
                     @autoreleasepool {
                         id<MTLCommandBuffer> cb = [q commandBuffer];
                         id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
                         for (std::size_t fi = 0; fi < full_layers.size(); ++fi) {
                             const uint32_t i = full_layers[fi];
-                            [be copyFromBuffer:e.kv_k sourceOffset:fi * kv_layer toBuffer:sl.k_cache[i]
-                                destinationOffset:0 size:kv_layer];
-                            [be copyFromBuffer:e.kv_v sourceOffset:fi * kv_layer toBuffer:sl.v_cache[i]
-                                destinationOffset:0 size:kv_layer];
+                            [be copyFromBuffer:e.kv_k sourceOffset:fi * kv_layer toBuffer:layers[i].k_cache
+                                destinationOffset:kv_dst_off size:kv_layer];
+                            [be copyFromBuffer:e.kv_v sourceOffset:fi * kv_layer toBuffer:layers[i].v_cache
+                                destinationOffset:kv_dst_off size:kv_layer];
                         }
                         for (std::size_t li = 0; li < linear_layers.size(); ++li) {
                             const uint32_t i = linear_layers[li];
@@ -6481,7 +6685,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                         [cb commit];
                         [cb waitUntilCompleted];
                     }
-                    sl.gdn_local = 0;
+                    sl.gdn_local = s;
                     if (mtp.loaded) {
                         sl.mtp_pos = (e.len >= 1u) ? (e.len - 1u) : 0u;
                         sl.mtp_seed_token = 0;
@@ -6493,8 +6697,8 @@ int main(int argc, char** argv) { @autoreleasepool {
                 auto reset_slot_state = [&](uint32_t s) {
                     if (bound_slot == int(s)) { save_bound_scalars(); bound_slot = -1; }
                     auto& sl = slots[s];
-                    sl.gdn_local = 0;
-                    const uint32_t abs = s * n_gdn_slots;
+                    sl.gdn_local = s;
+                    const uint32_t abs = s;
                     for (uint32_t i = 0; i < hdr.num_layers; ++i) {
                         auto& ly = layers[i];
                         if (!ly.is_linear) continue;
@@ -6525,8 +6729,8 @@ int main(int argc, char** argv) { @autoreleasepool {
                     }
                     uint32_t gdn_cur = slots[s].gdn_local;
                     if (bound_slot == int(s) && !linear_layers.empty())
-                        gdn_cur = layers[linear_layers[0]].cur_slot - s * n_gdn_slots;
-                    const uint32_t abs = s * n_gdn_slots + gdn_cur;
+                        gdn_cur = layers[linear_layers[0]].cur_slot;
+                    const uint32_t abs = gdn_cur;
                     const uint32_t len = uint32_t(pids.size());
                     const std::size_t kv_row = std::size_t(hdr.nkv) * hdr.hd * 2u;
                     const std::size_t kv_layer = std::size_t(len) * kv_row;
@@ -6561,11 +6765,12 @@ int main(int argc, char** argv) { @autoreleasepool {
                     @autoreleasepool {
                         id<MTLCommandBuffer> cb = [q commandBuffer];
                         id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+                        const NSUInteger kv_src_off = NSUInteger(s) * kv_slice_bytes;
                         for (std::size_t fi = 0; fi < full_layers.size(); ++fi) {
                             const uint32_t i = full_layers[fi];
-                            [be copyFromBuffer:slots[s].k_cache[i] sourceOffset:0 toBuffer:e->kv_k
+                            [be copyFromBuffer:layers[i].k_cache sourceOffset:kv_src_off toBuffer:e->kv_k
                                 destinationOffset:fi * kv_layer size:kv_layer];
-                            [be copyFromBuffer:slots[s].v_cache[i] sourceOffset:0 toBuffer:e->kv_v
+                            [be copyFromBuffer:layers[i].v_cache sourceOffset:kv_src_off toBuffer:e->kv_v
                                 destinationOffset:fi * kv_layer size:kv_layer];
                         }
                         for (std::size_t li = 0; li < linear_layers.size(); ++li) {
@@ -6620,6 +6825,31 @@ int main(int argc, char** argv) { @autoreleasepool {
                     send_stream_head_job(job);
                     if (prefill_stop) job.stopped = true;
                     else if (!emit_token(job, job.cur)) job.stopped = true;
+                };
+                auto arm_base_pipeline = [&](SchedJob& job) {
+                    const GenSpec& sp = job.spec;
+                    job.dec_ring = nil;
+                    job.dec_rp = nullptr;
+                    job.inflight.clear();
+                    job.head = 0;
+                    job.issued = 0;
+                    job.dec_cap = 0;
+                    if (job.stopped || job.send_failed) return;
+                    if (sp.max_tokens > int(job.gen.size()) && job.pos < max_seq) {
+                        job.dec_cap = std::min(sp.max_tokens - int(job.gen.size()), int(max_seq - job.pos));
+                    }
+                    if (job.dec_cap <= 0) return;
+                    job.dec_ring = mk(std::max<std::size_t>(16, std::size_t(job.dec_cap) + 8) * 4);
+                    job.dec_rp = static_cast<uint32_t*>(job.dec_ring.contents);
+                    job.dec_rp[0] = job.gen.back();
+                    job.inflight.reserve(std::size_t(serve_async_depth) + 2);
+                    while (job.issued < job.dec_cap && job.issued < serve_async_depth) {
+                        id<MTLCommandBuffer> cb = enqueue_decode_m1(job.pos, job.dec_ring, NSUInteger(job.issued) * 4,
+                                                                    job.dec_ring, NSUInteger(job.issued + 1) * 4);
+                        job.inflight.push_back({cb, job.issued + 1});
+                        ++job.issued;
+                        ++job.pos;
+                    }
                 };
                 auto step_base = [&](SchedJob& job) -> bool {
                     auto join_rest = [&]() {
@@ -6758,6 +6988,56 @@ int main(int argc, char** argv) { @autoreleasepool {
                     slots[s].job = std::move(job_ptr);
                     ++active_count;
                     stat_active_slots.store(active_count);
+                    // W6-T3 tools / textual-stop output filter setup (same processor as the
+                    // legacy server path; schema pointers target GenSpec's owned copies).
+                    job.proc_active = tok.loaded && (job.spec.tool_parse_enabled || !job.spec.text_stops.empty());
+                    if (job.proc_active) {
+                        job.tool_ptrs.clear();
+                        for (const auto& t : job.spec.tool_schema) job.tool_ptrs.push_back(&t);
+                        job.proc.tools_enabled = job.spec.tool_parse_enabled;
+                        job.proc.tools_schema = job.spec.tool_parse_enabled ? &job.tool_ptrs : nullptr;
+                        job.proc.text_stops = job.spec.text_stops;
+                        job.proc.on_content = [&job, &proc_make_chunk](const std::string& piece) {
+                            if (piece.empty()) return;
+                            if (!job.spec.stream) { job.proc_content += piece; return; }
+                            if (job.send_failed) return;
+                            if (!conn_append(job.conn.get(), proc_make_chunk(job, "{\"content\":\"" + json_escape(piece) + "\"}")))
+                                job.send_failed = true;
+                        };
+                        job.proc.on_tool_call = [&job, &proc_make_chunk](const ToolCallOut& call) {
+                            job.proc_calls.push_back(call);
+                            if (!job.spec.stream || job.send_failed) return;
+                            const int idx = int(job.proc_calls.size()) - 1;
+                            const std::string call_id = "call_" + std::to_string(job.cid) + "_" + std::to_string(idx);
+                            const std::string& args = call.arguments;
+                            std::size_t off = 0;
+                            bool first = true;
+                            while (first || off < args.size()) {
+                                std::size_t cut = std::min(args.size(), off + 48u);
+                                if (cut < args.size()) {
+                                    while (cut > off && (static_cast<unsigned char>(args[cut]) & 0xC0u) == 0x80u) --cut;
+                                    if (cut == off) cut = std::min(args.size(), off + 48u);
+                                }
+                                const std::string frag = args.substr(off, cut - off);
+                                std::string delta;
+                                if (first) {
+                                    delta = "{\"tool_calls\":[{\"index\":" + std::to_string(idx) + ",\"id\":\"" +
+                                            call_id + "\",\"type\":\"function\",\"function\":{\"name\":\"" +
+                                            json_escape(call.name) + "\",\"arguments\":\"" + json_escape(frag) + "\"}}]}";
+                                    first = false;
+                                } else {
+                                    delta = "{\"tool_calls\":[{\"index\":" + std::to_string(idx) +
+                                            ",\"function\":{\"arguments\":\"" + json_escape(frag) + "\"}}]}";
+                                }
+                                if (!conn_append(job.conn.get(), proc_make_chunk(job, delta))) {
+                                    job.send_failed = true;
+                                    break;
+                                }
+                                off = cut;
+                                if (args.empty()) break;
+                            }
+                        };
+                    }
                     const auto& pids = job.spec.prompt_ids;
                     const uint32_t P = job.spec.P;
                     job.P = P;
@@ -6899,11 +7179,179 @@ int main(int argc, char** argv) { @autoreleasepool {
                         return false;
                     }
                     if (mtp.loaded) return step_mtp(job);
+                    if (job.needs_rearm) { job.needs_rearm = false; arm_base_pipeline(job); }
                     return step_base(job);
+                };
+
+                // -------------------------------------------------------------
+                // W6-T4: hybrid scheduler for the multi-slot server.
+                //   * 1 active decoding slot -> existing solo quantum via
+                //     step_slot() (base M=1 pipeline or Adaptive MTP round).
+                //   * 2..4 active decoding slots -> one batched M=B target
+                //     forward (Track2 run_batched_raw graph): each row is an
+                //     independent sequence with own slot KV slice, pos, GDN
+                //     conv/SSM state; one token emitted per slot per step.
+                //   * Prefill slices are interleaved with decode quanta so the
+                //     joining slot's chunks never stall active SSE streams.
+                //   * On solo->batch transitions an MTP track's GDN state is
+                //     exported from its scratch slot back to its resident slot;
+                //     its MTP head state is invalidated and it continues on the
+                //     exact base M=1 greedy path after returning to solo (exact
+                //     target tokens are unaffected).
+                // -------------------------------------------------------------
+                auto finish_slot = [&](uint32_t s) {
+                    if (!slots[s].busy) return;
+                    if (slots[s].job) finish_job(*slots[s].job);
+                    conn_finish(slots[s].conn.get());
+                    slots[s].busy = false;
+                    slots[s].conn.reset();
+                    slots[s].job.reset();
+                    --active_count;
+                    stat_active_slots.store(active_count);
+                };
+                auto export_slot_gdn_to_base = [&](uint32_t s) {
+                    const uint32_t cur = (bound_slot == int(s) && !linear_layers.empty())
+                        ? layers[linear_layers[0]].cur_slot : slots[s].gdn_local;
+                    if (cur == s) {
+                        slots[s].gdn_local = s;
+                        if (bound_slot == int(s))
+                            for (uint32_t i : linear_layers) layers[i].cur_slot = s;
+                        return;
+                    }
+                    for (uint32_t i : linear_layers) {
+                        auto& ly = layers[i];
+                        std::memcpy(static_cast<char*>(ly.conv_pool.contents) + std::size_t(s) * conv_slot_bytes,
+                                    static_cast<const char*>(ly.conv_pool.contents) + std::size_t(cur) * conv_slot_bytes,
+                                    conv_slot_bytes);
+                        std::memcpy(static_cast<char*>(ly.ssm_pool.contents) + std::size_t(s) * ssm_slot_bytes,
+                                    static_cast<const char*>(ly.ssm_pool.contents) + std::size_t(cur) * ssm_slot_bytes,
+                                    ssm_slot_bytes);
+                        if (bound_slot == int(s)) ly.cur_slot = s;
+                    }
+                    slots[s].gdn_local = s;
+                };
+                auto drain_base_pipeline = [&](uint32_t s) {
+                    SchedJob& job = *slots[s].job;
+                    if (job.dec_ring == nil) return;
+                    if (job.conn->cancel.load()) {
+                        for (; job.head < job.inflight.size(); ++job.head)
+                            [job.inflight[job.head].cb waitUntilCompleted];
+                        job.head = job.issued;
+                        job.send_failed = true;
+                        job.stopped = true;
+                        return;
+                    }
+                    for (; job.head < job.inflight.size(); ++job.head) {
+                        const SchedJob::SchedInflight d = job.inflight[job.head];
+                        [d.cb waitUntilCompleted];
+                        if (job.stopped || job.send_failed) continue;
+                        if (int(job.gen.size()) >= job.spec.max_tokens) continue;
+                        const uint32_t tk = job.dec_rp[d.step];
+                        if (stop_match_spec(job.spec, tk) || is_stop_eos_l(tk)) { job.stopped = true; continue; }
+                        if (!emit_token(job, tk)) { job.stopped = true; continue; }
+                    }
+                    job.head = job.issued;
+                };
+                auto run_batched_server = [&](const std::vector<uint32_t>& sids,
+                                              std::vector<uint32_t>& outs, double& ms) {
+                    const uint32_t B = uint32_t(sids.size());
+                    uint32_t slids[4] = {0, 0, 0, 0}, poss[4] = {0, 0, 0, 0}, intoks[4] = {0, 0, 0, 0};
+                    for (uint32_t k = 0; k < B; ++k) {
+                        SchedJob& job = *slots[sids[k]].job;
+                        intoks[k] = job.gen.back();
+                        slids[k] = sids[k];
+                        poss[k] = job.pos;
+                    }
+                    uint32_t* tb = static_cast<uint32_t*>(tok_buf.contents);
+                    for (uint32_t k = 0; k < B; ++k) tb[k] = intoks[k];
+                    outs.assign(B, 0u);
+                    @autoreleasepool {
+                        id<MTLCommandBuffer> cb = [q commandBuffer];
+                        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+                        enc_embed(e, tok_buf, 0, B);
+                        enc_fwht(e, ps, x_buf, emb_signs, x_buf, gs_buf, B, D, hdr.had_block, 1u);
+                        enc_layers(e, B, 0u, 0, 0u, slids, poss, 0);
+                        enc_norm(e, ps, x_buf, proj_out, final_norm, norm_buf, B, D, hdr.eps);
+                        enc_fwht(e, ps, norm_buf, lm_signs, rot_buf, gs_buf, B, D, hdr.had_block, 0u);
+                        enc_lm_arg_mt(e, B);
+                        [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                        ms = ([cb GPUEndTime] - [cb GPUStartTime]) * 1e3;
+                        const uint32_t* ot = static_cast<const uint32_t*>(out_tok.contents);
+                        for (uint32_t k = 0; k < B; ++k) outs[k] = ot[k];
+                    }
+                };
+                auto run_batch_quantum = [&](std::vector<uint32_t> cand) -> bool {
+                    std::vector<uint32_t> ready;
+                    for (uint32_t s : cand) {
+                        if (!slots[s].busy || !slots[s].job) continue;
+                        SchedJob& job = *slots[s].job;
+                        if (job.conn->cancel.load()) {
+                            job.send_failed = true; job.stopped = true;
+                            finish_slot(s);
+                            continue;
+                        }
+                        if (job.stopped || job.send_failed) { finish_slot(s); continue; }
+                        if (!job.pf_done || !job.post_done) continue;
+                        // Base-decoding jobs may have pipelined M=1 CBs ahead of the host
+                        // emit frontier: join + consume them so the job is consistent at
+                        // gen.back()/pos before the batched step.
+                        if (!mtp.loaded || job.in_mtp_fallback) {
+                            if (!job.inflight.empty()) {
+                                drain_base_pipeline(s);
+                                if (job.stopped || job.send_failed || int(job.gen.size()) >= job.spec.max_tokens ||
+                                    int(job.head) >= job.dec_cap) {
+                                    finish_job(job);
+                                    finish_slot(s);
+                                    continue;
+                                }
+                            }
+                        }
+                        export_slot_gdn_to_base(s);
+                        ready.push_back(s);
+                        if (ready.size() >= 4u) break;
+                    }
+                    if (ready.empty()) return false;
+                    if (ready.size() == 1u) {
+                        const uint32_t s = ready[0];
+                        const bool done = step_slot(s);
+                        if (done) finish_slot(s);
+                        stat_sched_solo_steps.fetch_add(1);
+                        return true;
+                    }
+                    // MTP head state belongs to the solo stream only; invalidate the
+                    // affected jobs so any later solo quantum uses exact base M=1 decode.
+                    if (mtp.loaded)
+                        for (uint32_t s : ready) (*slots[s].job).in_mtp_fallback = true;
+                    std::vector<uint32_t> toks;
+                    double ms = 0.0;
+                    run_batched_server(ready, toks, ms);
+                    stat_sched_batched_steps.fetch_add(1);
+                    stat_sched_batch_tokens.fetch_add(ready.size());
+                    {
+                        int prev = stat_sched_max_b.load();
+                        while (int(ready.size()) > prev &&
+                               !stat_sched_max_b.compare_exchange_weak(prev, int(ready.size()))) {}
+                    }
+                    for (std::size_t k = 0; k < ready.size(); ++k) {
+                        const uint32_t s = ready[k];
+                        SchedJob& job = *slots[s].job;
+                        const uint32_t tk = toks[k];
+                        ++job.pos;
+                        if (!mtp.loaded) job.needs_rearm = true;  // solo continuation re-primes M=1 pipeline
+                        bool cont = true;
+                        if (stop_match_spec(job.spec, tk) || is_stop_eos_l(tk)) { job.stopped = true; cont = false; }
+                        else if (!emit_token(job, tk)) { job.stopped = true; cont = false; }
+                        if (!cont || int(job.gen.size()) >= job.spec.max_tokens || job.pos >= max_seq) {
+                            finish_job(job);
+                            finish_slot(s);
+                        }
+                    }
+                    return true;
                 };
 
                 std::deque<std::unique_ptr<SchedJob>> queued_jobs;
                 uint32_t rr = 0;
+                bool last_was_prefill = false;
                 for (;;) {
                     std::vector<std::pair<std::shared_ptr<ServeConn>, HttpRequest>> batch;
                     {
@@ -6997,32 +7445,52 @@ int main(int argc, char** argv) { @autoreleasepool {
                         if (job->conn->cancel.load()) { conn_finish(job->conn.get()); continue; }
                         assign_job(uint32_t(free_s), std::move(job));
                     }
-                    // Run exactly ONE slot quantum per outer iteration, then loop back to drain
+                    // Run exactly ONE quantum per outer iteration, then loop back to drain
                     // pending I/O (control endpoints stay responsive between quanta).
-                    //
-                    // W6 -> Track-2 batched-decode hook: step_slot() currently executes a single
-                    // slot's quantum (base decode = one M=1 enqueue_decode_m1 token with async
-                    // depth, MTP = one verify/draft/catch-up round, prefill = one <=256-token
-                    // slice). Per-slot state is addressable via bind_slot()/save_bound_scalars()
-                    // (per-slot FullAttn KV buffers, GDN slot-group base = s*n_gdn_slots, MTP
-                    // KV/seed/pos scalars). A batched scheduler can collect the busy slots in
-                    // BASE_DECODE here and issue one B=2..4 target forward instead of one
-                    // step_slot per slot, keeping this same I/O/control loop and slot binding.
+                    // Hybrid W6-T4 scheduler: gather decoding slots (prefill finished) in
+                    // round-robin order; 1 decoder -> solo step_slot; 2..4+ decoders -> one
+                    // batched M=B weight pass. Joining prefills (<=256-token slices) alternate
+                    // with decode quanta so active SSE streams keep flowing.
                     if (active_count > 0) {
+                        std::vector<uint32_t> dec, pf;
                         for (uint32_t k = 0; k < n_slots; ++k) {
                             const uint32_t s = (rr + k) % n_slots;
-                            if (!slots[s].busy) continue;
+                            if (!slots[s].busy || !slots[s].job) continue;
+                            const SchedJob& job = *slots[s].job;
+                            if (job.pf_done && job.post_done) dec.push_back(s);
+                            else pf.push_back(s);
+                        }
+                        static const bool sched_dbg = (std::getenv("BONSAI2_SCHED_DEBUG") != nullptr);
+                        if (sched_dbg) {
+                            std::fprintf(stderr, "[sched] dec=%zu pf=%zu lastpf=%d", dec.size(), pf.size(), int(last_was_prefill));
+                            for (uint32_t s : dec) std::fprintf(stderr, " d%u(gen=%zu,pos=%u,fb=%d)", s,
+                                slots[s].job->gen.size(), slots[s].job->pos, int(slots[s].job->in_mtp_fallback));
+                            std::fprintf(stderr, "\n");
+                        }
+                        bool do_prefill = false;
+                        if (pf.empty()) do_prefill = false;
+                        else if (dec.empty()) do_prefill = true;
+                        else do_prefill = !last_was_prefill;  // interleave prefill chunk / decode step
+                        if (do_prefill) {
+                            const uint32_t s = pf[0];
                             const bool done = step_slot(s);
-                            if (done) {
-                                conn_finish(slots[s].conn.get());
-                                slots[s].busy = false;
-                                slots[s].conn.reset();
-                                slots[s].job.reset();
-                                --active_count;
-                                stat_active_slots.store(active_count);
-                            }
+                            if (done) finish_slot(s);
+                            stat_sched_prefill_quanta.fetch_add(1);
+                            last_was_prefill = true;
                             rr = (s + 1u) % n_slots;
-                            break;
+                        } else if (!dec.empty()) {
+                            if (dec.size() >= 2u) {
+                                run_batch_quantum(dec);
+                                const uint32_t last = dec[std::min<size_t>(dec.size(), 4u) - 1u];
+                                rr = (last + 1u) % n_slots;
+                            } else {
+                                const uint32_t s = dec[0];
+                                const bool done = step_slot(s);
+                                if (done) finish_slot(s);
+                                stat_sched_solo_steps.fetch_add(1);
+                                rr = (s + 1u) % n_slots;
+                            }
+                            last_was_prefill = false;
                         }
                     }
                 }
