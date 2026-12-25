@@ -520,13 +520,40 @@ static void enc_slab_gemm_path(id<MTLComputeCommandEncoder> e, const Q35Psos& ps
     }
 }
 
+// W7-T2: exact per-row block partition for M=1..8 batched decode/verify. Each block of
+// 1..4 rows reuses an existing exact row-block kernel (bit-identical per-row arithmetic
+// to the M=1 decode kernels); the partition minimizes measured block cost
+// (M=5: 3+2, M=6: 3+3, M=7: 4+3, M=8: 4+4).
+static inline uint32_t q35_block_schedule(uint32_t M, uint32_t* bs) {
+    if (M <= 4u) { bs[0] = (M == 0u) ? 1u : M; return 1u; }
+    if (M == 5u) { bs[0] = 3u; bs[1] = 2u; return 2u; }
+    if (M == 6u) { bs[0] = 3u; bs[1] = 3u; return 2u; }
+    if (M == 7u) { bs[0] = 4u; bs[1] = 3u; return 2u; }
+    bs[0] = 4u; bs[1] = 4u; return 2u;  // M=8
+}
+
 static void enc_q2(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MTLBuffer> x, id<MTLBuffer> gs,
                    id<MTLBuffer> xq, id<MTLBuffer> sx, const Q2Proj& pr, id<MTLBuffer> y, uint32_t M,
-                   bool prefill_fp16 = false) {
+                   bool prefill_fp16 = false, bool exact_rows = false, uint32_t row0 = 0) {
     const uint32_t ng = pr.K >> 7;
+    // Block list: exact batched decode uses the cost-optimal schedule; other M<8 uses the
+    // classic 4+remainder decomposition. Each block writes rows [m0, m0+bs) of Y from rows
+    // [m0, m0+bs) of X/GS (m0 = row0 + cumulative block offset).
+    uint32_t bs_list[4]; uint32_t nb = 0u;
+    if (exact_rows || M < 8u) {
+        if (exact_rows) {
+            nb = q35_block_schedule(M, bs_list);
+        } else {
+            const uint32_t f4 = M >> 2;
+            for (uint32_t i = 0u; i < f4; ++i) bs_list[nb++] = 4u;
+            if ((M & 3u) != 0u) bs_list[nb++] = M & 3u;
+        }
+    }
     if (pr.b243) {
         // Base-243 opt-in layout. M>=8 prefill: W8A8 int8 OTF MPP (bit-exact B_tg bytes).
-        if (M >= 8u) {
+        // exact_rows (batched multi-slot decode, W7-T2): force the exact row-block path
+        // (row arithmetic identical to M=1 decode) even at M=8.
+        if (M >= 8u && !exact_rows) {
             if (!prefill_fp16 && ps.q2_int8_mpp != nil && ps.q2_b243_int8_mpp != nil &&
                 ps.q2_quant != nil && (ng & 1u) == 0u && pr.sma != nil) {
                 uint32_t qp[4] = {M, pr.K, ng, 0u};
@@ -550,11 +577,11 @@ static void enc_q2(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MTLBuff
             }
             throw std::runtime_error("BQ350002 Base-243: prefill M>=8 requires W8A8 int8 MPP path (--prefill-fp16 unsupported)");
         }
-        // M=1..7 decode/verify: m4 blocks + m1/m2/m3 remainder (same arithmetic order as v1).
-        const uint32_t full4 = M >> 2;
-        if (full4 > 0u) {
-            for (uint32_t mb = 0u; mb < full4; ++mb) {
-                const uint32_t m0 = mb * 4u;
+        uint32_t done = 0u;
+        for (uint32_t bi = 0u; bi < nb; ++bi) {
+            const uint32_t bs = bs_list[bi];
+            const uint32_t m0 = row0 + done;
+            if (bs == 4u) {
                 Q35LinearParams lp{4u, pr.N, pr.K, ng};
                 [e setComputePipelineState:ps.q2_b243_m4];
                 [e setBuffer:x offset:NSUInteger(m0) * pr.K * 2 atIndex:0];
@@ -565,31 +592,29 @@ static void enc_q2(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MTLBuff
                 [e setBytes:&lp length:sizeof(lp) atIndex:6];
                 [e setBuffer:g_b243_lut offset:0 atIndex:7];
                 [e dispatchThreadgroups:MTLSizeMake((pr.N + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            } else {
+                uint32_t n_tg = (pr.N + 7u) / 8u;
+                Q35LinearParams lp{bs, pr.N, pr.K, ng};
+                id<MTLComputePipelineState> p = (bs == 1u) ? ps.q2_b243_m1 : (bs == 2u) ? ps.q2_b243_m2 : ps.q2_b243_m3;
+                if (b243_r2_enabled() && (bs == 3u || (bs == 2u && pr.N >= 20000u))) {
+                    id<MTLComputePipelineState> rp = (bs == 2u) ? ps.q2_b243_m2_r2 : ps.q2_b243_m3_r2;
+                    if (rp != nil) { p = rp; n_tg = (pr.N + 15u) / 16u; }
+                }
+                [e setComputePipelineState:p];
+                [e setBuffer:x offset:NSUInteger(m0) * pr.K * 2 atIndex:0];
+                [e setBuffer:pr.wa offset:0 atIndex:1]; [e setBuffer:pr.wb offset:0 atIndex:2];
+                [e setBuffer:pr.s offset:0 atIndex:3];
+                [e setBuffer:y offset:NSUInteger(m0) * pr.N * 2 atIndex:4];
+                [e setBuffer:gs offset:NSUInteger(m0) * ng * 4 atIndex:5];
+                [e setBytes:&lp length:sizeof(lp) atIndex:6];
+                [e setBuffer:g_b243_lut offset:0 atIndex:7];
+                [e dispatchThreadgroups:MTLSizeMake(n_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
             }
-        }
-        const uint32_t rem = M & 3u;
-        if (rem > 0u) {
-            const uint32_t done = full4 * 4u;
-            uint32_t n_tg = (pr.N + 7u) / 8u;
-            Q35LinearParams lp{rem, pr.N, pr.K, ng};
-            id<MTLComputePipelineState> p = (rem == 1u) ? ps.q2_b243_m1 : (rem == 2u) ? ps.q2_b243_m2 : ps.q2_b243_m3;
-            if (b243_r2_enabled() && (rem == 3u || (rem == 2u && pr.N >= 20000u))) {
-                id<MTLComputePipelineState> rp = (rem == 2u) ? ps.q2_b243_m2_r2 : ps.q2_b243_m3_r2;
-                if (rp != nil) { p = rp; n_tg = (pr.N + 15u) / 16u; }
-            }
-            [e setComputePipelineState:p];
-            [e setBuffer:x offset:NSUInteger(done) * pr.K * 2 atIndex:0];
-            [e setBuffer:pr.wa offset:0 atIndex:1]; [e setBuffer:pr.wb offset:0 atIndex:2];
-            [e setBuffer:pr.s offset:0 atIndex:3];
-            [e setBuffer:y offset:NSUInteger(done) * pr.N * 2 atIndex:4];
-            [e setBuffer:gs offset:NSUInteger(done) * ng * 4 atIndex:5];
-            [e setBytes:&lp length:sizeof(lp) atIndex:6];
-            [e setBuffer:g_b243_lut offset:0 atIndex:7];
-            [e dispatchThreadgroups:MTLSizeMake(n_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            done += bs;
         }
         return;
     }
-    if (M >= 8u && ps.q2_mpp32 != nil) {
+    if (M >= 8u && ps.q2_mpp32 != nil && !exact_rows) {
         if (!prefill_fp16 && ps.q2_int8_mpp != nil && ps.q2_quant != nil && (ng & 1u) == 0u && pr.sma != nil) {
             uint32_t qp[4] = {M, pr.K, ng, 0u};
             [e setComputePipelineState:ps.q2_quant];
@@ -641,32 +666,29 @@ static void enc_q2(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MTLBuff
     // H4: M=4 blocks use the X-sharing row-tile GEMV (R=32 rows/TG, 8 lanes/row, X K-tile
     // staged in threadgroup memory); M=1..3 keep the original low-overhead scalar kernels.
     const uint32_t R = 32u;
-    const uint32_t full4 = M >> 2;
-    if (full4 > 0u) {
-        const uint32_t n_tg_xs = (pr.N + R - 1u) / R;
-        for (uint32_t mb = 0u; mb < full4; ++mb) {
-            const uint32_t m0 = mb * 4u;
+    uint32_t done = 0u;
+    for (uint32_t bi = 0u; bi < nb; ++bi) {
+        const uint32_t bs = bs_list[bi];
+        const uint32_t m0 = row0 + done;
+        if (bs == 4u) {
             Q35LinearParams lp{4u, pr.N, pr.K, ng};
             [e setComputePipelineState:ps.q2_xs4];
             [e setBuffer:x offset:NSUInteger(m0) * pr.K * 2 atIndex:0]; [e setBuffer:pr.w offset:0 atIndex:1];
             [e setBuffer:pr.s offset:0 atIndex:2];
             [e setBuffer:y offset:NSUInteger(m0) * pr.N * 2 atIndex:3];
             [e setBuffer:gs offset:NSUInteger(m0) * ng * 4 atIndex:4]; [e setBytes:&lp length:sizeof(lp) atIndex:5];
-            [e dispatchThreadgroups:MTLSizeMake(n_tg_xs, 1, 1) threadsPerThreadgroup:MTLSizeMake(R * 8u, 1, 1)];
+            [e dispatchThreadgroups:MTLSizeMake((pr.N + R - 1u) / R, 1, 1) threadsPerThreadgroup:MTLSizeMake(R * 8u, 1, 1)];
+        } else {
+            Q35LinearParams lp{bs, pr.N, pr.K, ng};
+            id<MTLComputePipelineState> p = (bs == 1u) ? ps.q2_m1 : (bs == 2u) ? ps.q2_m2 : ps.q2_m3;
+            [e setComputePipelineState:p];
+            [e setBuffer:x offset:NSUInteger(m0) * pr.K * 2 atIndex:0]; [e setBuffer:pr.w offset:0 atIndex:1];
+            [e setBuffer:pr.s offset:0 atIndex:2];
+            [e setBuffer:y offset:NSUInteger(m0) * pr.N * 2 atIndex:3];
+            [e setBuffer:gs offset:NSUInteger(m0) * ng * 4 atIndex:4]; [e setBytes:&lp length:sizeof(lp) atIndex:5];
+            [e dispatchThreadgroups:MTLSizeMake((pr.N + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         }
-    }
-    const uint32_t rem = M & 3u;
-    if (rem > 0u) {
-        const uint32_t done = full4 * 4u;
-        const uint32_t n_tg = (pr.N + 7u) / 8u;
-        Q35LinearParams lp{rem, pr.N, pr.K, ng};
-        id<MTLComputePipelineState> p = (rem == 1u) ? ps.q2_m1 : (rem == 2u) ? ps.q2_m2 : ps.q2_m3;
-        [e setComputePipelineState:p];
-        [e setBuffer:x offset:NSUInteger(done) * pr.K * 2 atIndex:0]; [e setBuffer:pr.w offset:0 atIndex:1];
-        [e setBuffer:pr.s offset:0 atIndex:2];
-        [e setBuffer:y offset:NSUInteger(done) * pr.N * 2 atIndex:3];
-        [e setBuffer:gs offset:NSUInteger(done) * ng * 4 atIndex:4]; [e setBytes:&lp length:sizeof(lp) atIndex:5];
-        [e dispatchThreadgroups:MTLSizeMake(n_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        done += bs;
     }
 }
 
@@ -734,54 +756,110 @@ static void enc_fused_swiglu_q(id<MTLComputeCommandEncoder> e, const Q35Psos& ps
 
 static void enc_q2_pair(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MTLBuffer> x, id<MTLBuffer> gs,
                         id<MTLBuffer> xq, id<MTLBuffer> sx, const Q2Proj& pr1, id<MTLBuffer> y1,
-                        const Q2Proj& pr2, id<MTLBuffer> y2, uint32_t M, bool prefill_fp16 = false) {
+                        const Q2Proj& pr2, id<MTLBuffer> y2, uint32_t M, bool prefill_fp16 = false,
+                        bool exact_rows = false, uint32_t row0 = 0) {
     if (pr1.b243 || pr2.b243) {
         if (!pr1.b243 || !pr2.b243 || pr1.K != pr2.K)
             throw std::runtime_error("BQ350002 Base-243: pair kernel requires matched Base-243 projections");
-        if (M >= 1u && M <= 3u) {
-            const uint32_t ng = pr1.K >> 7;
-            Q35LinearParams lp{M, pr1.N, pr1.K, ng};
-            uint32_t N2 = pr2.N;
-            uint32_t n_tg = (pr1.N + pr2.N + 7u) / 8u;
-            id<MTLComputePipelineState> p = (M == 1u) ? ps.q2_b243_pair_m1
-                : (M == 2u) ? ps.q2_b243_pair_m2 : ps.q2_b243_pair_m3;
-            if (b243_r2_enabled() && M == 3u) {
-                id<MTLComputePipelineState> rp = ps.q2_b243_pair_m3_r2;
-                if (rp != nil) { p = rp; n_tg = (pr1.N + pr2.N + 15u) / 16u; }
+        const bool blocks = exact_rows || (M >= 1u && M <= 3u);
+        if (blocks) {
+            uint32_t bs_list[4]; uint32_t nb = 0u;
+            if (exact_rows) nb = q35_block_schedule(M, bs_list);
+            else { bs_list[0] = M; nb = 1u; }
+            uint32_t done = 0u;
+            for (uint32_t bi = 0u; bi < nb; ++bi) {
+                const uint32_t bs = bs_list[bi];
+                const uint32_t m0 = row0 + done;
+                if (bs == 4u) {
+                    enc_q2(e, ps, x, gs, xq, sx, pr1, y1, 4u, prefill_fp16, exact_rows, m0);
+                    enc_q2(e, ps, x, gs, xq, sx, pr2, y2, 4u, prefill_fp16, exact_rows, m0);
+                } else {
+                    const uint32_t ng = pr1.K >> 7;
+                    Q35LinearParams lp{bs, pr1.N, pr1.K, ng};
+                    uint32_t N2 = pr2.N;
+                    uint32_t n_tg = (pr1.N + pr2.N + 7u) / 8u;
+                    id<MTLComputePipelineState> p = (bs == 1u) ? ps.q2_b243_pair_m1
+                        : (bs == 2u) ? ps.q2_b243_pair_m2 : ps.q2_b243_pair_m3;
+                    if (b243_r2_enabled() && bs == 3u) {
+                        id<MTLComputePipelineState> rp = ps.q2_b243_pair_m3_r2;
+                        if (rp != nil) { p = rp; n_tg = (pr1.N + pr2.N + 15u) / 16u; }
+                    }
+                    [e setComputePipelineState:p];
+                    [e setBuffer:x offset:NSUInteger(m0) * pr1.K * 2 atIndex:0];
+                    [e setBuffer:pr1.wa offset:0 atIndex:1]; [e setBuffer:pr1.wb offset:0 atIndex:2];
+                    [e setBuffer:pr1.s offset:0 atIndex:3];
+                    [e setBuffer:y1 offset:NSUInteger(m0) * pr1.N * 2 atIndex:4];
+                    [e setBuffer:pr2.wa offset:0 atIndex:5]; [e setBuffer:pr2.wb offset:0 atIndex:6];
+                    [e setBuffer:pr2.s offset:0 atIndex:7];
+                    [e setBuffer:y2 offset:NSUInteger(m0) * pr2.N * 2 atIndex:8];
+                    [e setBuffer:gs offset:NSUInteger(m0) * ng * 4 atIndex:9];
+                    [e setBytes:&lp length:sizeof(lp) atIndex:10];
+                    [e setBytes:&N2 length:sizeof(N2) atIndex:11];
+                    [e setBuffer:g_b243_lut offset:0 atIndex:12];
+                    [e dispatchThreadgroups:MTLSizeMake(n_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                }
+                done += bs;
             }
-            [e setComputePipelineState:p];
-            [e setBuffer:x offset:0 atIndex:0];
-            [e setBuffer:pr1.wa offset:0 atIndex:1]; [e setBuffer:pr1.wb offset:0 atIndex:2];
-            [e setBuffer:pr1.s offset:0 atIndex:3]; [e setBuffer:y1 offset:0 atIndex:4];
-            [e setBuffer:pr2.wa offset:0 atIndex:5]; [e setBuffer:pr2.wb offset:0 atIndex:6];
-            [e setBuffer:pr2.s offset:0 atIndex:7]; [e setBuffer:y2 offset:0 atIndex:8];
-            [e setBuffer:gs offset:0 atIndex:9]; [e setBytes:&lp length:sizeof(lp) atIndex:10];
-            [e setBytes:&N2 length:sizeof(N2) atIndex:11];
-            [e setBuffer:g_b243_lut offset:0 atIndex:12];
-            [e dispatchThreadgroups:MTLSizeMake(n_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
             return;
         }
-        enc_q2(e, ps, x, gs, xq, sx, pr1, y1, M, prefill_fp16);
-        enc_q2(e, ps, x, gs, xq, sx, pr2, y2, M, prefill_fp16);
+        enc_q2(e, ps, x, gs, xq, sx, pr1, y1, M, prefill_fp16, exact_rows, row0);
+        enc_q2(e, ps, x, gs, xq, sx, pr2, y2, M, prefill_fp16, exact_rows, row0);
         return;
     }
-    if (!prefill_fp16 && M >= 1u && M <= 3u && pr1.K == pr2.K) {
-        const uint32_t ng = pr1.K >> 7;
-        Q35LinearParams lp{M, pr1.N, pr1.K, ng};
-        uint32_t N2 = pr2.N;
-        id<MTLComputePipelineState> p = (M == 1u) ? ps.q2_pair_m1 : (M == 2u) ? ps.q2_pair_m2 : ps.q2_pair_m3;
-        const uint32_t n_tg = (pr1.N + pr2.N + 7u) / 8u;
-        [e setComputePipelineState:p];
-        [e setBuffer:x offset:0 atIndex:0];
-        [e setBuffer:pr1.w offset:0 atIndex:1]; [e setBuffer:pr1.s offset:0 atIndex:2]; [e setBuffer:y1 offset:0 atIndex:3];
-        [e setBuffer:pr2.w offset:0 atIndex:4]; [e setBuffer:pr2.s offset:0 atIndex:5]; [e setBuffer:y2 offset:0 atIndex:6];
-        [e setBuffer:gs offset:0 atIndex:7]; [e setBytes:&lp length:sizeof(lp) atIndex:8];
-        [e setBytes:&N2 length:sizeof(N2) atIndex:9];
-        [e dispatchThreadgroups:MTLSizeMake(n_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    if (!prefill_fp16 && (exact_rows || (M >= 1u && M <= 3u)) && pr1.K == pr2.K) {
+        uint32_t bs_list[4]; uint32_t nb = 0u;
+        if (exact_rows) nb = q35_block_schedule(M, bs_list);
+        else { bs_list[0] = M; nb = 1u; }
+        if (!exact_rows || nb == 1u) {
+            if (M <= 3u) {
+                const uint32_t ng = pr1.K >> 7;
+                Q35LinearParams lp{M, pr1.N, pr1.K, ng};
+                uint32_t N2 = pr2.N;
+                id<MTLComputePipelineState> p = (M == 1u) ? ps.q2_pair_m1 : (M == 2u) ? ps.q2_pair_m2 : ps.q2_pair_m3;
+                const uint32_t n_tg = (pr1.N + pr2.N + 7u) / 8u;
+                [e setComputePipelineState:p];
+                [e setBuffer:x offset:NSUInteger(row0) * pr1.K * 2 atIndex:0];
+                [e setBuffer:pr1.w offset:0 atIndex:1]; [e setBuffer:pr1.s offset:0 atIndex:2];
+                [e setBuffer:y1 offset:NSUInteger(row0) * pr1.N * 2 atIndex:3];
+                [e setBuffer:pr2.w offset:0 atIndex:4]; [e setBuffer:pr2.s offset:0 atIndex:5];
+                [e setBuffer:y2 offset:NSUInteger(row0) * pr2.N * 2 atIndex:6];
+                [e setBuffer:gs offset:NSUInteger(row0) * ng * 4 atIndex:7];
+                [e setBytes:&lp length:sizeof(lp) atIndex:8];
+                [e setBytes:&N2 length:sizeof(N2) atIndex:9];
+                [e dispatchThreadgroups:MTLSizeMake(n_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                return;
+            }
+        }
+        uint32_t done = 0u;
+        for (uint32_t bi = 0u; bi < nb; ++bi) {
+            const uint32_t bs = bs_list[bi];
+            const uint32_t m0 = row0 + done;
+            if (bs == 4u) {
+                enc_q2(e, ps, x, gs, xq, sx, pr1, y1, 4u, prefill_fp16, exact_rows, m0);
+                enc_q2(e, ps, x, gs, xq, sx, pr2, y2, 4u, prefill_fp16, exact_rows, m0);
+            } else {
+                const uint32_t ng = pr1.K >> 7;
+                Q35LinearParams lp{bs, pr1.N, pr1.K, ng};
+                uint32_t N2 = pr2.N;
+                id<MTLComputePipelineState> p = (bs == 1u) ? ps.q2_pair_m1 : (bs == 2u) ? ps.q2_pair_m2 : ps.q2_pair_m3;
+                const uint32_t n_tg = (pr1.N + pr2.N + 7u) / 8u;
+                [e setComputePipelineState:p];
+                [e setBuffer:x offset:NSUInteger(m0) * pr1.K * 2 atIndex:0];
+                [e setBuffer:pr1.w offset:0 atIndex:1]; [e setBuffer:pr1.s offset:0 atIndex:2];
+                [e setBuffer:y1 offset:NSUInteger(m0) * pr1.N * 2 atIndex:3];
+                [e setBuffer:pr2.w offset:0 atIndex:4]; [e setBuffer:pr2.s offset:0 atIndex:5];
+                [e setBuffer:y2 offset:NSUInteger(m0) * pr2.N * 2 atIndex:6];
+                [e setBuffer:gs offset:NSUInteger(m0) * ng * 4 atIndex:7];
+                [e setBytes:&lp length:sizeof(lp) atIndex:8];
+                [e setBytes:&N2 length:sizeof(N2) atIndex:9];
+                [e dispatchThreadgroups:MTLSizeMake(n_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            }
+            done += bs;
+        }
         return;
     }
-    enc_q2(e, ps, x, gs, xq, sx, pr1, y1, M, prefill_fp16);
-    enc_q2(e, ps, x, gs, xq, sx, pr2, y2, M, prefill_fp16);
+    enc_q2(e, ps, x, gs, xq, sx, pr1, y1, M, prefill_fp16, exact_rows, row0);
+    enc_q2(e, ps, x, gs, xq, sx, pr2, y2, M, prefill_fp16, exact_rows, row0);
 }
 
 static void enc_norm_off(id<MTLComputeCommandEncoder> e, const Q35Psos& ps,
@@ -942,8 +1020,9 @@ static void enc_q35_attn_batched(id<MTLComputeCommandEncoder> e, const Q35Psos& 
         else all_short = false;
     }
     if (all_long || (split_hw && !all_short)) {
-        U4 sid{slot_ids[0], slot_ids[1], slot_ids[2], slot_ids[3]};
-        U4 posv{positions[0], positions[1], positions[2], positions[3]};
+        // W7-T2: per-row slot/position metadata up to B=8 (constant uint[8]).
+        uint32_t sid[8] = {0, 0, 0, 0, 0, 0, 0, 0}, posv[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        for (uint32_t b = 0u; b < B && b < 8u; ++b) { sid[b] = slot_ids[b]; posv[b] = positions[b]; }
         Q35AttnParams ap{B, hdr.nh, hdr.nkv, hdr.hd, hdr.rotary_dim, 0u, max_seq, kv_slot_halfs,
                          hdr.eps, hdr.rope_theta, 1.0f / std::sqrt(float(hdr.hd)), 0.0f};
         [e setComputePipelineState:ps.attn_prep_batched];
@@ -952,8 +1031,8 @@ static void enc_q35_attn_batched(id<MTLComputeCommandEncoder> e, const Q35Psos& 
         [e setBuffer:q_rot offset:0 atIndex:3];
         [e setBuffer:ly.q_norm offset:0 atIndex:4]; [e setBuffer:ly.k_norm offset:0 atIndex:5];
         [e setBytes:&ap length:sizeof(ap) atIndex:6];
-        [e setBytes:&sid length:sizeof(sid) atIndex:7];
-        [e setBytes:&posv length:sizeof(posv) atIndex:8];
+        [e setBytes:sid length:sizeof(sid) atIndex:7];
+        [e setBytes:posv length:sizeof(posv) atIndex:8];
         [e dispatchThreadgroups:MTLSizeMake(hdr.nh, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         const uint32_t nsplits = q35_split_n(positions[0]);
         [e setComputePipelineState:ps.split_slot_mh];
@@ -962,8 +1041,8 @@ static void enc_q35_attn_batched(id<MTLComputeCommandEncoder> e, const Q35Psos& 
         [e setBuffer:part offset:0 atIndex:3];
         [e setBytes:&ap length:sizeof(ap) atIndex:4];
         [e setBytes:&nsplits length:sizeof(nsplits) atIndex:5];
-        [e setBytes:&sid length:sizeof(sid) atIndex:6];
-        [e setBytes:&posv length:sizeof(posv) atIndex:7];
+        [e setBytes:sid length:sizeof(sid) atIndex:6];
+        [e setBytes:posv length:sizeof(posv) atIndex:7];
         [e dispatchThreadgroups:MTLSizeMake(hdr.nkv, nsplits, B) threadsPerThreadgroup:MTLSizeMake(192, 1, 1)];
         [e setComputePipelineState:ps.split_reduce32];
         [e setBuffer:part offset:0 atIndex:0];
@@ -2634,8 +2713,8 @@ int main(int argc, char** argv) { @autoreleasepool {
         }
         if (batch_bench_steps > 0 && batch_spec_path.empty())
             throw std::runtime_error("--batch-bench-steps requires --batch-spec");
-        if (batch_slots < 1 || batch_slots > 4)
-            throw std::runtime_error("--batch-slots must be 1..4 (kernel row/slot arrays are uint4)");
+        if (batch_slots < 1 || batch_slots > 8)
+            throw std::runtime_error("--batch-slots must be 1..8");
         if (!batch_spec_path.empty()) {
             if (serve_port > 0) throw std::runtime_error("--batch-spec cannot be combined with --serve");
             if (!save_prefix_path.empty() || !load_prefix_path.empty())
@@ -3028,7 +3107,7 @@ int main(int argc, char** argv) { @autoreleasepool {
         id<MTLBuffer> gu_buf = mk(std::size_t(work_m) * 2u * Dff * 2), act_buf = mk(std::size_t(work_m) * Dff * 2);
         id<MTLBuffer> logits = mk(std::size_t(V) * 4), out_tok = mk(32);
         id<MTLBuffer> attn_qrot = mk(std::size_t(std::max<uint32_t>(work_m + 32u, 4u)) * hdr.nh * hdr.hd * 2);
-        id<MTLBuffer> attn_part = mk(std::size_t(4u) * hdr.nh * 32u * 260u * 4);
+        id<MTLBuffer> attn_part = mk(std::size_t(8u) * hdr.nh * 32u * 260u * 4);
         const uint32_t lm_tgs = (V + 7u) / 8u;
         // W6-T2: batched decode M=B (up to 4) writes per-row lm_head partials; size the
         // argmax scratch for max(MTP verify rows, batched rows). Default path unchanged.
@@ -3038,7 +3117,7 @@ int main(int argc, char** argv) { @autoreleasepool {
         // B=4 rows when --mtp sized the scratch to max_k+1=3).
         const bool mt_multi_rows = batch_decode || !batch_spec_path.empty() || serve_port > 0;
         const uint32_t lm_mt_mult = mt_multi_rows
-            ? std::max<uint32_t>(4u, mtp_path.empty() ? 1u : (max_k + 1u))
+            ? std::max<uint32_t>(8u, mtp_path.empty() ? 1u : (max_k + 1u))
             : (mtp_path.empty() ? 1u : (max_k + 1u));
         id<MTLBuffer> tg_v = mk(std::size_t(lm_mt_mult) * lm_tgs * 4);
         id<MTLBuffer> tg_i = mk(std::size_t(lm_mt_mult) * lm_tgs * 4);
@@ -3104,7 +3183,8 @@ int main(int argc, char** argv) { @autoreleasepool {
             const NSUInteger koff = (kv_off_override >= 0)
                 ? NSUInteger(kv_off_override) : NSUInteger(solo_slot) * kv_slice_bytes;
             const float inv_sqrt_had = 1.0f / std::sqrt(float(hdr.had_block));
-            const bool fuse_base = (mode == 0) && (M >= 8u) && !prefill_fp16 &&
+            const bool exact_rows = (b_slots != nullptr);
+            const bool fuse_base = (mode == 0) && (M >= 8u) && !prefill_fp16 && !exact_rows &&
                 ps.fused_norm_nb5 != nil && ps.fused_fwht_nb5 != nil && ps.fused_fwht_nb6 != nil &&
                 ps.fused_swiglu_nb17 != nil && ps.q2_int8_mpp != nil && hdr.had_block == 1024u &&
                 D == 5120u && vd == 6144u && (hdr.nh * hdr.hd) == 6144u && Dff == 17408u;
@@ -3133,12 +3213,13 @@ int main(int argc, char** argv) { @autoreleasepool {
             auto do_conv_rec = [&](id<MTLComputeCommandEncoder> e, const Q35Layer& ly, uint32_t Mm, uint32_t snap_mode, bool& saved_snaps) {
                 if (b_slots != nullptr) {
                     // Batched per-slot causal conv (row b -> conv_pool[slot_ids[b]], in place).
-                    U4 sl4{b_slots[0], b_slots[1], b_slots[2], b_slots[3]};
+                    uint32_t sl8[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                    for (uint32_t bb = 0u; bb < Mm && bb < 8u; ++bb) sl8[bb] = b_slots[bb];
                     uint32_t cp_b[4] = {Mm, conv_dim, 0u, 0u};
                     [e setComputePipelineState:ps.gdn_conv_batched];
                     [e setBuffer:qkv_buf offset:0 atIndex:0]; [e setBuffer:ly.conv_w offset:0 atIndex:1];
                     [e setBuffer:ly.conv_pool offset:0 atIndex:2]; [e setBuffer:conv_out offset:0 atIndex:3];
-                    [e setBytes:cp_b length:sizeof(cp_b) atIndex:4]; [e setBytes:&sl4 length:sizeof(sl4) atIndex:5];
+                    [e setBytes:cp_b length:sizeof(cp_b) atIndex:4]; [e setBytes:sl8 length:sizeof(sl8) atIndex:5];
                     [e dispatchThreadgroups:MTLSizeMake((conv_dim + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     // Per-slot recurrent step: dispatch the existing M=1 gdn_recurrent_norm_q35
                     // once per row on its own slot slice (s_in = s_out = slot_ids[b], row b
@@ -3256,25 +3337,25 @@ int main(int argc, char** argv) { @autoreleasepool {
                 enc_norm(e, ps, x_buf, (i == 0 || mode != 0) ? nil : proj_out, ly.in_norm, norm_buf, M, D, hdr.eps);
                 if (ly.is_linear) {
                     enc_fwht(e, ps, norm_buf, ly.gdn_signs, rot_buf, gs_buf, M, D, hdr.had_block, 0u);
-                    enc_q2_pair(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.in_qkv, qkv_buf, ly.in_z, z_buf, M, prefill_fp16);
+                    enc_q2_pair(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.in_qkv, qkv_buf, ly.in_z, z_buf, M, prefill_fp16, exact_rows);
                     do_ab(e, ly, M);
                     do_conv_rec(e, ly, M, snap_mode, saved_snaps);
                     enc_fwht(e, ps, attn_out, ly.out_signs, rot_buf, gs_buf, M, vd, hdr.had_block, 0u);
-                    enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.out_proj, proj_out, M, prefill_fp16);
+                    enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.out_proj, proj_out, M, prefill_fp16, exact_rows);
                 } else {
                     enc_fwht(e, ps, norm_buf, ly.qkv_signs, rot_buf, gs_buf, M, D, hdr.had_block, 0u);
-                    enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.qkv_proj, qkv_buf, M, prefill_fp16);
+                    enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.qkv_proj, qkv_buf, M, prefill_fp16, exact_rows);
                     if (b_slots != nullptr)
                         enc_q35_attn_batched(e, ps, hdr, ly, qkv_buf, attn_out, M, b_slots, b_pos, max_seq,
                                              kv_slice_halfs, attn_qrot, attn_part);
                     else
                         enc_q35_attn(e, ps, hdr, ly, qkv_buf, attn_out, M, pos, max_seq, attn_qrot, attn_part, koff);
                     enc_fwht(e, ps, attn_out, ly.o_signs, rot_buf, gs_buf, M, hdr.nh * hdr.hd, hdr.had_block, 0u);
-                    enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.o_proj, proj_out, M, prefill_fp16);
+                    enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.o_proj, proj_out, M, prefill_fp16, exact_rows);
                 }
                 enc_norm(e, ps, x_buf, proj_out, ly.post_norm, norm_buf, M, D, hdr.eps);
                 enc_fwht(e, ps, norm_buf, ly.gu_signs, rot_buf, gs_buf, M, D, hdr.had_block, 0u);
-                enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.gu_proj, gu_buf, M, prefill_fp16);
+                enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.gu_proj, gu_buf, M, prefill_fp16, exact_rows);
                 {
                     Q35FwhtParams fp{M, Dff, hdr.had_block, 0u, inv_sqrt_had, 0, 0, 0};
                     [e setComputePipelineState:ps.swiglu_fwht];
@@ -3283,40 +3364,56 @@ int main(int argc, char** argv) { @autoreleasepool {
                     [e setBytes:&fp length:sizeof(fp) atIndex:4];
                     [e dispatchThreadgroups:MTLSizeMake(Dff / hdr.had_block, M, 1) threadsPerThreadgroup:MTLSizeMake(hdr.had_block >> 2, 1, 1)];
                 }
-                enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.down_proj, proj_out, M, prefill_fp16);
+                enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.down_proj, proj_out, M, prefill_fp16, exact_rows);
             }
         };
 
+        // W7-T2: multi-row lm_head argmax for M=1..8. Rows are processed in blocks of
+        // up to 4 (existing m4 / m3 / m2 / m1 kernels, arithmetic identical per row to
+        // the B=1 lm_head argmax), with X/GS/tv/ti/out_tok offset by row0. For M<=4 this
+        // is exactly the previous single-block dispatch.
         auto enc_lm_arg_mt = [&](id<MTLComputeCommandEncoder> e, uint32_t M) {
             enc_fwht(e, ps, norm_buf, lm_signs, rot_buf, gs_buf, M, D, hdr.had_block, 0u);
-            uint32_t vp[2] = {V, D};
-            const uint32_t rpt = (M == 2u) ? 16u : 8u;
-            uint32_t ntgs = (V + rpt - 1u) / rpt;
-            if (lm_h.b243) {
-                id<MTLComputePipelineState> lmp = (M == 2u) ? ps.lm_arg_b243_m2 : (M == 3u) ? ps.lm_arg_b243_m3 : ps.lm_arg_b243_m4;
-                if (b243_r2_enabled() && (M == 2u || M == 3u)) {
-                    id<MTLComputePipelineState> rp = (M == 2u) ? ps.lm_arg_b243_m2_r2 : ps.lm_arg_b243_m3_r2;
-                    if (rp != nil) { lmp = rp; ntgs = (V + 2u * rpt - 1u) / (2u * rpt); }
+            const uint32_t ng_lm = D >> 7;
+            uint32_t bs_list[4]; const uint32_t nb_lm = q35_block_schedule(M, bs_list);
+            uint32_t r0 = 0u;
+            for (uint32_t bi = 0u; bi < nb_lm; ++bi) {
+                const uint32_t Mb = bs_list[bi];
+                uint32_t vp[2] = {V, D};
+                const uint32_t rpt = (Mb == 2u) ? 16u : 8u;
+                uint32_t ntgs = (V + rpt - 1u) / rpt;
+                const NSUInteger xoff = NSUInteger(r0) * D * 2u;
+                const NSUInteger gsoff = NSUInteger(r0) * ng_lm * 4u;
+                const NSUInteger tvo = NSUInteger(r0) * lm_tgs * 4u;
+                if (lm_h.b243) {
+                    id<MTLComputePipelineState> lmp = (Mb == 1u) ? ps.lm_arg_b243
+                        : (Mb == 2u) ? ps.lm_arg_b243_m2 : (Mb == 3u) ? ps.lm_arg_b243_m3 : ps.lm_arg_b243_m4;
+                    if (Mb > 1u && b243_r2_enabled() && (Mb == 2u || Mb == 3u)) {
+                        id<MTLComputePipelineState> rp = (Mb == 2u) ? ps.lm_arg_b243_m2_r2 : ps.lm_arg_b243_m3_r2;
+                        if (rp != nil) { lmp = rp; ntgs = (V + 2u * rpt - 1u) / (2u * rpt); }
+                    }
+                    [e setComputePipelineState:lmp];
+                    [e setBuffer:rot_buf offset:xoff atIndex:0]; [e setBuffer:lm_h.wa offset:0 atIndex:1];
+                    [e setBuffer:lm_h.wb offset:0 atIndex:2]; [e setBuffer:lm_h.s offset:0 atIndex:3];
+                    [e setBuffer:tg_v offset:tvo atIndex:4]; [e setBuffer:tg_i offset:tvo atIndex:5];
+                    [e setBuffer:gs_buf offset:gsoff atIndex:6]; [e setBytes:vp length:sizeof(vp) atIndex:7];
+                    [e setBuffer:g_b243_lut offset:0 atIndex:8];
+                } else {
+                    id<MTLComputePipelineState> lmp = (Mb == 1u) ? ps.lm_arg
+                        : (Mb == 2u) ? ps.lm2 : (Mb == 3u) ? ps.lm3 : ps.lm4;
+                    [e setComputePipelineState:lmp];
+                    [e setBuffer:rot_buf offset:xoff atIndex:0]; [e setBuffer:lm_h.w offset:0 atIndex:1];
+                    [e setBuffer:lm_h.s offset:0 atIndex:2]; [e setBuffer:tg_v offset:tvo atIndex:3];
+                    [e setBuffer:tg_i offset:tvo atIndex:4]; [e setBuffer:gs_buf offset:gsoff atIndex:5];
+                    [e setBytes:vp length:sizeof(vp) atIndex:6];
                 }
-                [e setComputePipelineState:lmp];
-                [e setBuffer:rot_buf offset:0 atIndex:0]; [e setBuffer:lm_h.wa offset:0 atIndex:1];
-                [e setBuffer:lm_h.wb offset:0 atIndex:2]; [e setBuffer:lm_h.s offset:0 atIndex:3];
-                [e setBuffer:tg_v offset:0 atIndex:4]; [e setBuffer:tg_i offset:0 atIndex:5];
-                [e setBuffer:gs_buf offset:0 atIndex:6]; [e setBytes:vp length:sizeof(vp) atIndex:7];
-                [e setBuffer:g_b243_lut offset:0 atIndex:8];
-            } else {
-                id<MTLComputePipelineState> lmp = (M == 2u) ? ps.lm2 : (M == 3u) ? ps.lm3 : ps.lm4;
-                [e setComputePipelineState:lmp];
-                [e setBuffer:rot_buf offset:0 atIndex:0]; [e setBuffer:lm_h.w offset:0 atIndex:1];
-                [e setBuffer:lm_h.s offset:0 atIndex:2]; [e setBuffer:tg_v offset:0 atIndex:3];
-                [e setBuffer:tg_i offset:0 atIndex:4]; [e setBuffer:gs_buf offset:0 atIndex:5];
-                [e setBytes:vp length:sizeof(vp) atIndex:6];
+                [e dispatchThreadgroups:MTLSizeMake(ntgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(rpt * 8u, 1, 1)];
+                [e setComputePipelineState:ps.arg_red_mt];
+                [e setBuffer:tg_v offset:tvo atIndex:0]; [e setBuffer:tg_i offset:tvo atIndex:1];
+                [e setBuffer:out_tok offset:NSUInteger(r0) * 4u atIndex:2]; [e setBytes:&ntgs length:sizeof(ntgs) atIndex:3];
+                [e dispatchThreadgroups:MTLSizeMake(Mb, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                r0 += Mb;
             }
-            [e dispatchThreadgroups:MTLSizeMake(ntgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(rpt * 8u, 1, 1)];
-            [e setComputePipelineState:ps.arg_red_mt];
-            [e setBuffer:tg_v offset:0 atIndex:0]; [e setBuffer:tg_i offset:0 atIndex:1];
-            [e setBuffer:out_tok offset:0 atIndex:2]; [e setBytes:&ntgs length:sizeof(ntgs) atIndex:3];
-            [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         };
         auto enc_lm_full = [&](id<MTLComputeCommandEncoder> e, id<MTLBuffer> xb, NSUInteger xoff,
                                id<MTLBuffer> ob, NSUInteger ooff) {
@@ -4334,7 +4431,7 @@ int main(int argc, char** argv) { @autoreleasepool {
         // ===================================================================
         if (!batch_specs.empty()) {
             const uint32_t eos = hdr.eos_token_id;
-            tme::HybridScheduler sched(n_resident_slots, std::min<uint32_t>(4u, n_resident_slots),
+            tme::HybridScheduler sched(n_resident_slots, std::min<uint32_t>(8u, n_resident_slots),
                                        uint32_t(std::max(0, prefill_chunk)), eos, true);
             for (const auto& sp : batch_specs) sched.add_spec(sp);
             for (auto& ly : layers) if (ly.is_linear) ly.cur_slot = 0u;
@@ -4395,7 +4492,7 @@ int main(int argc, char** argv) { @autoreleasepool {
             };
             auto run_batched_step = [&](const std::vector<int>& idxs, std::vector<uint32_t>& outs, double& ms) {
                 const uint32_t B = uint32_t(idxs.size());
-                uint32_t slids[4] = {0, 0, 0, 0}, poss[4] = {0, 0, 0, 0}, intoks[4] = {0, 0, 0, 0};
+                uint32_t slids[8] = {0, 0, 0, 0, 0, 0, 0, 0}, poss[8] = {0, 0, 0, 0, 0, 0, 0, 0}, intoks[8] = {0, 0, 0, 0, 0, 0, 0, 0};
                 for (uint32_t k = 0; k < B; ++k) {
                     const auto& st = sched.state(idxs[k]);
                     intoks[k] = st.gen.back();
@@ -4532,7 +4629,7 @@ int main(int argc, char** argv) { @autoreleasepool {
             // steps (== B=1 / sequential 4-client per-token rate) and batched M=B steps
             // (B=2..NS) on the same resident slots, reporting average CB GPU step time.
             if (batch_bench_steps > 0) {
-                const uint32_t NS = std::min<uint32_t>(4u, uint32_t(batch_specs.size()));
+                const uint32_t NS = std::min<uint32_t>(8u, uint32_t(batch_specs.size()));
                 std::vector<std::vector<uint32_t>> prompt(NS);
                 std::vector<uint32_t> poss(NS, 0u), cur_tok(NS, 0u);
                 for (uint32_t i = 0; i < NS; ++i) {
@@ -4570,8 +4667,8 @@ int main(int argc, char** argv) { @autoreleasepool {
                     cur_tok[i] = out;
                     poss[i] = len;
                 }
-                double gpu_ms[5] = {0, 0, 0, 0, 0};
-                long cnt_steps[5] = {0, 0, 0, 0, 0};
+                double gpu_ms[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+                long cnt_steps[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
                 std::vector<uint32_t> outs;
                 for (int r = 0; r < batch_bench_steps; ++r) {
                     for (uint32_t i = 0; i < NS; ++i) {
@@ -4581,9 +4678,9 @@ int main(int argc, char** argv) { @autoreleasepool {
                         gpu_ms[1] += ms; ++cnt_steps[1];
                     }
                     for (uint32_t B = 2u; B <= NS; ++B) {
-                        uint32_t slids[4] = {0, 1, 2, 3};
-                        uint32_t pv[4] = {poss[0], poss[1], poss[2], poss[3]};
-                        uint32_t it[4] = {cur_tok[0], cur_tok[1], cur_tok[2], cur_tok[3]};
+                        uint32_t slids[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+                        uint32_t pv[8] = {poss[0], poss[1], poss[2], poss[3], poss[4], poss[5], poss[6], poss[7]};
+                        uint32_t it[8] = {cur_tok[0], cur_tok[1], cur_tok[2], cur_tok[3], cur_tok[4], cur_tok[5], cur_tok[6], cur_tok[7]};
                         double ms = 0.0;
                         run_batched_raw(slids, pv, it, B, outs, ms);
                         for (uint32_t k = 0; k < B; ++k) { cur_tok[k] = outs[k]; poss[k] += 1u; }
@@ -5983,6 +6080,12 @@ int main(int argc, char** argv) { @autoreleasepool {
                     bool logged = false;
                     std::vector<uint8_t> restored_last_hidden;
                     std::vector<uint8_t> snap_last_hidden;
+                    // W7-T2: per-job final-norm hidden rows captured right after each prefill
+                    // slice (row [0, suffix_len)). The shared norm_buf is reused by other slots'
+                    // interleaved prefill/decode steps, so the MTP head prefill must not read it
+                    // back later (stale rows corrupted MTP draft KV -> adaptive-K variation ->
+                    // near-tie token flips on concurrently decoded streams).
+                    std::vector<uint8_t> hiddens;
                     bool pf_started = false, pf_done = false, use_slicing = false, slice_ab_mpp = false;
                     uint32_t pf_consumed = 0;
                     bool post_done = false;
@@ -6615,6 +6718,13 @@ int main(int argc, char** argv) { @autoreleasepool {
                         [cb commit];
                         [cb waitUntilCompleted];
                         job.ttft_ms += ([cb GPUEndTime] - [cb GPUStartTime]) * 1e3;
+                        if (mtp.loaded) {
+                            const std::size_t need = std::size_t(row_off + M_slice) * D * 2u;
+                            if (job.hiddens.size() < need) job.hiddens.resize(need);
+                            std::memcpy(job.hiddens.data() + std::size_t(row_off) * D * 2u,
+                                        static_cast<const char*>(norm_buf.contents) + std::size_t(row_off) * D * 2u,
+                                        std::size_t(M_slice) * D * 2u);
+                        }
                     }
                 };
 
@@ -7081,7 +7191,14 @@ int main(int argc, char** argv) { @autoreleasepool {
                     if (!job.pf_done) {
                         if (!job.pf_started) {
                             job.pf_started = true;
-                            job.use_slicing = (serve_prefill_slice > 0u && job.suffix_len > serve_prefill_slice);
+                            // W7-T2: only slice prefills whose suffix length is a multiple of
+                            // 32 (T19 chunk gate analog): every slice then keeps 32-aligned
+                            // start/size and bit-exact per-token arithmetic (MPP attention/
+                            // GEMM tiles + do_ab branch match the full suffix). Non-multiple
+                            // suffixes run the exact single-pass prefill (~0.5 s for 256-400
+                            // tokens); unaligned slicing produced rare near-tie token flips.
+                            job.use_slicing = (serve_prefill_slice > 0u && job.suffix_len > serve_prefill_slice &&
+                                               (job.suffix_len % 32u) == 0u);
                             // Preserve M-dependent kernel branches vs the unsliced prefill: do_ab
                             // selects its MPP FP16 matmul only when M>=32 && M%32==0; every slice
                             // must take the same branch as the full suffix.
@@ -7095,6 +7212,8 @@ int main(int argc, char** argv) { @autoreleasepool {
                             job.pf_consumed = job.suffix_len;
                             job.pf_done = true;
                             if (mtp.loaded) {
+                                job.hiddens.resize(std::size_t(job.suffix_len) * D * 2u);
+                                std::memcpy(job.hiddens.data(), norm_buf.contents, job.hiddens.size());
                                 const std::size_t hrow = std::size_t(job.suffix_len - 1u) * D * 2u;
                                 job.snap_last_hidden.assign(
                                     static_cast<const uint8_t*>(norm_buf.contents) + hrow,
@@ -7148,8 +7267,8 @@ int main(int argc, char** argv) { @autoreleasepool {
                                 mt[job.suffix_len] = job.cur;
                                 if (job.restored_last_hidden.size() >= std::size_t(D) * 2u)
                                     std::memcpy(mh, job.restored_last_hidden.data(), std::size_t(D) * 2u);
-                                if (job.suffix_len > 0u)
-                                    std::memcpy(mh + std::size_t(D) * 2u, norm_buf.contents,
+                                if (job.suffix_len > 0u && job.hiddens.size() >= std::size_t(job.suffix_len) * D * 2u)
+                                    std::memcpy(mh + std::size_t(D) * 2u, job.hiddens.data(),
                                                 std::size_t(job.suffix_len) * D * 2u);
                                 mtp.mtp_pos = (L >= 1u) ? (L - 1u) : 0u;
                                 run_mtp(job.suffix_len + 1u, job.mtp_pf_ms);
@@ -7157,7 +7276,10 @@ int main(int argc, char** argv) { @autoreleasepool {
                                 const uint32_t Pp = job.P;
                                 for (uint32_t i = 0u; i + 1u < Pp; ++i) mt[i] = pids[i + 1u];
                                 mt[Pp - 1u] = job.cur;
-                                std::memcpy(mh, norm_buf.contents, std::size_t(Pp) * D * 2u);
+                                const char* hsrc = (job.hiddens.size() >= std::size_t(Pp) * D * 2u)
+                                    ? reinterpret_cast<const char*>(job.hiddens.data())
+                                    : static_cast<const char*>(norm_buf.contents);
+                                std::memcpy(mh, hsrc, std::size_t(Pp) * D * 2u);
                                 mtp.mtp_pos = 0u;
                                 run_mtp(Pp, job.mtp_pf_ms);
                             }
@@ -7255,7 +7377,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                 auto run_batched_server = [&](const std::vector<uint32_t>& sids,
                                               std::vector<uint32_t>& outs, double& ms) {
                     const uint32_t B = uint32_t(sids.size());
-                    uint32_t slids[4] = {0, 0, 0, 0}, poss[4] = {0, 0, 0, 0}, intoks[4] = {0, 0, 0, 0};
+                    uint32_t slids[8] = {0, 0, 0, 0, 0, 0, 0, 0}, poss[8] = {0, 0, 0, 0, 0, 0, 0, 0}, intoks[8] = {0, 0, 0, 0, 0, 0, 0, 0};
                     for (uint32_t k = 0; k < B; ++k) {
                         SchedJob& job = *slots[sids[k]].job;
                         intoks[k] = job.gen.back();
@@ -7308,7 +7430,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                         }
                         export_slot_gdn_to_base(s);
                         ready.push_back(s);
-                        if (ready.size() >= 4u) break;
+                        if (ready.size() >= 8u) break;
                     }
                     if (ready.empty()) return false;
                     if (ready.size() == 1u) {
@@ -7447,8 +7569,8 @@ int main(int argc, char** argv) { @autoreleasepool {
                     }
                     // Run exactly ONE quantum per outer iteration, then loop back to drain
                     // pending I/O (control endpoints stay responsive between quanta).
-                    // Hybrid W6-T4 scheduler: gather decoding slots (prefill finished) in
-                    // round-robin order; 1 decoder -> solo step_slot; 2..4+ decoders -> one
+                    // Hybrid W6-T4/W7-T2 scheduler: gather decoding slots (prefill finished)
+                    // in round-robin order; 1 decoder -> solo step_slot; 2..8 decoders -> one
                     // batched M=B weight pass. Joining prefills (<=256-token slices) alternate
                     // with decode quanta so active SSE streams keep flowing.
                     if (active_count > 0) {
@@ -7481,7 +7603,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                         } else if (!dec.empty()) {
                             if (dec.size() >= 2u) {
                                 run_batch_quantum(dec);
-                                const uint32_t last = dec[std::min<size_t>(dec.size(), 4u) - 1u];
+                                const uint32_t last = dec[std::min<size_t>(dec.size(), 8u) - 1u];
                                 rr = (last + 1u) % n_slots;
                             } else {
                                 const uint32_t s = dec[0];

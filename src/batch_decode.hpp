@@ -1,7 +1,7 @@
 #pragma once
 // ============================================================================
-// W6-T2: Hybrid multi-slot decode scheduler (B=1 -> solo Adaptive MTP, B=2..4 ->
-// batched 1-token-per-slot decode in one weight-read pass).
+// W6-T2/W7-T2: Hybrid multi-slot decode scheduler (B=1 -> solo Adaptive MTP,
+// B=2..8 -> batched 1-token-per-slot decode in one weight-read pass).
 //
 // GPU-agnostic: the host supplies prefill-chunk and decode callbacks, so the same
 // state machine backs the CLI verification/benchmark harness here and Track 1's
@@ -12,7 +12,7 @@
 //     state slice, FullAttn KV slice, and current token/position live in that slot.
 //   * active_decoding_slots == 1  -> solo path (existing Adaptive MTP if loaded, else
 //                                    existing base M=1 decode); zero batched overhead.
-//   * active_decoding_slots 2..4  -> one batched M=B decode step: each active slot
+//   * active_decoding_slots 2..8  -> one batched M=B decode step: each active slot
 //                                    emits exactly one token; all rows independent.
 //   * joining slots prefill in chunks (default C=512, matching the B=1 chunk policy
 //     and exact parity) and interleave with decode steps so active streams are not
@@ -266,7 +266,7 @@ private:
         }
     }
 
-    uint32_t resident_ = 4, max_batch_ = 4, chunk_ = 512, eos_ = 0;
+    uint32_t resident_ = 4, max_batch_ = 8, chunk_ = 512, eos_ = 0;
     bool interleave_ = true;
     bool last_was_prefill_ = false;
     int decode_steps_ = 0;
