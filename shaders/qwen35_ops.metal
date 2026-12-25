@@ -3110,7 +3110,11 @@ kernel void embed_lookup_b243_q35(
     if (MT >= 1u) h0 = fma((WW), xp0[(XI)], h0); \
     if (MT >= 2u) h1 = fma((WW), xp1[(XI)], h1); \
     if (MT >= 3u) h2 = fma((WW), xp2[(XI)], h2); \
-    if (MT >= 4u) h3 = fma((WW), xp3[(XI)], h3);
+    if (MT >= 4u) h3 = fma((WW), xp3[(XI)], h3); \
+    if (MT >= 5u) h4 = fma((WW), xp4[(XI)], h4); \
+    if (MT >= 6u) h5 = fma((WW), xp5[(XI)], h5); \
+    if (MT >= 7u) h6 = fma((WW), xp6[(XI)], h6); \
+    if (MT >= 8u) h7 = fma((WW), xp7[(XI)], h7);
 
 template <uint MT>
 inline void gemv_b243_row_mt(
@@ -3119,10 +3123,15 @@ inline void gemv_b243_row_mt(
     device half* Y_blk, uint N_out, uint row, uint sl, uint ng, uint K4
 ) {
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
     device const half4* const xp0 = x4_blk;
     device const half4* const xp1 = x4_blk + ((MT >= 2u) ? K4 : 0u);
     device const half4* const xp2 = x4_blk + ((MT >= 3u) ? 2u * K4 : 0u);
     device const half4* const xp3 = x4_blk + ((MT >= 4u) ? 3u * K4 : 0u);
+    device const half4* const xp4 = x4_blk + ((MT >= 5u) ? 4u * K4 : 0u);
+    device const half4* const xp5 = x4_blk + ((MT >= 6u) ? 5u * K4 : 0u);
+    device const half4* const xp6 = x4_blk + ((MT >= 7u) ? 6u * K4 : 0u);
+    device const half4* const xp7 = x4_blk + ((MT >= 8u) ? 7u * K4 : 0u);
     if (row < N_out) {
         for (uint g = sl; g < ng; g += 8u) {
             const uint2 q0 = rowA[g * 3u + 0u];
@@ -3132,6 +3141,7 @@ inline void gemv_b243_row_mt(
             const uint tail = uint(rowB[g]);
             const uint xbase = g * 32u;
             half4 h0 = 0.0h, h1 = 0.0h, h2 = 0.0h, h3 = 0.0h;
+            half4 h4 = 0.0h, h5 = 0.0h, h6 = 0.0h, h7 = 0.0h;
             #pragma clang loop unroll(full)
             for (uint wi = 0u; wi < 6u; ++wi) {
                 const uint u = words[wi];
@@ -3162,19 +3172,32 @@ inline void gemv_b243_row_mt(
             if (MT >= 2u) a1 += gemv_g128_group_term(h1, GS_blk[1u * ng + g], sg);
             if (MT >= 3u) a2 += gemv_g128_group_term(h2, GS_blk[2u * ng + g], sg);
             if (MT >= 4u) a3 += gemv_g128_group_term(h3, GS_blk[3u * ng + g], sg);
+            if (MT >= 5u) a4 += gemv_g128_group_term(h4, GS_blk[4u * ng + g], sg);
+            if (MT >= 6u) a5 += gemv_g128_group_term(h5, GS_blk[5u * ng + g], sg);
+            if (MT >= 7u) a6 += gemv_g128_group_term(h6, GS_blk[6u * ng + g], sg);
+            if (MT >= 8u) a7 += gemv_g128_group_term(h7, GS_blk[7u * ng + g], sg);
         }
     }
     {
         float v0 = a0, v1 = a1, v2 = a2, v3 = a3;
+        float v4 = a4, v5 = a5, v6 = a6, v7 = a7;
         if (MT >= 1u) { v0 += simd_shuffle_xor(v0, 4u); v0 += simd_shuffle_xor(v0, 2u); v0 += simd_shuffle_xor(v0, 1u); }
         if (MT >= 2u) { v1 += simd_shuffle_xor(v1, 4u); v1 += simd_shuffle_xor(v1, 2u); v1 += simd_shuffle_xor(v1, 1u); }
         if (MT >= 3u) { v2 += simd_shuffle_xor(v2, 4u); v2 += simd_shuffle_xor(v2, 2u); v2 += simd_shuffle_xor(v2, 1u); }
         if (MT >= 4u) { v3 += simd_shuffle_xor(v3, 4u); v3 += simd_shuffle_xor(v3, 2u); v3 += simd_shuffle_xor(v3, 1u); }
+        if (MT >= 5u) { v4 += simd_shuffle_xor(v4, 4u); v4 += simd_shuffle_xor(v4, 2u); v4 += simd_shuffle_xor(v4, 1u); }
+        if (MT >= 6u) { v5 += simd_shuffle_xor(v5, 4u); v5 += simd_shuffle_xor(v5, 2u); v5 += simd_shuffle_xor(v5, 1u); }
+        if (MT >= 7u) { v6 += simd_shuffle_xor(v6, 4u); v6 += simd_shuffle_xor(v6, 2u); v6 += simd_shuffle_xor(v6, 1u); }
+        if (MT >= 8u) { v7 += simd_shuffle_xor(v7, 4u); v7 += simd_shuffle_xor(v7, 2u); v7 += simd_shuffle_xor(v7, 1u); }
         if (sl == 0u && row < N_out) {
             if (MT >= 1u) Y_blk[row] = half(v0);
             if (MT >= 2u) Y_blk[1u * N_out + row] = half(v1);
             if (MT >= 3u) Y_blk[2u * N_out + row] = half(v2);
             if (MT >= 4u) Y_blk[3u * N_out + row] = half(v3);
+            if (MT >= 5u) Y_blk[4u * N_out + row] = half(v4);
+            if (MT >= 6u) Y_blk[5u * N_out + row] = half(v5);
+            if (MT >= 7u) Y_blk[6u * N_out + row] = half(v6);
+            if (MT >= 8u) Y_blk[7u * N_out + row] = half(v7);
         }
     }
 }
@@ -3200,6 +3223,16 @@ kernel void nm( \
 DEF_B243_MT(gemv_b243_q35_m2, 2u)
 DEF_B243_MT(gemv_b243_q35_m3, 3u)
 DEF_B243_MT(gemv_b243_q35_m4, 4u)
+// W7-T1: single-pass M=5..8 decode GEMVs (for batched B=5..8 decode): one weight
+// read / LUT unpack pass for all M rows instead of full4 + remainder (which reads
+// weights twice for B=5..7) or two m4 passes (B=8). Per-row arithmetic order is
+// identical to m1..m4 (same 8-lane/group chain, group term, shuffle tree) ->
+// bit-exact vs M=1. Micro (gu_proj shape): M=8 is 1.14x more efficient per token
+// than M=4 (5.49 vs 4.81 TOP/s) by amortizing LUT/unpack over 8 rows.
+DEF_B243_MT(gemv_b243_q35_m5, 5u)
+DEF_B243_MT(gemv_b243_q35_m6, 6u)
+DEF_B243_MT(gemv_b243_q35_m7, 7u)
+DEF_B243_MT(gemv_b243_q35_m8, 8u)
 
 inline void b243_word4_old(const device uint4* lut, uint u,
     thread half4& w0, thread half4& w1, thread half4& w2, thread half4& w3, thread half4& w4) {
@@ -3430,7 +3463,11 @@ DEF_B243_PAIR(gemv_b243_pair_q35_m3, 3u)
     if (MT >= 1u) h0 = fma((WW), xp0[(XI)], h0); \
     if (MT >= 2u) h1 = fma((WW), xp1[(XI)], h1); \
     if (MT >= 3u) h2 = fma((WW), xp2[(XI)], h2); \
-    if (MT >= 4u) h3 = fma((WW), xp3[(XI)], h3);
+    if (MT >= 4u) h3 = fma((WW), xp3[(XI)], h3); \
+    if (MT >= 5u) h4 = fma((WW), xp4[(XI)], h4); \
+    if (MT >= 6u) h5 = fma((WW), xp5[(XI)], h5); \
+    if (MT >= 7u) h6 = fma((WW), xp6[(XI)], h6); \
+    if (MT >= 8u) h7 = fma((WW), xp7[(XI)], h7);
 
 template <uint MT, uint SG>
 inline void lm_head_b243_mt_impl(
@@ -3444,15 +3481,21 @@ inline void lm_head_b243_mt_impl(
     const uint ng = vp.y >> 7;
     const uint K4 = vp.y >> 2;
     float s0 = -INFINITY, s1 = -INFINITY, s2 = -INFINITY, s3 = -INFINITY;
+    float s4 = -INFINITY, s5 = -INFINITY, s6 = -INFINITY, s7 = -INFINITY;
     if (v < vp.x) {
         device const half4* const xp0 = reinterpret_cast<device const half4*>(X);
         device const half4* const xp1 = xp0 + ((MT >= 2u) ? K4 : 0u);
         device const half4* const xp2 = xp0 + ((MT >= 3u) ? 2u * K4 : 0u);
         device const half4* const xp3 = xp0 + ((MT >= 4u) ? 3u * K4 : 0u);
+        device const half4* const xp4 = xp0 + ((MT >= 5u) ? 4u * K4 : 0u);
+        device const half4* const xp5 = xp0 + ((MT >= 6u) ? 5u * K4 : 0u);
+        device const half4* const xp6 = xp0 + ((MT >= 7u) ? 6u * K4 : 0u);
+        device const half4* const xp7 = xp0 + ((MT >= 8u) ? 7u * K4 : 0u);
         device const uint2* rowA = WA + ulong(v) * (ng * 3u);
         device const ushort* rowB = WB + ulong(v) * ng;
         device const half* sr = S + ulong(v) * ng;
         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
         for (uint g = sl; g < ng; g += 8u) {
             const uint2 q0 = rowA[g * 3u + 0u];
             const uint2 q1 = rowA[g * 3u + 1u];
@@ -3461,6 +3504,7 @@ inline void lm_head_b243_mt_impl(
             const uint tail = uint(rowB[g]);
             const uint xbase = g * 32u;
             half4 h0 = 0.0h, h1 = 0.0h, h2 = 0.0h, h3 = 0.0h;
+            half4 h4 = 0.0h, h5 = 0.0h, h6 = 0.0h, h7 = 0.0h;
             #pragma clang loop unroll(full)
             for (uint wi = 0u; wi < 6u; ++wi) {
                 const uint u = words[wi];
@@ -3491,17 +3535,29 @@ inline void lm_head_b243_mt_impl(
             if (MT >= 2u) a1 += gemv_g128_group_term(h1, GS[1u * ng + g], sg);
             if (MT >= 3u) a2 += gemv_g128_group_term(h2, GS[2u * ng + g], sg);
             if (MT >= 4u) a3 += gemv_g128_group_term(h3, GS[3u * ng + g], sg);
+            if (MT >= 5u) a4 += gemv_g128_group_term(h4, GS[4u * ng + g], sg);
+            if (MT >= 6u) a5 += gemv_g128_group_term(h5, GS[5u * ng + g], sg);
+            if (MT >= 7u) a6 += gemv_g128_group_term(h6, GS[6u * ng + g], sg);
+            if (MT >= 8u) a7 += gemv_g128_group_term(h7, GS[7u * ng + g], sg);
         }
         if (MT >= 1u) { s0 = a0; s0 += simd_shuffle_xor(s0, 4u); s0 += simd_shuffle_xor(s0, 2u); s0 += simd_shuffle_xor(s0, 1u); }
         if (MT >= 2u) { s1 = a1; s1 += simd_shuffle_xor(s1, 4u); s1 += simd_shuffle_xor(s1, 2u); s1 += simd_shuffle_xor(s1, 1u); }
         if (MT >= 3u) { s2 = a2; s2 += simd_shuffle_xor(s2, 4u); s2 += simd_shuffle_xor(s2, 2u); s2 += simd_shuffle_xor(s2, 1u); }
         if (MT >= 4u) { s3 = a3; s3 += simd_shuffle_xor(s3, 4u); s3 += simd_shuffle_xor(s3, 2u); s3 += simd_shuffle_xor(s3, 1u); }
+        if (MT >= 5u) { s4 = a4; s4 += simd_shuffle_xor(s4, 4u); s4 += simd_shuffle_xor(s4, 2u); s4 += simd_shuffle_xor(s4, 1u); }
+        if (MT >= 6u) { s5 = a5; s5 += simd_shuffle_xor(s5, 4u); s5 += simd_shuffle_xor(s5, 2u); s5 += simd_shuffle_xor(s5, 1u); }
+        if (MT >= 7u) { s6 = a6; s6 += simd_shuffle_xor(s6, 4u); s6 += simd_shuffle_xor(s6, 2u); s6 += simd_shuffle_xor(s6, 1u); }
+        if (MT >= 8u) { s7 = a7; s7 += simd_shuffle_xor(s7, 4u); s7 += simd_shuffle_xor(s7, 2u); s7 += simd_shuffle_xor(s7, 1u); }
     }
     if (sl == 0u) {
         if (MT >= 1u) { sv[0u * RPT + sg_id * 4u + r] = s0; si[0u * RPT + sg_id * 4u + r] = v; }
         if (MT >= 2u) { sv[1u * RPT + sg_id * 4u + r] = s1; si[1u * RPT + sg_id * 4u + r] = v; }
         if (MT >= 3u) { sv[2u * RPT + sg_id * 4u + r] = s2; si[2u * RPT + sg_id * 4u + r] = v; }
         if (MT >= 4u) { sv[3u * RPT + sg_id * 4u + r] = s3; si[3u * RPT + sg_id * 4u + r] = v; }
+        if (MT >= 5u) { sv[4u * RPT + sg_id * 4u + r] = s4; si[4u * RPT + sg_id * 4u + r] = v; }
+        if (MT >= 6u) { sv[5u * RPT + sg_id * 4u + r] = s5; si[5u * RPT + sg_id * 4u + r] = v; }
+        if (MT >= 7u) { sv[6u * RPT + sg_id * 4u + r] = s6; si[6u * RPT + sg_id * 4u + r] = v; }
+        if (MT >= 8u) { sv[7u * RPT + sg_id * 4u + r] = s7; si[7u * RPT + sg_id * 4u + r] = v; }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint n_tgs = (vp.x + RPT - 1u) / RPT;
@@ -3527,6 +3583,12 @@ kernel void nm(device const half* X[[buffer(0)]], device const uint2* WA[[buffer
 DEF_LM_MT_B243(lm_head_b243_m2_argmax_q35, 2u, 4u)
 DEF_LM_MT_B243(lm_head_b243_m3_argmax_q35, 3u, 2u)
 DEF_LM_MT_B243(lm_head_b243_m4_argmax_q35, 4u, 2u)
+// W7-T1: multi-row (M=5..8) fused lm_head argmax for batched B=5..8 decode
+// (SG=2 -> RPT=8 vocab rows/TG, 64T, 8-row*8-float TG scratch <= 512 B).
+DEF_LM_MT_B243(lm_head_b243_m5_argmax_q35, 5u, 2u)
+DEF_LM_MT_B243(lm_head_b243_m6_argmax_q35, 6u, 2u)
+DEF_LM_MT_B243(lm_head_b243_m7_argmax_q35, 7u, 2u)
+DEF_LM_MT_B243(lm_head_b243_m8_argmax_q35, 8u, 2u)
 
 // R2 X-reuse variant for M=2/M=3 Base-243 lm_head argmax (experiment).
 #define LM_R2_APPLY(WA_, WB_, XI) \

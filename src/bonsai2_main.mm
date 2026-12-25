@@ -389,10 +389,12 @@ struct Q35Psos {
     id<MTLComputePipelineState> fused_norm_nb5, fused_fwht_nb5, fused_fwht_nb6, fused_swiglu_nb17;
     id<MTLComputePipelineState> q2_b243_m1 = nil, q2_b243_pair_m1 = nil, lm_arg_b243 = nil, embed_b243 = nil;
     id<MTLComputePipelineState> q2_b243_m2 = nil, q2_b243_m3 = nil, q2_b243_m4 = nil;
+    id<MTLComputePipelineState> q2_b243_m5 = nil, q2_b243_m6 = nil, q2_b243_m7 = nil, q2_b243_m8 = nil;
     id<MTLComputePipelineState> q2_b243_m2_r2 = nil, q2_b243_m3_r2 = nil;
     id<MTLComputePipelineState> q2_b243_pair_m3_r2 = nil;
     id<MTLComputePipelineState> q2_b243_pair_m2 = nil, q2_b243_pair_m3 = nil;
     id<MTLComputePipelineState> lm_arg_b243_m2 = nil, lm_arg_b243_m3 = nil, lm_arg_b243_m4 = nil;
+    id<MTLComputePipelineState> lm_arg_b243_m5 = nil, lm_arg_b243_m6 = nil, lm_arg_b243_m7 = nil, lm_arg_b243_m8 = nil;
     id<MTLComputePipelineState> lm_b243 = nil, lm_top2_b243 = nil;
     id<MTLComputePipelineState> lm_arg_b243_m2_r2 = nil, lm_arg_b243_m3_r2 = nil;
     id<MTLComputePipelineState> q2_b243_int8_mpp = nil, q2_b243_int8_mpp128 = nil;
@@ -470,6 +472,14 @@ static bool b243_r2_enabled() {
     static const bool on = !(e != nullptr && e[0] == '0' && e[1] == '\0');
     return on;
 }
+// W7-T1: single-pass M=5..8 decode GEMV / lm_head dispatch (weight/LUT read once
+// per step instead of full4+rem two-pass). BONSAI2_B243_MT_SINGLE=0 falls back to
+// the legacy full4+rem dispatch (for A/B parity checks).
+static bool b243_mt_single_enabled() {
+    static const char* e = std::getenv("BONSAI2_B243_MT_SINGLE");
+    static const bool on = !(e != nullptr && e[0] == '0' && e[1] == '\0');
+    return on;
+}
 static inline bool q35_slab_ok(const Q35Psos& ps, const Q2Proj& pr, uint32_t M) {
     if (!g_slab.enabled || ps.q2_slab_gemm == nil) return false;
     // v1 (2bit_g128) OTF W8A8 is already at ~55.4 TOP/s; the int8 scratch write
@@ -522,9 +532,28 @@ static void enc_slab_gemm_path(id<MTLComputeCommandEncoder> e, const Q35Psos& ps
 
 static void enc_q2(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MTLBuffer> x, id<MTLBuffer> gs,
                    id<MTLBuffer> xq, id<MTLBuffer> sx, const Q2Proj& pr, id<MTLBuffer> y, uint32_t M,
-                   bool prefill_fp16 = false) {
+                   bool prefill_fp16 = false, bool exact_decode = false) {
     const uint32_t ng = pr.K >> 7;
     if (pr.b243) {
+        // W7-T1: exact single-pass M=5..8 decode GEMV (M<8 also short verify/prefill rows;
+        // M==8 only for batched decode via exact_decode, prefill M>=8 stays W8A8 MPP).
+        if (M >= 5u && M <= 8u && (M < 8u || exact_decode) && b243_mt_single_enabled()) {
+            id<MTLComputePipelineState> p = (M == 5u) ? ps.q2_b243_m5 : (M == 6u) ? ps.q2_b243_m6
+                : (M == 7u) ? ps.q2_b243_m7 : ps.q2_b243_m8;
+            if (p != nil) {
+                Q35LinearParams lp{M, pr.N, pr.K, ng};
+                [e setComputePipelineState:p];
+                [e setBuffer:x offset:0 atIndex:0];
+                [e setBuffer:pr.wa offset:0 atIndex:1]; [e setBuffer:pr.wb offset:0 atIndex:2];
+                [e setBuffer:pr.s offset:0 atIndex:3];
+                [e setBuffer:y offset:0 atIndex:4];
+                [e setBuffer:gs offset:0 atIndex:5];
+                [e setBytes:&lp length:sizeof(lp) atIndex:6];
+                [e setBuffer:g_b243_lut offset:0 atIndex:7];
+                [e dispatchThreadgroups:MTLSizeMake((pr.N + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                return;
+            }
+        }
         // Base-243 opt-in layout. M>=8 prefill: W8A8 int8 OTF MPP (bit-exact B_tg bytes).
         if (M >= 8u) {
             if (!prefill_fp16 && ps.q2_int8_mpp != nil && ps.q2_b243_int8_mpp != nil &&
@@ -734,7 +763,8 @@ static void enc_fused_swiglu_q(id<MTLComputeCommandEncoder> e, const Q35Psos& ps
 
 static void enc_q2_pair(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MTLBuffer> x, id<MTLBuffer> gs,
                         id<MTLBuffer> xq, id<MTLBuffer> sx, const Q2Proj& pr1, id<MTLBuffer> y1,
-                        const Q2Proj& pr2, id<MTLBuffer> y2, uint32_t M, bool prefill_fp16 = false) {
+                        const Q2Proj& pr2, id<MTLBuffer> y2, uint32_t M, bool prefill_fp16 = false,
+                        bool exact_decode = false) {
     if (pr1.b243 || pr2.b243) {
         if (!pr1.b243 || !pr2.b243 || pr1.K != pr2.K)
             throw std::runtime_error("BQ350002 Base-243: pair kernel requires matched Base-243 projections");
@@ -761,8 +791,8 @@ static void enc_q2_pair(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MT
             [e dispatchThreadgroups:MTLSizeMake(n_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
             return;
         }
-        enc_q2(e, ps, x, gs, xq, sx, pr1, y1, M, prefill_fp16);
-        enc_q2(e, ps, x, gs, xq, sx, pr2, y2, M, prefill_fp16);
+        enc_q2(e, ps, x, gs, xq, sx, pr1, y1, M, prefill_fp16, exact_decode);
+        enc_q2(e, ps, x, gs, xq, sx, pr2, y2, M, prefill_fp16, exact_decode);
         return;
     }
     if (!prefill_fp16 && M >= 1u && M <= 3u && pr1.K == pr2.K) {
@@ -780,8 +810,8 @@ static void enc_q2_pair(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MT
         [e dispatchThreadgroups:MTLSizeMake(n_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         return;
     }
-    enc_q2(e, ps, x, gs, xq, sx, pr1, y1, M, prefill_fp16);
-    enc_q2(e, ps, x, gs, xq, sx, pr2, y2, M, prefill_fp16);
+    enc_q2(e, ps, x, gs, xq, sx, pr1, y1, M, prefill_fp16, exact_decode);
+    enc_q2(e, ps, x, gs, xq, sx, pr2, y2, M, prefill_fp16, exact_decode);
 }
 
 static void enc_norm_off(id<MTLComputeCommandEncoder> e, const Q35Psos& ps,
@@ -2809,6 +2839,10 @@ int main(int argc, char** argv) { @autoreleasepool {
         ps.q2_b243_m2 = make_pso(dev, lib, "gemv_b243_q35_m2");
         ps.q2_b243_m3 = make_pso(dev, lib, "gemv_b243_q35_m3");
         ps.q2_b243_m4 = make_pso(dev, lib, "gemv_b243_q35_m4");
+        ps.q2_b243_m5 = make_pso(dev, lib, "gemv_b243_q35_m5");
+        ps.q2_b243_m6 = make_pso(dev, lib, "gemv_b243_q35_m6");
+        ps.q2_b243_m7 = make_pso(dev, lib, "gemv_b243_q35_m7");
+        ps.q2_b243_m8 = make_pso(dev, lib, "gemv_b243_q35_m8");
         ps.q2_b243_m2_r2 = make_pso(dev, lib, "gemv_b243_q35_m2_r2");
         ps.q2_b243_m3_r2 = make_pso(dev, lib, "gemv_b243_q35_m3_r2");
         ps.q2_b243_pair_m2 = make_pso(dev, lib, "gemv_b243_pair_q35_m2");
@@ -2817,6 +2851,10 @@ int main(int argc, char** argv) { @autoreleasepool {
         ps.lm_arg_b243_m2 = make_pso(dev, lib, "lm_head_b243_m2_argmax_q35");
         ps.lm_arg_b243_m3 = make_pso(dev, lib, "lm_head_b243_m3_argmax_q35");
         ps.lm_arg_b243_m4 = make_pso(dev, lib, "lm_head_b243_m4_argmax_q35");
+        ps.lm_arg_b243_m5 = make_pso(dev, lib, "lm_head_b243_m5_argmax_q35");
+        ps.lm_arg_b243_m6 = make_pso(dev, lib, "lm_head_b243_m6_argmax_q35");
+        ps.lm_arg_b243_m7 = make_pso(dev, lib, "lm_head_b243_m7_argmax_q35");
+        ps.lm_arg_b243_m8 = make_pso(dev, lib, "lm_head_b243_m8_argmax_q35");
         ps.lm_arg_b243_m2_r2 = make_pso(dev, lib, "lm_head_b243_m2_argmax_r2_q35");
         ps.lm_arg_b243_m3_r2 = make_pso(dev, lib, "lm_head_b243_m3_argmax_r2_q35");
         ps.lm_b243 = make_pso(dev, lib, "lm_head_b243_logits_q35");
@@ -3038,7 +3076,7 @@ int main(int argc, char** argv) { @autoreleasepool {
         // B=4 rows when --mtp sized the scratch to max_k+1=3).
         const bool mt_multi_rows = batch_decode || !batch_spec_path.empty() || serve_port > 0;
         const uint32_t lm_mt_mult = mt_multi_rows
-            ? std::max<uint32_t>(4u, mtp_path.empty() ? 1u : (max_k + 1u))
+            ? std::max<uint32_t>(8u, mtp_path.empty() ? 1u : (max_k + 1u))
             : (mtp_path.empty() ? 1u : (max_k + 1u));
         id<MTLBuffer> tg_v = mk(std::size_t(lm_mt_mult) * lm_tgs * 4);
         id<MTLBuffer> tg_i = mk(std::size_t(lm_mt_mult) * lm_tgs * 4);
@@ -3104,7 +3142,10 @@ int main(int argc, char** argv) { @autoreleasepool {
             const NSUInteger koff = (kv_off_override >= 0)
                 ? NSUInteger(kv_off_override) : NSUInteger(solo_slot) * kv_slice_bytes;
             const float inv_sqrt_had = 1.0f / std::sqrt(float(hdr.had_block));
-            const bool fuse_base = (mode == 0) && (M >= 8u) && !prefill_fp16 &&
+            // W7-T1: batched multi-slot decode rows (b_slots != nullptr) need the exact
+            // bit-identical GEMV path even at B=8 (not the W8A8 int8 MPP prefill path).
+            const bool exact_dec = (b_slots != nullptr);
+            const bool fuse_base = (mode == 0) && (M >= 8u) && !prefill_fp16 && !exact_dec &&
                 ps.fused_norm_nb5 != nil && ps.fused_fwht_nb5 != nil && ps.fused_fwht_nb6 != nil &&
                 ps.fused_swiglu_nb17 != nil && ps.q2_int8_mpp != nil && hdr.had_block == 1024u &&
                 D == 5120u && vd == 6144u && (hdr.nh * hdr.hd) == 6144u && Dff == 17408u;
@@ -3256,25 +3297,25 @@ int main(int argc, char** argv) { @autoreleasepool {
                 enc_norm(e, ps, x_buf, (i == 0 || mode != 0) ? nil : proj_out, ly.in_norm, norm_buf, M, D, hdr.eps);
                 if (ly.is_linear) {
                     enc_fwht(e, ps, norm_buf, ly.gdn_signs, rot_buf, gs_buf, M, D, hdr.had_block, 0u);
-                    enc_q2_pair(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.in_qkv, qkv_buf, ly.in_z, z_buf, M, prefill_fp16);
+                    enc_q2_pair(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.in_qkv, qkv_buf, ly.in_z, z_buf, M, prefill_fp16, exact_dec);
                     do_ab(e, ly, M);
                     do_conv_rec(e, ly, M, snap_mode, saved_snaps);
                     enc_fwht(e, ps, attn_out, ly.out_signs, rot_buf, gs_buf, M, vd, hdr.had_block, 0u);
-                    enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.out_proj, proj_out, M, prefill_fp16);
+                    enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.out_proj, proj_out, M, prefill_fp16, exact_dec);
                 } else {
                     enc_fwht(e, ps, norm_buf, ly.qkv_signs, rot_buf, gs_buf, M, D, hdr.had_block, 0u);
-                    enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.qkv_proj, qkv_buf, M, prefill_fp16);
+                    enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.qkv_proj, qkv_buf, M, prefill_fp16, exact_dec);
                     if (b_slots != nullptr)
                         enc_q35_attn_batched(e, ps, hdr, ly, qkv_buf, attn_out, M, b_slots, b_pos, max_seq,
                                              kv_slice_halfs, attn_qrot, attn_part);
                     else
                         enc_q35_attn(e, ps, hdr, ly, qkv_buf, attn_out, M, pos, max_seq, attn_qrot, attn_part, koff);
                     enc_fwht(e, ps, attn_out, ly.o_signs, rot_buf, gs_buf, M, hdr.nh * hdr.hd, hdr.had_block, 0u);
-                    enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.o_proj, proj_out, M, prefill_fp16);
+                    enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.o_proj, proj_out, M, prefill_fp16, exact_dec);
                 }
                 enc_norm(e, ps, x_buf, proj_out, ly.post_norm, norm_buf, M, D, hdr.eps);
                 enc_fwht(e, ps, norm_buf, ly.gu_signs, rot_buf, gs_buf, M, D, hdr.had_block, 0u);
-                enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.gu_proj, gu_buf, M, prefill_fp16);
+                enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.gu_proj, gu_buf, M, prefill_fp16, exact_dec);
                 {
                     Q35FwhtParams fp{M, Dff, hdr.had_block, 0u, inv_sqrt_had, 0, 0, 0};
                     [e setComputePipelineState:ps.swiglu_fwht];
@@ -3283,7 +3324,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                     [e setBytes:&fp length:sizeof(fp) atIndex:4];
                     [e dispatchThreadgroups:MTLSizeMake(Dff / hdr.had_block, M, 1) threadsPerThreadgroup:MTLSizeMake(hdr.had_block >> 2, 1, 1)];
                 }
-                enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.down_proj, proj_out, M, prefill_fp16);
+                enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.down_proj, proj_out, M, prefill_fp16, exact_dec);
             }
         };
 
@@ -3293,7 +3334,10 @@ int main(int argc, char** argv) { @autoreleasepool {
             const uint32_t rpt = (M == 2u) ? 16u : 8u;
             uint32_t ntgs = (V + rpt - 1u) / rpt;
             if (lm_h.b243) {
-                id<MTLComputePipelineState> lmp = (M == 2u) ? ps.lm_arg_b243_m2 : (M == 3u) ? ps.lm_arg_b243_m3 : ps.lm_arg_b243_m4;
+                id<MTLComputePipelineState> lmp = (M == 2u) ? ps.lm_arg_b243_m2 : (M == 3u) ? ps.lm_arg_b243_m3
+                    : (M == 4u) ? ps.lm_arg_b243_m4 : (M == 5u) ? ps.lm_arg_b243_m5
+                    : (M == 6u) ? ps.lm_arg_b243_m6 : (M == 7u) ? ps.lm_arg_b243_m7
+                    : (M == 8u) ? ps.lm_arg_b243_m8 : ps.lm_arg_b243_m4;
                 if (b243_r2_enabled() && (M == 2u || M == 3u)) {
                     id<MTLComputePipelineState> rp = (M == 2u) ? ps.lm_arg_b243_m2_r2 : ps.lm_arg_b243_m3_r2;
                     if (rp != nil) { lmp = rp; ntgs = (V + 2u * rpt - 1u) / (2u * rpt); }
