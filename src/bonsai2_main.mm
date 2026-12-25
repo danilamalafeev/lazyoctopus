@@ -3310,7 +3310,7 @@ int main(int argc, char** argv) { @autoreleasepool {
         //   BONSAI2_BATCH_MTP_MINPOS_B2/B3/B4=N  per-batch minimum context position
         auto batch_mtp_allowed = [&](uint32_t active_b, uint32_t min_pos) -> bool {
             if (!batch_mtp || active_b < 2u || active_b > 4u) return false;
-            static const uint32_t kAutoMinPos[5] = {0u, 0u, 0u, 8192u, 0xFFFFFFFFu};
+            static const uint32_t kAutoMinPos[5] = {0u, 0u, 0u, 8192u, 0u};
             auto per_b_env = [](uint32_t b) -> const char* {
                 char key[40];
                 std::snprintf(key, sizeof(key), "BONSAI2_BATCH_MTP_MINPOS_B%u", b);
