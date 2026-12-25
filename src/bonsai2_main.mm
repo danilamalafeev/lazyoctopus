@@ -3298,11 +3298,9 @@ int main(int argc, char** argv) { @autoreleasepool {
         // pos 512/2048/4096/8192; .research/experiments/exp_161_*):
         //   B=2: wins at every position (1.09x-1.21x) -> minpos 0
         //   B=3: loses at 512/2048, neutral at 4096, wins at 8192 (+5.7%) -> minpos 8192
-        //   B=4: loses 512..4096 (-10%..-4%), +0.9% at 8192 (<2% bar) -> off
-        // After the Track-2 narrow-MPP M=8 backbone merge the M=8 verify row cost drops
-        // (M=2B=6/8 verify), so B=3/B=4 become profitable at every position; unlock with:
-        //   BONSAI2_BATCH_MTP_B=2,3,4            (explicit enable list, bypasses minpos)
-        //   BONSAI2_BATCH_MTP_MINPOS_B4=0        (per-B threshold; enables B=4 in auto mode)
+        //   B=4: Wave-8 Track-2 M=8 narrow MPP verify (M=2B=8) wins at every position
+        //        (v1 1.23-1.35x, v2 1.05-1.14x, pos 512/2048/4096/8192; exp_173/172 fixed
+        //        in prefill conv carryover) -> minpos 0
         // Env overrides (clean, precedence: explicit B list > per-B minpos > global minpos >
         // auto table):
         //   BONSAI2_BATCH_MTP_B="2,3,4"          explicit batch-size enable list
@@ -3310,7 +3308,7 @@ int main(int argc, char** argv) { @autoreleasepool {
         //   BONSAI2_BATCH_MTP_MINPOS_B2/B3/B4=N  per-batch minimum context position
         auto batch_mtp_allowed = [&](uint32_t active_b, uint32_t min_pos) -> bool {
             if (!batch_mtp || active_b < 2u || active_b > 4u) return false;
-            static const uint32_t kAutoMinPos[5] = {0u, 0u, 0u, 8192u, 0xFFFFFFFFu};
+            static const uint32_t kAutoMinPos[5] = {0u, 0u, 0u, 8192u, 0u};
             auto per_b_env = [](uint32_t b) -> const char* {
                 char key[40];
                 std::snprintf(key, sizeof(key), "BONSAI2_BATCH_MTP_MINPOS_B%u", b);
@@ -3370,6 +3368,10 @@ int main(int argc, char** argv) { @autoreleasepool {
                 const std::size_t kv_bytes = kv_slice_bytes * std::size_t(n_resident_slots);
                 ly.k_cache = [dev newBufferWithLength:kv_bytes options:MTLResourceStorageModeShared];
                 ly.v_cache = [dev newBufferWithLength:kv_bytes options:MTLResourceStorageModeShared];
+                {
+                    static const bool poison_kv = (std::getenv("BONSAI_POISON_BUFFERS") != nullptr);
+                    if (poison_kv) std::memset(ly.k_cache.contents, 0x7F, kv_bytes);
+                }
                 std::memset(ly.v_cache.contents, 0, kv_bytes);
                 weight_bytes += q2_weight_bytes(ly.qkv_proj) + q2_weight_bytes(ly.o_proj);
             }
@@ -3406,7 +3408,12 @@ int main(int argc, char** argv) { @autoreleasepool {
         if (profile_kernels == "prefill")
             max_m = std::max<uint32_t>(max_m, uint32_t(prompt.size()));
         if (!batch_specs.empty()) max_m = std::max<uint32_t>(max_m, batch_work_m);
-        auto mk = [&](std::size_t n) { return [dev newBufferWithLength:n options:MTLResourceStorageModeShared]; };
+        static const bool g_poison_buffers = (std::getenv("BONSAI_POISON_BUFFERS") != nullptr);
+        auto mk = [&](std::size_t n) {
+            id<MTLBuffer> b = [dev newBufferWithLength:n options:MTLResourceStorageModeShared];
+            if (g_poison_buffers && b != nil) std::memset(b.contents, 0x7F, b.length);
+            return b;
+        };
         // T19: when chunked prefill is enabled (plain CLI non-MTP path with M multiple of 256),
         // per-token work buffers only need one chunk's rows (max chunk length <= prefill_chunk),
         // cutting peak scratchpad RAM ~8x at pp4096/C=512. tok_buf still holds all prompt tokens
@@ -3537,7 +3544,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                     [e dispatchThreadgroups:(ab_b4 ? MTLSizeMake((hdr.nv + 15u) / 16u, Mm, 2) : MTLSizeMake((hdr.nv + 3u) / 4u, Mm, 2)) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 }
             };
-            auto do_conv_rec = [&](id<MTLComputeCommandEncoder> e, const Q35Layer& ly, uint32_t Mm, uint32_t snap_mode, bool& saved_snaps) {
+            auto do_conv_rec = [&](id<MTLComputeCommandEncoder> e, const Q35Layer& ly, uint32_t Mm, uint32_t snap_mode, bool& saved_snaps, uint32_t layer_idx) {
                 if (b_slots != nullptr && b_pair_alt != nullptr) {
                     // W7-T3: paired 2-token-per-slot verify (M = 2*npairs): causal conv with
                     // per-pair snapshot to alt slot after row 2p; per-pair GDN recurrence M=2
@@ -3637,6 +3644,16 @@ int main(int argc, char** argv) { @autoreleasepool {
                 }
                 uint32_t cp[4] = {Mm, conv_dim, snap_mode, ly.cur_slot};
                 const bool conv_par = (snap_mode == 0u && Mm >= 8u && ps.gdn_conv_par != nil);
+                if (conv_par) {
+                    static const char* sim_env = std::getenv("BONSAI_SIMULATE_CONV_RACE");
+                    if (sim_env != nullptr) {
+                        static const char* ly_env = std::getenv("BONSAI_SIM_RACE_LAYER");
+                        static const char* sl_env = std::getenv("BONSAI_SIM_RACE_SLOT");
+                        const bool ly_ok = (ly_env == nullptr) || (uint32_t(std::atoi(ly_env)) == layer_idx);
+                        const bool sl_ok = (sl_env == nullptr) || (uint32_t(std::atoi(sl_env)) == ly.cur_slot);
+                        if (ly_ok && sl_ok) cp[2] |= 0x80000000u;
+                    }
+                }
                 [e setComputePipelineState:conv_par ? ps.gdn_conv_par : ps.gdn_conv];
                 [e setBuffer:qkv_buf offset:0 atIndex:0]; [e setBuffer:ly.conv_w offset:0 atIndex:1];
                 [e setBuffer:ly.conv_pool offset:0 atIndex:2]; [e setBuffer:conv_out offset:0 atIndex:3];
@@ -3688,7 +3705,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                         enc_q2_preq(e, ps, xq_buf, sx_buf, ly.in_qkv, qkv_buf, M);
                         enc_q2_preq(e, ps, xq_buf, sx_buf, ly.in_z, z_buf, M);
                         do_ab(e, ly, M);
-                        do_conv_rec(e, ly, M, snap_mode, saved_snaps);
+                        do_conv_rec(e, ly, M, snap_mode, saved_snaps, i);
                         enc_fused_fwht_q(e, ps, attn_out, ly.out_signs, xq_buf, sx_buf, gs_buf, M, vd, inv_sqrt_had);
                         enc_q2_preq(e, ps, xq_buf, sx_buf, ly.out_proj, proj_out, M);
                     } else {
@@ -3713,7 +3730,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                     enc_fwht(e, ps, norm_buf, ly.gdn_signs, rot_buf, gs_buf, M, D, hdr.had_block, 0u);
                     enc_q2_pair(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.in_qkv, qkv_buf, ly.in_z, z_buf, M, prefill_fp16, exact_rows);
                     do_ab(e, ly, M);
-                    do_conv_rec(e, ly, M, snap_mode, saved_snaps);
+                    do_conv_rec(e, ly, M, snap_mode, saved_snaps, i);
                     enc_fwht(e, ps, attn_out, ly.out_signs, rot_buf, gs_buf, M, vd, hdr.had_block, 0u);
                     enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.out_proj, proj_out, M, prefill_fp16, exact_rows);
                 } else {

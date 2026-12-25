@@ -1116,6 +1116,7 @@ kernel void gdn_conv_silu_par_q35(
     if (c >= C || m0 >= M) return;
     const ulong slot_stride = 3ul * ulong(C);
     device const half* ci = conv_pool + ulong(p.w) * slot_stride;
+    const bool sim_race = (p.z & 0x80000000u) != 0u; // debug: simulate pre-fix last-block-first race
     const float w0 = conv_w[ulong(c) * 4u + 0u];
     const float w1 = conv_w[ulong(c) * 4u + 1u];
     const float w2 = conv_w[ulong(c) * 4u + 2u];
@@ -1125,8 +1126,10 @@ kernel void gdn_conv_silu_par_q35(
     #pragma clang loop unroll(full)
     for (int k = 0; k < 7; ++k) {
         const int mi = int(m0) - 3 + k;
-        if (mi < 0) xh[k] = ci[uint(3 + mi) * C + c];
-        else if (uint(mi) < M) xh[k] = qkv[ulong(mi) * C + c];
+        if (mi < 0) {
+            if (sim_race) xh[k] = qkv[ulong(uint(int(M) - 3 + k)) * C + c];
+            else xh[k] = ci[uint(3 + mi) * C + c];
+        } else if (uint(mi) < M) xh[k] = qkv[ulong(mi) * C + c];
         else xh[k] = half(0.0h);
     }
     #pragma clang loop unroll(full)
@@ -1136,7 +1139,10 @@ kernel void gdn_conv_silu_par_q35(
         const float y = s0 * w0 + s1 * w1 + s2 * w2 + x * w3;
         out[ulong(m0 + j) * C + c] = half(y / (1.0f + exp(-y)));
     }
-    if (m0 + 4u >= M) {
+    // Only the m0=0 block touches conv_pool (reads the old carry before this write), so
+    // there is no cross-threadgroup read/write race on the carryover pool. The new
+    // carryover is just the last 3 conv inputs qkv[M-3..M-1] (M >= 8 in this path).
+    if (m0 == 0u) {
         device half* co = conv_pool + ulong(s_out[0]) * slot_stride;
         #pragma clang loop unroll(full)
         for (int k = 0; k < 3; ++k) {
