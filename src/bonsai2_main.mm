@@ -1009,16 +1009,22 @@ static void enc_q35_attn(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, cons
         const bool use_mh = (hdr.nh == 6u * hdr.nkv && ps.split_mh1 != nil);
         const uint32_t nsplits = use_mh ? q35_split_n(pos) : 16u;
         if (use_mh) {
-            [e setComputePipelineState:(M == 1u) ? ps.split_mh1
-                                  : (M == 2u) ? ps.split_mh2
-                                  : (M == 3u) ? ps.split_mh3 : ps.split_mh4];
-            [e setBuffer:q_rot offset:0 atIndex:0];
-            [e setBuffer:ly.k_cache offset:kv_off atIndex:1]; [e setBuffer:ly.v_cache offset:kv_off atIndex:2];
-            [e setBuffer:part offset:0 atIndex:3];
-            [e setBytes:&ap length:sizeof(ap) atIndex:4];
-            const uint32_t ns = nsplits;
-            [e setBytes:&ns length:sizeof(ns) atIndex:5];
-            [e dispatchThreadgroups:MTLSizeMake(hdr.nkv, nsplits, 1) threadsPerThreadgroup:MTLSizeMake(192, 1, 1)];
+            // Exact parity: MT=2..4 shared-KV Split-KV templates can differ from mh1
+            // by a 1-ULP FMA-contraction/reduction rounding on near-tie tokens (CLI base
+            // M=1 vs MTP K=2 verify near-tie "4"/"5"). Run each verify row through the
+            // exact mh1 template (same kernel/arithmetic as base M=1) and keep the
+            // existing [M, nh, nsplits, 260] part layout consumed by the M-row reduce.
+            for (uint32_t mm = 0u; mm < M; ++mm) {
+                Q35AttnParams pm = ap; pm.M = 1u; pm.pos = pos + mm;
+                [e setComputePipelineState:ps.split_mh1];
+                [e setBuffer:q_rot offset:NSUInteger(mm) * hdr.nh * hdr.hd * 2u atIndex:0];
+                [e setBuffer:ly.k_cache offset:kv_off atIndex:1]; [e setBuffer:ly.v_cache offset:kv_off atIndex:2];
+                [e setBuffer:part offset:NSUInteger(mm) * hdr.nh * nsplits * 260u * 4u atIndex:3];
+                [e setBytes:&pm length:sizeof(pm) atIndex:4];
+                const uint32_t ns = nsplits;
+                [e setBytes:&ns length:sizeof(ns) atIndex:5];
+                [e dispatchThreadgroups:MTLSizeMake(hdr.nkv, nsplits, 1) threadsPerThreadgroup:MTLSizeMake(192, 1, 1)];
+            }
         } else {
             [e setComputePipelineState:(M == 1u) ? ps.split_stage1
                                   : (M == 2u) ? ps.split_stage1_b2
