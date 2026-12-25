@@ -16,6 +16,16 @@ Zero-dependency C++20 + Metal 4.1 inference engine for 27B ternary `Qwen3.5` / `
 - **`603.1` / `639.3 tok/s`** live HTTP serve aggregate throughput (prompt+gen) at **`4×16K`** (`11.24 GiB`) and **`8×8K`** (`12.26 GiB`) concurrent slots.
 - **`0.0208% / 0.0207%` NRMSE** vs FP32 exact reference (`v1` / `v2`), **`100%` greedy agreement** (`128/128`), **`279` unit gates**, and `MTL_SHADER_VALIDATION=1` clean.
 
+## Live Demos
+
+Real-time (`1.0×`) recordings from live `bonsai2_llm --serve` on an Apple M5 Pro (no timelapse, no synthetic metrics):
+
+- **Single-stream `B=1` (27B, `v2 Base-243` + MTP, 1 slot):** [▶ `demo_1_chat_final.mp4`](demo_1_chat_final.mp4) — 12.9 s, `59.4 tok/s`, `TTFT 441 ms`, `RSS 6.91 GiB`; live `LazySegTree` C++20 generation.
+- **8-slot swarm `B=8` (`v1 2-bit`, `8×8K`, 8 slots):** [▶ `demo_8_sorts_final.mp4`](demo_8_sorts_final.mp4) — 20.7 s, 8 concurrent sorting algorithms, `8/8 PASS 50/50`, `Avg 69.5 | Peak 80.0 tok/s`, `RSS 10.86 GiB`.
+
+<video src="demo_1_chat_final.mp4" controls muted playsinline width="49%"></video>
+<video src="demo_8_sorts_final.mp4" controls muted playsinline width="49%"></video>
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/throughput_scaling_dark.png">
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/throughput_scaling_light.png">
