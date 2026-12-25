@@ -23,8 +23,9 @@ Real-time (`1.0×`) recordings from live `bonsai2_llm --serve` on an Apple M5 Pr
 - **Single-stream `B=1` (27B, `v2 Base-243` + MTP, 1 slot):** [▶ `demo_1_chat_final.mp4`](demo_1_chat_final.mp4) — 12.9 s, `59.4 tok/s`, `TTFT 441 ms`, `RSS 6.91 GiB`; live `LazySegTree` C++20 generation.
 - **8-slot swarm `B=8` (`v1 2-bit`, `8×8K`, 8 slots):** [▶ `demo_8_sorts_final.mp4`](demo_8_sorts_final.mp4) — 20.7 s, 8 concurrent sorting algorithms, `8/8 PASS 50/50`, `Avg 69.5 | Peak 80.0 tok/s`, `RSS 10.86 GiB`.
 
-<video src="demo_1_chat_final.mp4" controls muted playsinline width="49%"></video>
-<video src="demo_8_sorts_final.mp4" controls muted playsinline width="49%"></video>
+| Single-stream `B=1` | 8-slot swarm `B=8` |
+| :---: | :---: |
+| [![Single-stream B=1 live demo](demo_1_chat_final.gif)](demo_1_chat_final.mp4) | [![8-slot swarm B=8 live demo](demo_8_sorts_final.gif)](demo_8_sorts_final.mp4) |
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/throughput_scaling_dark.png">
