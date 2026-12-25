@@ -76,8 +76,8 @@ Same **Apple M5 Pro (20 GPU cores, 48 GB unified memory, measured 289.30 GB/s DR
 
 | Case | Model | Slots | Max seq | Prompt len | Gen tok | Wall s | Total tok/s (prompt+gen) | Gen tok/s | Peak RSS GiB | max_b / slots | Status |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
-| v2:4x16K | v2 | 4 | 16384 | 16352 | 16 | 108.4 | 603.9 | 0.59 | 11.242 | 4/4 | ok |
-| v2:8x8K | v2 | 8 | 8192 | 8160 | 16 | 102.2 | 639.8 | 1.25 | 12.264 | 8/8 | ok |
+| v2:4x16K | v2 | 4 | 16384 | 16352 | 16 | 108.6 | 603.1 | 0.59 | 11.238 | 4/4 | ok |
+| v2:8x8K | v2 | 8 | 8192 | 8160 | 16 | 102.3 | 639.3 | 1.25 | 12.264 | 8/8 | ok |
 
 Launch flags: `--mtp ... --batch-decode --batch-mtp --slots N --prefix-pool N --prefix-pool-mb 2048 --serve 8080 --max-seq 16384|8192 --max-new 64` (v2 Base-243 model). MLX `mlx_vlm` is single-stream only and cannot serve concurrent slots; its single-stream decode is the aggregate baseline in the tables above.
 
@@ -326,6 +326,7 @@ models/                    # (gitignored) BQ35 v1/v2 + BM2 MTP + LOCT models
 
 - `.research/FINAL_BENCH_VS_MLX.md` — final Release Closure interleaved MLX A/B (B=1/B=4/B=8, v1/v2, RSS, 4×16K/8×8K serve).
 - `.research/exp_172_root_cause.md` — root cause, deterministic replay, fix, 100/100 stress + validation.
+- `.research/serve_batch_mtp_parity_fix.md` — dynamic serve batch-size mixing / solo scratch GDN export fix.
 - `.research/wave8_mma_report.md` — Wave-8 Step 0 microbenchmark, narrow MPP, batched MTP, quality/gate artifacts.
 - `.research/wave7_100tps_report.md` — Wave-7 B=1..8 scaling, exact parity fixes, serve pool.
 - `.research/exp_*` — experiment cards, dead ends (`.research/DEAD_ENDS.md`).
