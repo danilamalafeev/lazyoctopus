@@ -474,8 +474,9 @@ def mode_mtp(args) -> int:
                               mtp=True, draft_k=1, batch_mtp=True, force_bmtp_env=True,
                               extra_flags=flags)
             overall &= compare_runs(f"{mname} B={B} join/leave", plain_c, cand_c, specs_c)
-    # (d) default auto-gate sanity: with M=8 narrow MPP, B=2 and B=4 speculate at
-    # pos<8192; B=3 remains gated off at pos<8192 (only pos>=8192).
+    # (d) default auto-gate sanity: B=2 speculates at pos<8192; B=3/4 stay off by
+    # default (B=4 MTP wins on uniform long prompts but stays opt-in until the open
+    # mixed short/long intermittent parity bug exp_172 is fixed).
     model = resolve_models(args)[-1][1]
     if not args.engine_flag:  # env-free default-gate probe only on the stock path
         specs_g = [{"prompt": tbd.lcg_prompt(300, 5 + k), "max_new": 12} for k in range(4)]
@@ -491,8 +492,8 @@ def mode_mtp(args) -> int:
         ok_gate = (b2["rc"] == 0 and b3["rc"] == 0 and b4["rc"] == 0 and
                    int(b2["stats"].get("mtp_batched_rounds", 0)) > 0 and
                    int(b3["stats"].get("mtp_batched_rounds", 0)) == 0 and
-                   int(b4["stats"].get("mtp_batched_rounds", 0)) > 0)
-        print(f"{'PASS' if ok_gate else 'FAIL'} default auto-gate B=2 on / B=3 off / B=4 on at pos<8192 "
+                   int(b4["stats"].get("mtp_batched_rounds", 0)) == 0)
+        print(f"{'PASS' if ok_gate else 'FAIL'} default auto-gate B=2 on / B=3,4 off at pos<8192 "
               f"(rounds: B2={int(b2['stats'].get('mtp_batched_rounds',0))} "
               f"B3={int(b3['stats'].get('mtp_batched_rounds',0))} "
               f"B4={int(b4['stats'].get('mtp_batched_rounds',0))})")
