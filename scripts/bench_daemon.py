@@ -134,6 +134,13 @@ SUITES = {
         "primary": "gpu_tok_s",
         "secondary": "wall_tok_s",
     },
+    # Phase-0/dev probe: daemon-serialized arbitrary executable inside a worktree.
+    # Payload must include probe_argv (list of strings, argv[0] relative to worktree).
+    "probe": {
+        "kind": "probe",
+        "primary": "elapsed_s",
+        "secondary": "elapsed_s",
+    },
 }
 
 MODEL_8B = "models/ternary-bonsai-8b.loct"
@@ -405,6 +412,8 @@ class BenchDaemon:
                 "unit_gates": bool(payload.get("unit_gates", False)),
                 "validate": bool(payload.get("validate", False)),
                 "primary_metric": str(payload.get("primary_metric") or "").strip(),
+                "probe_argv": list(payload.get("probe_argv") or []),
+                "probe_timeout": int(payload.get("probe_timeout") or 1800),
                 "submitted_at": now_iso(),
                 "result": None,
                 "error": "",
@@ -473,6 +482,19 @@ class BenchDaemon:
         if not os.path.isdir(wt):
             return {**meta, "verdict": "FAIL_ERROR", "error": f"worktree not found: {wt}",
                     "elapsed_s": round(time.time() - t0, 2)}
+
+        if suite == "probe":
+            argv = job.get("probe_argv") or []
+            if not argv or not all(isinstance(x, str) for x in argv):
+                return {**meta, "verdict": "FAIL_ERROR", "error": "probe suite requires nonempty probe_argv list[str]",
+                        "elapsed_s": round(time.time() - t0, 2)}
+            r = self._run(argv, wt, timeout=int(job.get("probe_timeout") or 1800))
+            ok = (r["rc"] == 0 and not r["timeout"])
+            return {**meta, "verdict": "PASS_PROBE" if ok else "FAIL_PROBE",
+                    "parity": "N/A", "primary_metric": "elapsed_s",
+                    "rc": r["rc"], "timeout": r["timeout"],
+                    "elapsed_s": round(r["elapsed"], 3),
+                    "stdout": r["stdout"], "stderr": r["stderr"]}
 
         # unit_gates standalone suite
         if suite == "unit_gates":

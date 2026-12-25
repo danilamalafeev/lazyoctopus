@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Render publication-ready Apple M5 Pro Stage 10 chart: Ours vs Official Apple MLX.
+"""Render the publication-ready Apple M5 Pro chart: Ours vs Official Apple MLX.
 
-Reads `.research/mlx_stage10_results.json` when present (all 10 Stage 10 cases:
-pp512/pp2048/pp4096/pp8192 prefill + pos2048/pos4096/pos8192 Base & Adaptive MTP,
-plus memory/load metrics), with a built-in verified fallback matching
-`.research/mlx_stage10_summary.md`. Zero deps beyond Pillow (PIL).
+Covers all 10 long-context cases (pp512/pp2048/pp4096/pp8192 prefill +
+pos2048/pos4096/pos8192 Base & Adaptive MTP) plus memory/load metrics,
+with a built-in verified fallback. Zero deps beyond Pillow (PIL).
 """
 from __future__ import annotations
 
@@ -32,7 +31,7 @@ C_AMBER_BG = "#FFFBEB"
 C_AMBER_BORDER = "#F59E0B"
 C_AMBER_TEXT = "#92400E"
 
-# Verified fallback numbers from .research/mlx_stage10_summary.md
+# Verified fallback numbers matching the benchmark summary
 FALLBACK_SUMMARY = {
     "prefill": [
         {"case": "pp512", "prompt_len": 512, "ours_prefill_tok_s": 671.30, "mlx_prefill_tok_s": 435.51,
@@ -76,7 +75,6 @@ FALLBACK_SUMMARY = {
     "parity": [],
 }
 FALLBACK_META = {
-    "tag": "stage10",
     "generated_at": "2026-12-24T17:15:30+03:00",
     "mlx": {"selected": {"mlx_vlm_version": "0.7.4", "mlx_version": "0.32.3", "python_version": "3.12.7"}},
 }
@@ -204,17 +202,16 @@ def render(out_path: pathlib.Path, summary: dict, meta: dict) -> None:
     mlx_vlm_v = sel.get("mlx_vlm_version") or "0.7.4"
     mlx_v = sel.get("mlx_version") or "0.32.3"
     py_v = sel.get("python_version") or "3.12.7"
-    tag = meta.get("tag") or "stage10"
 
     # ---------------- Header ----------------
     d.text((56, 28),
-           "Ternary-Bonsai-2.5-27B on Apple M5 Pro — Ours vs Official Apple MLX (Stage 10 long-context)",
+           "Ternary-Bonsai-2.5-27B on Apple M5 Pro — Ours vs Official Apple MLX (long-context)",
            font=f_title, fill=C_TEXT)
     d.text((56, 86),
-           "Same deterministic prompt ids (bench_daemon formula)  •  greedy temp=0  •  Stage 10 ours: chunked prefill C=512 + OTF W8A8 MPP  •  MLX runtime unchanged",
+           "Same deterministic prompt ids  •  greedy temp=0  •  our engine: chunked prefill C=512 + OTF W8A8 MPP  •  MLX measured as-is",
            font=f_sub, fill=C_SUB)
     d.text((56, 114),
-           f"Ours: bonsai2_llm (research/integration, Stage 10)   |   MLX: mlx-vlm {mlx_vlm_v} + PrismML bundled runtime (mlx {mlx_v}, python {py_v})   |   tag: {tag}",
+           f"Ours: bonsai2_llm   |   MLX: mlx-vlm {mlx_vlm_v} + PrismML bundled runtime (mlx {mlx_v}, python {py_v})",
            font=f_env, fill=C_SUB)
     d.line([(56, 146), (W - 56, 146)], fill=C_BORDER, width=2)
 
@@ -455,14 +452,14 @@ def render(out_path: pathlib.Path, summary: dict, meta: dict) -> None:
 
     bullets = [
         "Exact greedy token parity: prefill 8/8 tokens on pp512/pp2048/pp4096/pp8192; decode 32/32 on pos2048/4096/8192 Base & Adaptive MTP; ours Base vs Adaptive MTP 32/32.",
-        "Ours Stage 10: chunked prefill C=512 (M>512, M%256==0) + OTF ternary→int8 W8A8 MPP prefill; MTP prefill tail-only; Adaptive MTP k∈{1,2}, thr=2.0 (accept 100.0% / 95.2% / 90.9% at 2K/4K/8K).",
+        "Our prefill: chunked C=512 (M>512, M%256==0) + OTF ternary→int8 W8A8 MPP; MTP prefill tail-only; Adaptive MTP k∈{1,2}, thr=2.0 (accept 100.0% / 95.2% / 90.9% at 2K/4K/8K).",
         "Ours computes last-token lm_head only; TTFT = GPU command-buffer time (prefill + lm_head/argmax); decode GPU = GPUStartTime/GPUEndTime, Wall = end-to-end.",
         f"MLX runtime: mlx-vlm {mlx_vlm_v} + PrismML bundled runtime (mlx {mlx_v}, python {py_v}, numpy 2.2.6); single-pass prefill; MLX TTFT = synced wall incl. input prep + first token (no separate GPU timer).",
         "MLX MTP: bundled PrismML v2 head, draft_block_size 2 (K=1) / 3 (K=2); best block bs3 (K=2) wins every 2K/4K/8K case and is plotted. Ours adaptive K∈{1,2}.",
         "MLX warmup: one untimed stream_generate per worker (min(128,P) tokens, max_new≥4, same mode/block path) absorbs Metal/JIT compile; ours compiles shaders during model load before TTFT.",
         "EOS stopping disabled with a never-stop callable so both emit exactly max_new tokens (HF generation_config eos includes 248046, prompt's first generated token; ours header eos=248044).",
         "Prompt ids fed directly to both engines: ((i*1103515245+12345)%50000)+100 (bench_daemon deterministic formula); greedy temp=0.",
-        "Stage 10 adds pp8192 (P=8192, max_new 8, max_seq 12288) and pos8192 Base/MTP (max_new 32, max_seq 12288). MLX 8K fits: allocator peak 23.547 GB.",
+        "Long-context cases include pp8192 (P=8192, max_new 8, max_seq 12288) and pos8192 Base/MTP (max_new 32, max_seq 12288). MLX 8K fits: allocator peak 23.547 GB.",
         "MLX env: system python + pure-python mlx_lm overlay from uv tool env + scipy/sklearn import shim only when scipy fails under numpy2 ABI; no packages modified.",
     ]
     by_text = dy + 74
@@ -488,7 +485,7 @@ def render(out_path: pathlib.Path, summary: dict, meta: dict) -> None:
         "MLX is measured as-is — this inflates MLX prefill TTFT and allocator peak (23.547 GB peak vs 8.839 GB active).  "
         "Methodology: identical deterministic prompt ids ((i*1103515245+12345)%50000)+100 fed directly as token ids to both engines; "
         "greedy temp=0; EOS stopping disabled (never-stop) so both emit exactly max_new tokens; untimed warmup per MLX worker; "
-        "ours Stage 10 single binary build.  Exact greedy token parity on all prefill (8/8) and decode (32/32) cases; "
+        "ours: single binary build.  Exact greedy token parity on all prefill (8/8) and decode (32/32) cases; "
         "10/10 ours rows and 13/13 MLX rows ok."
     )
     lines = _wrap(d, foot, f_foot, fw - 44)
@@ -499,9 +496,8 @@ def render(out_path: pathlib.Path, summary: dict, meta: dict) -> None:
 
     # ---------------- Footer ----------------
     d.line([(56, 1712), (W - 56, 1712)], fill=C_BORDER, width=1)
-    gen = meta.get("generated_at", "")
     d.text((56, 1724),
-           f"Source: .research/mlx_stage10_results.json / mlx_stage10_summary.md  •  generated {gen}  •  Ours vs Official Apple MLX, Apple M5 Pro (20 GPU cores, 48 GB Unified Memory, 289.3 GB/s ceiling)",
+           "Ours vs Official Apple MLX — Apple M5 Pro (20 GPU cores, 48 GB Unified Memory, 289.3 GB/s ceiling)",
            font=f_small, fill=C_SUB)
     d.text((W - 56, 1724),
            "Generated by scripts/plot_mlx_stage10.py  •  GPU = GPUStartTime/GPUEndTime; Wall = end-to-end",

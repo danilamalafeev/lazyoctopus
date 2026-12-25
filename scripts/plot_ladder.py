@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate the Apple M5 Pro scaling ladder & 27B Stage 10 hero plot.
+"""Generate the Apple M5 Pro scaling ladder & 27B hero plot.
 
 Primary renderer: Pillow (zero external deps beyond Pillow, matching the repo's
 `bench_mlx_stage9.py` chart style). If Pillow is unavailable, falls back to the
@@ -28,7 +28,7 @@ C_AMBER_BG = "#FEF3C7"
 C_AMBER_BORDER = "#F59E0B"
 C_AMBER_TEXT = "#92400E"
 
-# Final Stage 10 numbers (source: .research/mlx_stage10_summary.md / results.json)
+# Verified numbers matching the benchmark summary and results
 DECODE_LADDER = [
     # (line1, line2, gpu, wall, accelerated)
     ("Falcon-E-1B-Instruct", "(Llama, base243)", 423.6, 422.6, False),
@@ -42,14 +42,14 @@ DECODE_LADDER = [
     ("Bonsai-2.5-27B Base", "(M=1)", 32.8, 32.7, False),
 ]
 
-PREFILL_STAGE10 = [
+PREFILL_27B = [
     ("pp512", 512, 671.3, 762.7),
     ("pp2048", 2048, 646.4, 3168.5),
     ("pp4096", 4096, 605.6, 6763.8),
     ("pp8192", 8192, 537.0, 15255.7),
 ]
 
-DECODE_STAGE10 = [
+DECODE_27B = [
     # (line1, line2, gpu, wall, accelerated)
     ("Short prompt", "Base", 32.8, 32.7, False),
     ("Short prompt", "Adaptive MTP", 57.5, 56.3, True),
@@ -67,7 +67,7 @@ def _font(size: int, bold: bool = False):
 
     candidates = []
     mpl_ttf = pathlib.Path("/opt/anaconda3/lib/python3.12/site-packages/matplotlib/mpl-data/fonts/ttf")
-    for base in (mpl_ttf, pathlib.Path("/Users/danilamalafeev/.local/lib/python3.12/site-packages/matplotlib/mpl-data/fonts/ttf")):
+    for base in (mpl_ttf, pathlib.Path.home() / ".local/lib/python3.12/site-packages/matplotlib/mpl-data/fonts/ttf"):
         name = "DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf"
         candidates.append(str(base / name))
     if bold:
@@ -162,7 +162,7 @@ def render_pil(out_path: pathlib.Path) -> None:
            "Ternary Metal Engine — Apple M5 Pro (20 GPU Cores, 48 GB Unified Memory, 289.3 GB/s Ceiling)",
            font=f_title, fill=C_TEXT)
     d.text((56, 88),
-           "Live end-to-end decode (GPU / Wall tok/s)  •  Stage 10 Ternary-Bonsai-2.5-27B prefill & long-context Adaptive MTP  •  exact greedy parity",
+           "Live end-to-end decode (GPU / Wall tok/s)  •  Ternary-Bonsai-2.5-27B prefill & long-context Adaptive MTP  •  exact greedy parity",
            font=f_sub, fill=C_SUB)
     d.line([(56, 138), (W - 56, 138)], fill=C_BORDER, width=2)
 
@@ -227,19 +227,19 @@ def render_pil(out_path: pathlib.Path) -> None:
     n1 = ("Cross-model SpecDec: 1.7B draft → 8B target, K=2 = 126.8 GPU / 122.8 Wall tok/s vs 8B base 114.8 / 114.7 "
           "(1.10× / 1.07×), 64/64 exact greedy parity.")
     n2 = ("27B short prompt: Base 32.8 / 32.7, Adaptive MTP 57.5 / 56.3 tok/s GPU / Wall.  "
-          "Stage 10 pos2048 Adaptive MTP: 59.1 / 57.9 tok/s.")
+          "pos2048 Adaptive MTP: 59.1 / 57.9 tok/s.")
     d.text((ax + 24, ay + ah - 76), n1, font=f_note, fill=C_SUB)
     d.text((ax + 24, ay + ah - 48), n2, font=f_note, fill=C_SUB)
 
     # =====================================================================
-    # Panel B: 27B Stage 10 prefill + Adaptive MTP
+    # Panel B: 27B prefill + Adaptive MTP
     # =====================================================================
     bx, by, bw, bh = 1760, 160, 1184, 1014
-    panel(bx, by, bw, bh, "B. Ternary-Bonsai-2.5-27B — Stage 10",
+    panel(bx, by, bw, bh, "B. Ternary-Bonsai-2.5-27B",
           "Chunked prefill (C=512) + OTF W8A8 MPP, and Adaptive MTP K∈{1,2}")
 
     # Badge: pp512 range
-    badge_txt = "Stage 10 pp512 prefill: 671–682 tok/s"
+    badge_txt = "pp512 prefill: 671–682 tok/s"
     bw_badge = int(d.textlength(badge_txt, font=f_badge)) + 34
     bx_badge = bx + bw - bw_badge - 24
     by_badge = by + 22
@@ -262,9 +262,9 @@ def render_pil(out_path: pathlib.Path) -> None:
         d.text((p_left - 10, gy), f"{tick}", font=f_tick, fill=C_SUB, anchor="rm")
     d.text((bx + 22, (p_top + p_bottom) / 2), "tok/s", font=f_axis, fill=C_SUB, anchor="lm")
 
-    p_group = (p_right - p_left) / len(PREFILL_STAGE10)
+    p_group = (p_right - p_left) / len(PREFILL_27B)
     p_bar_w = 112
-    for i, (case, plen, tps, ttft) in enumerate(PREFILL_STAGE10):
+    for i, (case, plen, tps, ttft) in enumerate(PREFILL_27B):
         cx = p_left + p_group * (i + 0.5)
         x0 = cx - p_bar_w / 2
         y0 = py_of(tps)
@@ -289,10 +289,10 @@ def render_pil(out_path: pathlib.Path) -> None:
         d.text((q_left - 10, gy), f"{tick}", font=f_tick, fill=C_SUB, anchor="rm")
     d.text((bx + 22, (q_top + q_bottom) / 2), "tok/s", font=f_axis, fill=C_SUB, anchor="lm")
 
-    q_group = (q_right - q_left) / len(DECODE_STAGE10)
+    q_group = (q_right - q_left) / len(DECODE_27B)
     q_bar_w = 62
     q_gap = 8
-    for i, (l1, l2, gpu, wall, accel) in enumerate(DECODE_STAGE10):
+    for i, (l1, l2, gpu, wall, accel) in enumerate(DECODE_27B):
         cx = q_left + q_group * (i + 0.5)
         g_col = C_MTP_GPU if accel else C_GPU
         w_col = C_MTP_WALL if accel else C_WALL
@@ -329,7 +329,7 @@ def render_pil(out_path: pathlib.Path) -> None:
     # Footer
     # =====================================================================
     d.line([(56, 1194), (W - 56, 1194)], fill=C_BORDER, width=1)
-    foot_l = "Source: .research/mlx_stage10_summary.md + repo benchmark records  •  Stage 10 pp512 range 671–682 tok/s (summary 671.30)"
+    foot_l = "Apple M5 Pro benchmark results  •  pp512 prefill 671–682 tok/s (summary 671.30)"
     foot_r = "Generated by scripts/plot_ladder.py  •  GPU = GPUStartTime/GPUEndTime; Wall = end-to-end"
     d.text((56, 1208), foot_l, font=f_foot, fill=C_SUB)
     d.text((W - 56, 1208), foot_r, font=f_foot, fill=C_SUB, anchor="ra")
@@ -384,15 +384,15 @@ def render_matplotlib(out_path: pathlib.Path) -> None:
     ax1.spines["right"].set_visible(False)
     ax1.legend(loc="lower right", frameon=True, facecolor="#FFFFFF", edgecolor="#CBD5E1", fontsize=8.4)
 
-    cats = [r[0] for r in PREFILL_STAGE10]
+    cats = [r[0] for r in PREFILL_27B]
     x = np.arange(len(cats))
-    ax2.bar(x, [r[2] for r in PREFILL_STAGE10], width=0.56, color="#0F766E", zorder=3)
-    for xi, r in zip(x, PREFILL_STAGE10):
+    ax2.bar(x, [r[2] for r in PREFILL_27B], width=0.56, color="#0F766E", zorder=3)
+    for xi, r in zip(x, PREFILL_27B):
         ax2.text(xi, r[2] + 12, f"{r[2]:.1f}", ha="center", va="bottom", fontsize=8.6, fontweight="bold", color="#0F172A")
     ax2.set_xticks(x)
     ax2.set_xticklabels(cats, fontsize=9.2, color="#1E293B")
     ax2.set_ylabel("Prefill tokens / sec", fontsize=9.4, color="#334155")
-    ax2.set_title("B. 27B Stage 10 Prefill (pp512 671–682 tok/s)", pad=12, color="#0F172A")
+    ax2.set_title("B. 27B Prefill (pp512 671–682 tok/s)", pad=12, color="#0F172A")
     ax2.set_ylim(0, 790)
     ax2.grid(axis="y", linestyle="--", alpha=0.55, color="#CBD5E1", zorder=0)
     ax2.spines["top"].set_visible(False)

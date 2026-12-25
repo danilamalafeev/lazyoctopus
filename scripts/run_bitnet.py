@@ -5,8 +5,9 @@ import pathlib
 import subprocess
 from tokenizers import Tokenizer
 
-DEFAULT_SNAP = (
-    "/Users/danilamalafeev/.cache/huggingface/hub/"
+DEFAULT_SNAP = str(
+    pathlib.Path.home()
+    / ".cache/huggingface/hub/"
     "models--microsoft--bitnet-b1.58-2B-4T-bf16/snapshots/"
     "276681394656abdadb8e80e5b2c3db5e5d7fcaff"
 )

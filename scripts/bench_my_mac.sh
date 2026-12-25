@@ -6,7 +6,7 @@
 #
 # stdout: a single copy-pasteable Markdown table row (the only stdout line).
 # stderr: progress, diagnostics, setup instructions on error.
-# JSON:   /tmp/ternary_bench_result.json (override with BENCH_MY_MAC_JSON=...).
+# JSON:   ${TMPDIR:-/tmp}/ternary_bench_result.json (override with BENCH_MY_MAC_JSON=...).
 #
 # Requirements: bash 3.2+ (macOS default), standard macOS tools only
 # (sysctl, system_profiler, sw_vers, awk, sed, grep, /usr/bin/time, pkill).
@@ -21,7 +21,7 @@
 #
 # Env overrides (optional):
 #   BENCH_MY_MAC_TIMEOUT  per-benchmark timeout in seconds (default 900)
-#   BENCH_MY_MAC_JSON     JSON output path (default /tmp/ternary_bench_result.json)
+#   BENCH_MY_MAC_JSON     JSON output path (default ${TMPDIR:-/tmp}/ternary_bench_result.json)
 
 set -uo pipefail
 
@@ -36,11 +36,11 @@ Usage: ./scripts/bench_my_mac.sh [-h|--help]
 Runs the reproducible Ternary Metal Engine benchmark set (27B pp512/pp2048/
 pp4096, pos2048 Base, pos2048 Adaptive MTP, optional 1.7B->8B SpecDec-k2),
 prints a single Markdown table row to stdout, and writes raw JSON to
-/tmp/ternary_bench_result.json.
+${TMPDIR:-/tmp}/ternary_bench_result.json.
 
 Environment overrides:
   BENCH_MY_MAC_TIMEOUT  per-run timeout in seconds (default: 900)
-  BENCH_MY_MAC_JSON     JSON result path (default: /tmp/ternary_bench_result.json)
+  BENCH_MY_MAC_JSON     JSON result path (default: ${TMPDIR:-/tmp}/ternary_bench_result.json)
 EOF
 }
 
@@ -58,7 +58,7 @@ MODEL_17B="models/ternary-bonsai-1.7b.loct"
 BIN_BONSAI="./build/bonsai2_llm"
 BIN_TERNARY="./build/ternary_llm"
 
-RESULT_JSON="${BENCH_MY_MAC_JSON:-/tmp/ternary_bench_result.json}"
+RESULT_JSON="${BENCH_MY_MAC_JSON:-${TMPDIR:-/tmp}/ternary_bench_result.json}"
 TIMEOUT_SEC="${BENCH_MY_MAC_TIMEOUT:-900}"
 case "$TIMEOUT_SEC" in
   ''|*[!0-9]*|0) TIMEOUT_SEC=900 ;;
