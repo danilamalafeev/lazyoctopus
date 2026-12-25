@@ -183,6 +183,155 @@ static inline void enc_q4(id<MTLComputeCommandEncoder> e, id<MTLComputePipelineS
     }
 }
 
+
+// W7-T3: multi-row Q4 GEMV dispatch for the batched MTP draft head (rows M <= 8 in one
+// weight pass using gemv_q4_g32_q35_m4 / _m8; M=1/2 keep the m1/m2 kernels unchanged).
+static inline void enc_q4_mt(id<MTLComputeCommandEncoder> e,
+                             id<MTLComputePipelineState> pso,
+                             id<MTLComputePipelineState> pso_m2,
+                             id<MTLComputePipelineState> pso_m4,
+                             id<MTLComputePipelineState> pso_m8,
+                             id<MTLBuffer> x, const Q4Proj& pr, id<MTLBuffer> y, uint32_t M) {
+    struct LP { uint32_t M, N, K, num_g; };
+    if (M == 0u) return;
+    if (M == 1u) {
+        LP lp{1u, pr.N, pr.K, pr.K >> 5};
+        [e setComputePipelineState:pso];
+        [e setBuffer:x offset:0 atIndex:0]; [e setBuffer:pr.w offset:0 atIndex:1];
+        [e setBuffer:pr.s offset:0 atIndex:2]; [e setBuffer:pr.b offset:0 atIndex:3];
+        [e setBuffer:y offset:0 atIndex:4]; [e setBytes:&lp length:sizeof(lp) atIndex:5];
+        [e dispatchThreadgroups:MTLSizeMake((pr.N + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        return;
+    }
+    if (M == 2u) {
+        LP lp{2u, pr.N, pr.K, pr.K >> 5};
+        [e setComputePipelineState:pso_m2];
+        [e setBuffer:x offset:0 atIndex:0]; [e setBuffer:pr.w offset:0 atIndex:1];
+        [e setBuffer:pr.s offset:0 atIndex:2]; [e setBuffer:pr.b offset:0 atIndex:3];
+        [e setBuffer:y offset:0 atIndex:4]; [e setBytes:&lp length:sizeof(lp) atIndex:5];
+        [e dispatchThreadgroups:MTLSizeMake((pr.N + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        return;
+    }
+    LP lp{M, pr.N, pr.K, pr.K >> 5};
+    [e setComputePipelineState:(M <= 4u) ? pso_m4 : pso_m8];
+    [e setBuffer:x offset:0 atIndex:0]; [e setBuffer:pr.w offset:0 atIndex:1];
+    [e setBuffer:pr.s offset:0 atIndex:2]; [e setBuffer:pr.b offset:0 atIndex:3];
+    [e setBuffer:y offset:0 atIndex:4]; [e setBytes:&lp length:sizeof(lp) atIndex:5];
+    [e dispatchThreadgroups:MTLSizeMake((pr.N + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+}
+
+// W7-T3: batched MTP draft forward. R rows (<=8) belong to different active slots; each
+// row has its own MTP KV buffer (row_k/row_v) and draft position (row_pos) so attention
+// is strictly per-slot (zero cross-slot KV sharing). Rows of one slot are ordered
+// causally (row0 appended before row1's attention dispatch). Q4 projections run batched
+// across all R rows in one weight pass.
+template <typename EncFwht, typename EncNorm>
+static inline void enc_mtp_forward_batched(
+    id<MTLComputeCommandEncoder> e, MtpHead& m, uint32_t R,
+    const id<MTLBuffer>* row_k, const id<MTLBuffer>* row_v, const uint32_t* row_pos,
+    id<MTLComputePipelineState> p_embed, id<MTLComputePipelineState> p_cat2,
+    id<MTLComputePipelineState> p_q4, id<MTLComputePipelineState> p_q4_m2,
+    id<MTLComputePipelineState> p_q4_m4, id<MTLComputePipelineState> p_q4_m8,
+    id<MTLComputePipelineState> p_attn, id<MTLComputePipelineState> p_swiglu,
+    id<MTLComputePipelineState> p_fused_add_rms,
+    id<MTLBuffer> emb_w, id<MTLBuffer> emb_s, id<MTLBuffer> emb_signs, uint32_t V,
+    uint32_t had_block, uint32_t rotary_dim, float eps, float rope_theta,
+    id<MTLBuffer> gs_scratch, EncFwht&& enc_fwht, EncNorm&& enc_norm,
+    id<MTLComputePipelineState> p_attn_prep,
+    id<MTLComputePipelineState> p_split_mh1,
+    id<MTLComputePipelineState> p_split_red32,
+    id<MTLBuffer> q_rot, id<MTLBuffer> part,
+    id<MTLComputePipelineState> p_embed_b243,
+    id<MTLBuffer> emb_wa, id<MTLBuffer> emb_wb) {
+    const uint32_t M = R;
+    uint32_t ep[4] = {M, m.D, V, 0};
+    if (p_embed_b243 != nil) {
+        [e setComputePipelineState:p_embed_b243];
+        [e setBuffer:m.tok_buf offset:0 atIndex:0]; [e setBuffer:emb_wa offset:0 atIndex:1];
+        [e setBuffer:emb_wb offset:0 atIndex:2]; [e setBuffer:emb_s offset:0 atIndex:3];
+        [e setBuffer:m.emb_buf offset:0 atIndex:4];
+        [e setBytes:ep length:sizeof(ep) atIndex:5];
+    } else {
+        [e setComputePipelineState:p_embed];
+        [e setBuffer:m.tok_buf offset:0 atIndex:0]; [e setBuffer:emb_w offset:0 atIndex:1];
+        [e setBuffer:emb_s offset:0 atIndex:2]; [e setBuffer:m.emb_buf offset:0 atIndex:3];
+        [e setBytes:ep length:sizeof(ep) atIndex:4];
+    }
+    [e dispatchThreadgroups:MTLSizeMake(((m.D / 16u) + 127u) / 128u, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    enc_fwht(e, m.emb_buf, emb_signs, m.emb_buf, gs_scratch, M, m.D, had_block, 1u);
+
+    struct NP { uint32_t M, D; float eps; uint32_t pad; } np{M, m.D, eps, 0};
+    [e setComputePipelineState:p_cat2];
+    [e setBuffer:m.emb_buf offset:0 atIndex:0]; [e setBuffer:m.enorm offset:0 atIndex:1];
+    [e setBuffer:m.h_in_buf offset:0 atIndex:2]; [e setBuffer:m.hnorm offset:0 atIndex:3];
+    [e setBuffer:m.cat_buf offset:0 atIndex:4]; [e setBytes:&np length:sizeof(np) atIndex:5];
+    [e dispatchThreadgroups:MTLSizeMake(M, 2, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+    enc_q4_mt(e, p_q4, p_q4_m2, p_q4_m4, p_q4_m8, m.cat_buf, m.eh_proj, m.x_buf, M);
+    enc_norm(e, m.x_buf, nil, m.attn_norm, m.norm_buf, M, m.D, eps);
+    enc_q4_mt(e, p_q4, p_q4_m2, p_q4_m4, p_q4_m8, m.norm_buf, m.qkv_proj, m.qkv_buf, M);
+
+    const uint32_t qkv_stride = m.nh * 512u + 2u * m.nkv * 256u;
+    const uint32_t o_stride = m.nh * 256u;
+    struct AP { uint32_t M, nh, nkv, hd, rotary_dim, pos, max_seq, pad; float eps, theta, scale, pad2; };
+    const float attn_scale = 1.0f / std::sqrt(float(m.hd));
+    const bool split_ok = (m.hd == 256u && m.nh == 6u * m.nkv && m.max_seq > 0u &&
+                           p_attn_prep != nil && p_split_mh1 != nil && p_split_red32 != nil &&
+                           q_rot != nil && part != nil);
+    for (uint32_t r = 0u; r < R; ++r) {
+        const uint32_t cur_pos = row_pos[r];
+        if (split_ok && cur_pos >= 256u) {
+            AP ap{1u, m.nh, m.nkv, m.hd, rotary_dim, cur_pos, m.max_seq, 0u, eps, rope_theta, attn_scale, 0.0f};
+            [e setComputePipelineState:p_attn_prep];
+            [e setBuffer:m.qkv_buf offset:NSUInteger(r) * qkv_stride * 2 atIndex:0];
+            [e setBuffer:row_k[r] offset:0 atIndex:1]; [e setBuffer:row_v[r] offset:0 atIndex:2];
+            [e setBuffer:q_rot offset:0 atIndex:3];
+            [e setBuffer:m.q_norm offset:0 atIndex:4]; [e setBuffer:m.k_norm offset:0 atIndex:5];
+            [e setBytes:&ap length:sizeof(ap) atIndex:6];
+            [e dispatchThreadgroups:MTLSizeMake(m.nh, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            const uint32_t nsplits = 32u;
+            [e setComputePipelineState:p_split_mh1];
+            [e setBuffer:q_rot offset:0 atIndex:0];
+            [e setBuffer:row_k[r] offset:0 atIndex:1]; [e setBuffer:row_v[r] offset:0 atIndex:2];
+            [e setBuffer:part offset:0 atIndex:3];
+            [e setBytes:&ap length:sizeof(ap) atIndex:4];
+            [e setBytes:&nsplits length:sizeof(nsplits) atIndex:5];
+            [e dispatchThreadgroups:MTLSizeMake(m.nkv, nsplits, 1) threadsPerThreadgroup:MTLSizeMake(192, 1, 1)];
+            [e setComputePipelineState:p_split_red32];
+            [e setBuffer:part offset:0 atIndex:0];
+            [e setBuffer:m.qkv_buf offset:NSUInteger(r) * qkv_stride * 2 atIndex:1];
+            [e setBuffer:m.attn_buf offset:NSUInteger(r) * o_stride * 2 atIndex:2];
+            const uint32_t nh = m.nh, mv = 1u, stride = qkv_stride;
+            [e setBytes:&nh length:sizeof(nh) atIndex:3];
+            [e setBytes:&mv length:sizeof(mv) atIndex:4];
+            [e setBytes:&stride length:sizeof(stride) atIndex:5];
+            [e dispatchThreadgroups:MTLSizeMake(m.nh, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        } else {
+            AP ap{1u, m.nh, m.nkv, m.hd, rotary_dim, cur_pos, m.max_seq, 0u, eps, rope_theta, attn_scale, 0.0f};
+            [e setComputePipelineState:p_attn];
+            [e setBuffer:m.qkv_buf offset:NSUInteger(r) * qkv_stride * 2 atIndex:0];
+            [e setBuffer:row_k[r] offset:0 atIndex:1]; [e setBuffer:row_v[r] offset:0 atIndex:2];
+            [e setBuffer:m.attn_buf offset:NSUInteger(r) * o_stride * 2 atIndex:3];
+            [e setBuffer:m.q_norm offset:0 atIndex:4]; [e setBuffer:m.k_norm offset:0 atIndex:5];
+            [e setBytes:&ap length:sizeof(ap) atIndex:6];
+            [e dispatchThreadgroups:MTLSizeMake(m.nh, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+    }
+    enc_q4_mt(e, p_q4, p_q4_m2, p_q4_m4, p_q4_m8, m.attn_buf, m.o_proj, m.proj_buf, M);
+    enc_norm(e, m.x_buf, m.proj_buf, m.post_norm, m.norm_buf, M, m.D, eps);
+    enc_q4_mt(e, p_q4, p_q4_m2, p_q4_m4, p_q4_m8, m.norm_buf, m.gu_proj, m.gu_buf, M);
+    {
+        uint32_t sp[2] = {M, m.dff};
+        [e setComputePipelineState:p_swiglu];
+        [e setBuffer:m.gu_buf offset:0 atIndex:0]; [e setBuffer:m.act_buf offset:0 atIndex:1];
+        [e setBytes:sp length:sizeof(sp) atIndex:2];
+        [e dispatchThreadgroups:MTLSizeMake((m.dff + 15u) / 16u, M, 1) threadsPerThreadgroup:MTLSizeMake(16, 1, 1)];
+    }
+    enc_q4_mt(e, p_q4, p_q4_m2, p_q4_m4, p_q4_m8, m.act_buf, m.down_proj, m.proj_buf, M);
+    enc_norm(e, m.x_buf, m.proj_buf, m.shared_norm, m.out_buf, M, m.D, eps);
+    (void)p_fused_add_rms;
+}
+
 template <typename EncFwht, typename EncNorm>
 static inline void enc_mtp_forward(
     id<MTLComputeCommandEncoder> e, MtpHead& m,

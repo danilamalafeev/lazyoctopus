@@ -50,6 +50,10 @@ struct BatchSlotState {
     double prefill_ms = 0.0;
     double decode_ms = 0.0;
     int decode_tokens = 0;
+    uint32_t mtp_drafted = 0;   // W7-T3 batched MTP speculation stats
+    uint32_t mtp_accepted = 0;
+    uint32_t mtp_rounds = 0;
+    bool dedicated_mtp = false;
 };
 
 enum class BatchStepKind { NONE, PREFILL, SOLO, BATCH };
@@ -228,6 +232,33 @@ public:
             s.decode_ms += ms;
             ++s.decode_tokens;
             maybe_finish(s, tk);
+        }
+        ++decode_steps_;
+        last_was_prefill_ = false;
+    }
+
+    // W7-T3: batched K=1 speculative step for one or more slots. Each state emits its
+    // per-slot token list (1 token on draft reject, 2 on accept); pos advances by the
+    // number of model-verified tokens (= emitted tokens until done). `ms` is the GPU time
+    // of the whole round (verify + batched MTP catch-up/draft).
+    void finish_spec_step(const std::vector<int>& states,
+                          const std::vector<std::vector<uint32_t>>& toks,
+                          const std::vector<uint32_t>& accepted, double ms) {
+        for (size_t k = 0; k < states.size(); ++k) {
+            auto& s = slots_[size_t(states[k])];
+            s.decode_ms += ms;
+            ++s.mtp_rounds;
+            s.mtp_drafted += 1u;
+            s.mtp_accepted += accepted[k];
+            uint32_t adv = 0u;
+            for (uint32_t tk : toks[k]) {
+                if (s.done) break;
+                s.gen.push_back(tk);
+                ++s.decode_tokens;
+                ++adv;
+                maybe_finish(s, tk);
+            }
+            s.pos += adv;
         }
         ++decode_steps_;
         last_was_prefill_ = false;

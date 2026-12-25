@@ -402,6 +402,14 @@ struct Q35Psos {
     // kept at the END so the positional aggregate initializer above is not shifted).
     id<MTLComputePipelineState> gdn_conv_batched = nil;
     id<MTLComputePipelineState> attn_prep_batched = nil, split_slot_mh = nil;
+    // W7-T3: batched K=1 MTP verify (M=6/8 exact GEMV/lm_head, paired attention/conv).
+    id<MTLComputePipelineState> q2_m6 = nil, q2_m8 = nil;
+    id<MTLComputePipelineState> q2_b243_m6 = nil, q2_b243_m8 = nil;
+    id<MTLComputePipelineState> lm6 = nil, lm8 = nil;
+    id<MTLComputePipelineState> lm_arg_b243_m6 = nil, lm_arg_b243_m8 = nil;
+    id<MTLComputePipelineState> q4_m4 = nil, q4_m8 = nil;
+    id<MTLComputePipelineState> attn_prep_batched8 = nil, split_pair_slot_mh = nil;
+    id<MTLComputePipelineState> gdn_conv_batched8 = nil;
 };
 
 static id<MTLComputePipelineState> make_pso(id<MTLDevice> dev, id<MTLLibrary> lib, const char* nm) {
@@ -522,8 +530,36 @@ static void enc_slab_gemm_path(id<MTLComputeCommandEncoder> e, const Q35Psos& ps
 
 static void enc_q2(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MTLBuffer> x, id<MTLBuffer> gs,
                    id<MTLBuffer> xq, id<MTLBuffer> sx, const Q2Proj& pr, id<MTLBuffer> y, uint32_t M,
-                   bool prefill_fp16 = false) {
+                   bool prefill_fp16 = false, bool exact_mt = false) {
     const uint32_t ng = pr.K >> 7;
+    // W7-T3: exact multi-row GEMV for the batched MTP verify row counts M=6/8 (one weight
+    // pass, per-row arithmetic identical to the M=1/4 kernels). Only used when exact_mt is
+    // set (batched pair verify), leaving all prefill M>=8 paths on the W8A8 MPP kernels.
+    if (exact_mt && (M == 6u || M == 8u)) {
+        Q35LinearParams lp{M, pr.N, pr.K, ng};
+        if (pr.b243) {
+            [e setComputePipelineState:(M == 6u) ? ps.q2_b243_m6 : ps.q2_b243_m8];
+            [e setBuffer:x offset:0 atIndex:0];
+            [e setBuffer:pr.wa offset:0 atIndex:1]; [e setBuffer:pr.wb offset:0 atIndex:2];
+            [e setBuffer:pr.s offset:0 atIndex:3];
+            [e setBuffer:y offset:0 atIndex:4];
+            [e setBuffer:gs offset:0 atIndex:5];
+            [e setBytes:&lp length:sizeof(lp) atIndex:6];
+            [e setBuffer:g_b243_lut offset:0 atIndex:7];
+            [e dispatchThreadgroups:MTLSizeMake((pr.N + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            return;
+        } else {
+            [e setComputePipelineState:(M == 6u) ? ps.q2_m6 : ps.q2_m8];
+            [e setBuffer:x offset:0 atIndex:0];
+            [e setBuffer:pr.w offset:0 atIndex:1];
+            [e setBuffer:pr.s offset:0 atIndex:2];
+            [e setBuffer:y offset:0 atIndex:3];
+            [e setBuffer:gs offset:0 atIndex:4];
+            [e setBytes:&lp length:sizeof(lp) atIndex:5];
+        }
+        [e dispatchThreadgroups:MTLSizeMake((pr.N + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        return;
+    }
     if (pr.b243) {
         // Base-243 opt-in layout. M>=8 prefill: W8A8 int8 OTF MPP (bit-exact B_tg bytes).
         if (M >= 8u) {
@@ -734,7 +770,8 @@ static void enc_fused_swiglu_q(id<MTLComputeCommandEncoder> e, const Q35Psos& ps
 
 static void enc_q2_pair(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MTLBuffer> x, id<MTLBuffer> gs,
                         id<MTLBuffer> xq, id<MTLBuffer> sx, const Q2Proj& pr1, id<MTLBuffer> y1,
-                        const Q2Proj& pr2, id<MTLBuffer> y2, uint32_t M, bool prefill_fp16 = false) {
+                        const Q2Proj& pr2, id<MTLBuffer> y2, uint32_t M, bool prefill_fp16 = false,
+                        bool exact_mt = false) {
     if (pr1.b243 || pr2.b243) {
         if (!pr1.b243 || !pr2.b243 || pr1.K != pr2.K)
             throw std::runtime_error("BQ350002 Base-243: pair kernel requires matched Base-243 projections");
@@ -761,8 +798,8 @@ static void enc_q2_pair(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MT
             [e dispatchThreadgroups:MTLSizeMake(n_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
             return;
         }
-        enc_q2(e, ps, x, gs, xq, sx, pr1, y1, M, prefill_fp16);
-        enc_q2(e, ps, x, gs, xq, sx, pr2, y2, M, prefill_fp16);
+        enc_q2(e, ps, x, gs, xq, sx, pr1, y1, M, prefill_fp16, exact_mt);
+        enc_q2(e, ps, x, gs, xq, sx, pr2, y2, M, prefill_fp16, exact_mt);
         return;
     }
     if (!prefill_fp16 && M >= 1u && M <= 3u && pr1.K == pr2.K) {
@@ -780,8 +817,8 @@ static void enc_q2_pair(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MT
         [e dispatchThreadgroups:MTLSizeMake(n_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         return;
     }
-    enc_q2(e, ps, x, gs, xq, sx, pr1, y1, M, prefill_fp16);
-    enc_q2(e, ps, x, gs, xq, sx, pr2, y2, M, prefill_fp16);
+    enc_q2(e, ps, x, gs, xq, sx, pr1, y1, M, prefill_fp16, exact_mt);
+    enc_q2(e, ps, x, gs, xq, sx, pr2, y2, M, prefill_fp16, exact_mt);
 }
 
 static void enc_norm_off(id<MTLComputeCommandEncoder> e, const Q35Psos& ps,
@@ -991,6 +1028,81 @@ static void enc_q35_attn_batched(id<MTLComputeCommandEncoder> e, const Q35Psos& 
         [e setBuffer:ly.q_norm offset:0 atIndex:4]; [e setBuffer:ly.k_norm offset:0 atIndex:5];
         [e setBytes:&ap length:sizeof(ap) atIndex:6];
         [e dispatchThreadgroups:MTLSizeMake(hdr.nh, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+}
+
+// W7-T3: paired per-slot batched FullAttn for the K=1 speculative verify (2 causal rows
+// per slot: row 2p at base_pos[p], row 2p+1 at base_pos[p]+1, same KV slice slot_ids[p]).
+// Long pairs (base_pos >= 256) use the 8-row prep + paired-slot Split-KV stage1 with the
+// per-pair chunk=ceil((base_pos+2)/32) and per-row causal bound matching the B=1 M=2
+// verify kernel qwen35_split_kv_stage1_mh2 row-for-row; short pairs (base_pos < 256) use
+// the exact scalar qwen35_full_attn per row (matching the B=1 verify path decision, which
+// tests the base position, not the individual row position).
+static void enc_q35_attn_batched_pair(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, const Bq35Header& hdr,
+                                      const Q35Layer& ly, id<MTLBuffer> qkv, id<MTLBuffer> attn_out,
+                                      uint32_t npairs, const uint32_t* row_slots, const uint32_t* row_pos,
+                                      uint32_t max_seq, uint32_t kv_slot_halfs,
+                                      id<MTLBuffer> q_rot, id<MTLBuffer> part) {
+    const uint32_t M = 2u * npairs;
+    const uint32_t qkv_stride = hdr.nh * 512u + 2u * hdr.nkv * 256u;
+    const uint32_t o_stride   = hdr.nh * 256u;
+    const NSUInteger slot_bytes = NSUInteger(kv_slot_halfs) * 2u;
+    const bool split_hw = (hdr.hd == 256u && hdr.nkv > 0u && hdr.nh == 6u * hdr.nkv &&
+                           ps.attn_prep_batched8 != nil && ps.split_pair_slot_mh != nil && ps.split_reduce32 != nil);
+    bool any_long = false, any_short = false;
+    for (uint32_t p = 0u; p < npairs; ++p) {
+        if (row_pos[2u * p] >= 256u) any_long = true;
+        else any_short = true;
+    }
+    if (split_hw && any_long) {
+        uint32_t rs[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        for (uint32_t r = 0u; r < M; ++r) { rs[r] = row_slots[r]; rs[8u + r] = row_pos[r]; }
+        Q35AttnParams ap{M, hdr.nh, hdr.nkv, hdr.hd, hdr.rotary_dim, 0u, max_seq, kv_slot_halfs,
+                         hdr.eps, hdr.rope_theta, 1.0f / std::sqrt(float(hdr.hd)), 0.0f};
+        [e setComputePipelineState:ps.attn_prep_batched8];
+        [e setBuffer:qkv offset:0 atIndex:0];
+        [e setBuffer:ly.k_cache offset:0 atIndex:1]; [e setBuffer:ly.v_cache offset:0 atIndex:2];
+        [e setBuffer:q_rot offset:0 atIndex:3];
+        [e setBuffer:ly.q_norm offset:0 atIndex:4]; [e setBuffer:ly.k_norm offset:0 atIndex:5];
+        [e setBytes:&ap length:sizeof(ap) atIndex:6];
+        [e setBytes:rs length:sizeof(rs) atIndex:7];
+        [e dispatchThreadgroups:MTLSizeMake(hdr.nh, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        const uint32_t nsplits = q35_split_n(row_pos[0]);
+        [e setComputePipelineState:ps.split_pair_slot_mh];
+        [e setBuffer:q_rot offset:0 atIndex:0];
+        [e setBuffer:ly.k_cache offset:0 atIndex:1]; [e setBuffer:ly.v_cache offset:0 atIndex:2];
+        [e setBuffer:part offset:0 atIndex:3];
+        [e setBytes:&ap length:sizeof(ap) atIndex:4];
+        [e setBytes:&nsplits length:sizeof(nsplits) atIndex:5];
+        [e setBytes:rs length:sizeof(rs) atIndex:6];
+        [e dispatchThreadgroups:MTLSizeMake(hdr.nkv, nsplits, M) threadsPerThreadgroup:MTLSizeMake(192, 1, 1)];
+        [e setComputePipelineState:ps.split_reduce32];
+        [e setBuffer:part offset:0 atIndex:0];
+        [e setBuffer:qkv offset:0 atIndex:1];
+        [e setBuffer:attn_out offset:0 atIndex:2];
+        const uint32_t nh = hdr.nh, mv = M, stride = qkv_stride;
+        [e setBytes:&nh length:sizeof(nh) atIndex:3];
+        [e setBytes:&mv length:sizeof(mv) atIndex:4];
+        [e setBytes:&stride length:sizeof(stride) atIndex:5];
+        [e dispatchThreadgroups:MTLSizeMake(hdr.nh, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        if (!any_short) return;
+    }
+    [e setComputePipelineState:ps.full_attn];
+    for (uint32_t p = 0u; p < npairs; ++p) {
+        if (split_hw && row_pos[2u * p] >= 256u) continue;
+        for (uint32_t j = 0u; j < 2u; ++j) {
+            const uint32_t r = 2u * p + j;
+            const uint32_t rpos = row_pos[r];
+            Q35AttnParams ap{1u, hdr.nh, hdr.nkv, hdr.hd, hdr.rotary_dim, rpos, max_seq, 0u,
+                             hdr.eps, hdr.rope_theta, 1.0f / std::sqrt(float(hdr.hd)), 0.0f};
+            const NSUInteger kvb = slot_bytes * NSUInteger(row_slots[r]);
+            [e setBuffer:qkv offset:NSUInteger(r) * qkv_stride * 2 atIndex:0];
+            [e setBuffer:ly.k_cache offset:kvb atIndex:1]; [e setBuffer:ly.v_cache offset:kvb atIndex:2];
+            [e setBuffer:attn_out offset:NSUInteger(r) * o_stride * 2 atIndex:3];
+            [e setBuffer:ly.q_norm offset:0 atIndex:4]; [e setBuffer:ly.k_norm offset:0 atIndex:5];
+            [e setBytes:&ap length:sizeof(ap) atIndex:6];
+            [e dispatchThreadgroups:MTLSizeMake(hdr.nh, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
     }
 }
 
@@ -2586,6 +2698,9 @@ int main(int argc, char** argv) { @autoreleasepool {
         int batch_slots = 4;
         std::string batch_spec_path;
         int batch_bench_steps = 0; // in-process repeated decode-step microbenchmark (needs --batch-spec)
+        // W7-T3: batched K=1 MTP speculative decode for B=2..4 (verify M=2B in {4,6,8}).
+        // Off by default -> existing solo/batched paths are byte-identical when unused.
+        bool batch_mtp = false;
         for (int i = 1; i < argc; ++i) {
             std::string a = argv[i];
             if (a == "--model" && i + 1 < argc) model_path = argv[++i];
@@ -2628,10 +2743,19 @@ int main(int argc, char** argv) { @autoreleasepool {
             }
             else if (a == "--bind" && i + 1 < argc) bind_addr = argv[++i];
             else if (a == "--batch-decode") batch_decode = true;
+            else if (a == "--batch-mtp") batch_mtp = true;
             else if (a == "--batch-slots" && i + 1 < argc) batch_slots = std::atoi(argv[++i]);
             else if (a == "--batch-spec" && i + 1 < argc) { batch_spec_path = argv[++i]; batch_decode = true; }
             else if (a == "--batch-bench-steps" && i + 1 < argc) batch_bench_steps = std::max(1, std::atoi(argv[++i]));
         }
+        if (batch_mtp && mtp_path.empty())
+            throw std::runtime_error("--batch-mtp requires --mtp");
+        if (batch_mtp && batch_spec_path.empty() && serve_port <= 0)
+            throw std::runtime_error("--batch-mtp requires --serve or --batch-spec");
+        if (batch_mtp && temp > 0.0f)
+            throw std::runtime_error("--batch-mtp supports greedy (temp=0) only");
+        if (batch_mtp && draft_k_given && draft_k > 2u)
+            throw std::runtime_error("--batch-mtp supports --draft-k 0/1/2 only");
         if (batch_bench_steps > 0 && batch_spec_path.empty())
             throw std::runtime_error("--batch-bench-steps requires --batch-spec");
         if (batch_slots < 1 || batch_slots > 4)
@@ -2826,6 +2950,19 @@ int main(int argc, char** argv) { @autoreleasepool {
         ps.gdn_conv_batched = make_pso(dev, lib, "gdn_conv_silu_batched_q35");
         ps.attn_prep_batched = make_pso(dev, lib, "qwen35_attn_prep_batched");
         ps.split_slot_mh = make_pso(dev, lib, "qwen35_split_kv_stage1_slot_mh");
+        ps.q2_m6 = make_pso(dev, lib, "gemv_2bit_g128_q35_m6");
+        ps.q2_m8 = make_pso(dev, lib, "gemv_2bit_g128_q35_m8");
+        ps.q2_b243_m6 = make_pso(dev, lib, "gemv_b243_q35_m6");
+        ps.q2_b243_m8 = make_pso(dev, lib, "gemv_b243_q35_m8");
+        ps.lm6 = make_pso(dev, lib, "lm_head_m6_argmax_q35");
+        ps.lm8 = make_pso(dev, lib, "lm_head_m8_argmax_q35");
+        ps.lm_arg_b243_m6 = make_pso(dev, lib, "lm_head_b243_m6_argmax_q35");
+        ps.lm_arg_b243_m8 = make_pso(dev, lib, "lm_head_b243_m8_argmax_q35");
+        ps.q4_m4 = make_pso(dev, lib, "gemv_q4_g32_q35_m4");
+        ps.q4_m8 = make_pso(dev, lib, "gemv_q4_g32_q35_m8");
+        ps.attn_prep_batched8 = make_pso(dev, lib, "qwen35_attn_prep_batched8");
+        ps.split_pair_slot_mh = make_pso(dev, lib, "qwen35_split_kv_stage1_pair_slot_mh");
+        ps.gdn_conv_batched8 = make_pso(dev, lib, "gdn_conv_silu_batched8_q35");
         g_b243_lut = make_b243_lut(dev);
         g_b243_code_lut = make_b243_code_lut(dev);
         {
@@ -2934,7 +3071,36 @@ int main(int argc, char** argv) { @autoreleasepool {
         const uint32_t serve_n_slots = (serve_port > 0) ? uint32_t(std::max(1, slots_arg)) : 1u;
         const uint32_t batch_n_slots = (batch_decode && batch_slots > 1) ? uint32_t(batch_slots) : 1u;
         const uint32_t n_resident_slots = (serve_port > 0) ? std::max(serve_n_slots, batch_n_slots) : batch_n_slots;
-        const uint32_t n_gdn_slots = n_resident_slots + (mtp_path.empty() ? 0u : (max_k + 1u));
+        const uint32_t gdn_alt_base = n_resident_slots + (mtp_path.empty() ? 0u : (max_k + 1u));
+        const uint32_t n_gdn_slots = gdn_alt_base + ((batch_mtp && !mtp_path.empty()) ? n_resident_slots : 0u);
+        // W7-T3 auto-gate: --batch-mtp only speculates when the measured batched K=1 net
+        // tok/s strictly beats plain M=B batched decode for this active batch size and
+        // context position. Default table reflects the measured realistic-prompt results
+        // (see .research/experiments/exp_156_w7_batched_mtp.md); BONSAI2_BATCH_MTP_B
+        // ("2,3,4") and BONSAI2_BATCH_MTP_MINPOS override for experiments.
+        auto batch_mtp_allowed = [&](uint32_t active_b, uint32_t min_pos) -> bool {
+            if (!batch_mtp) return false;
+            uint32_t mask = 0u;  // bit (b-2) for B=2,3,4
+            const char* ev = std::getenv("BONSAI2_BATCH_MTP_B");
+            if (ev) {
+                for (const char* q = ev; *q; ++q) {
+                    if (*q >= '2' && *q <= '4') mask |= 1u << uint32_t(*q - '2');
+                }
+            } else {
+                // Measured realistic-prompt net tok/s (pos 512/2048/4096/8192):
+                //   B=2: wins at every position (1.09x-1.21x) -> always enabled.
+                //   B=3: 4096 +0.3% (neutral), 8192 +5.7% -> enabled only at pos>=8192.
+                //   B=4: loses 512..4096 (-10%..-4%), 8192 +0.9% (<2% bar) -> disabled
+                //        (force with BONSAI2_BATCH_MTP_B=4 for experiments).
+                if (active_b == 2u) mask = 1u << 0;
+                if (active_b == 3u && min_pos >= 8192u) mask = 1u << 1;
+            }
+            if (active_b < 2u || active_b > 4u) return false;
+            if ((mask & (1u << (active_b - 2u))) == 0u) return false;
+            uint32_t minpos = 0u;
+            if (const char* ep = std::getenv("BONSAI2_BATCH_MTP_MINPOS")) minpos = uint32_t(std::max(0, std::atoi(ep)));
+            return min_pos >= minpos;
+        };
         const uint32_t gdn_pool_slots = n_gdn_slots;
         // Unified slot-major KV layout: [n_resident_slots][max_seq+128][nkv][hd] FP16.
         const uint32_t kv_slice_rows = max_seq + 128u;
@@ -3028,7 +3194,7 @@ int main(int argc, char** argv) { @autoreleasepool {
         id<MTLBuffer> gu_buf = mk(std::size_t(work_m) * 2u * Dff * 2), act_buf = mk(std::size_t(work_m) * Dff * 2);
         id<MTLBuffer> logits = mk(std::size_t(V) * 4), out_tok = mk(32);
         id<MTLBuffer> attn_qrot = mk(std::size_t(std::max<uint32_t>(work_m + 32u, 4u)) * hdr.nh * hdr.hd * 2);
-        id<MTLBuffer> attn_part = mk(std::size_t(4u) * hdr.nh * 32u * 260u * 4);
+        id<MTLBuffer> attn_part = mk(std::size_t(batch_mtp ? 8u : 4u) * hdr.nh * 32u * 260u * 4);
         const uint32_t lm_tgs = (V + 7u) / 8u;
         // W6-T2: batched decode M=B (up to 4) writes per-row lm_head partials; size the
         // argmax scratch for max(MTP verify rows, batched rows). Default path unchanged.
@@ -3037,9 +3203,10 @@ int main(int argc, char** argv) { @autoreleasepool {
         // too (previously only --batch-decode/--batch-spec enabled it, which truncated
         // B=4 rows when --mtp sized the scratch to max_k+1=3).
         const bool mt_multi_rows = batch_decode || !batch_spec_path.empty() || serve_port > 0;
-        const uint32_t lm_mt_mult = mt_multi_rows
-            ? std::max<uint32_t>(4u, mtp_path.empty() ? 1u : (max_k + 1u))
-            : (mtp_path.empty() ? 1u : (max_k + 1u));
+        const uint32_t lm_mt_mult = std::max<uint32_t>(
+            mt_multi_rows ? std::max<uint32_t>(4u, mtp_path.empty() ? 1u : (max_k + 1u))
+                          : (mtp_path.empty() ? 1u : (max_k + 1u)),
+            batch_mtp ? 8u : 1u);
         id<MTLBuffer> tg_v = mk(std::size_t(lm_mt_mult) * lm_tgs * 4);
         id<MTLBuffer> tg_i = mk(std::size_t(lm_mt_mult) * lm_tgs * 4);
         id<MTLBuffer> logits_m2 = (!mtp_path.empty() && temp > 0.0f) ? mk(std::size_t(2u) * V * 4) : nil;
@@ -3099,12 +3266,17 @@ int main(int argc, char** argv) { @autoreleasepool {
         uint32_t solo_slot = 0u;
         auto enc_layers = [&](id<MTLComputeCommandEncoder> e, uint32_t M, uint32_t pos, int mode, uint32_t snap_mode = 0u,
                               const uint32_t* b_slots = nullptr, const uint32_t* b_pos = nullptr,
-                              int64_t kv_off_override = -1) {
+                              int64_t kv_off_override = -1, const uint32_t* b_pair_alt = nullptr,
+                              const uint32_t* b_gdn_slots = nullptr) {
             bool saved_snaps = false;
             const NSUInteger koff = (kv_off_override >= 0)
                 ? NSUInteger(kv_off_override) : NSUInteger(solo_slot) * kv_slice_bytes;
             const float inv_sqrt_had = 1.0f / std::sqrt(float(hdr.had_block));
-            const bool fuse_base = (mode == 0) && (M >= 8u) && !prefill_fp16 &&
+            // W7-T3: batched paths (b_slots != nullptr) always use the exact multi-row GEMVs
+            // (no fused W8A8 int8 prefill kernels) so each verify row is bit-identical to the
+            // M=1 base decode arithmetic.
+            const bool exact_mt = (b_slots != nullptr);
+            const bool fuse_base = (mode == 0) && (M >= 8u) && !prefill_fp16 && b_slots == nullptr &&
                 ps.fused_norm_nb5 != nil && ps.fused_fwht_nb5 != nil && ps.fused_fwht_nb6 != nil &&
                 ps.fused_swiglu_nb17 != nil && ps.q2_int8_mpp != nil && hdr.had_block == 1024u &&
                 D == 5120u && vd == 6144u && (hdr.nh * hdr.hd) == 6144u && Dff == 17408u;
@@ -3131,6 +3303,49 @@ int main(int argc, char** argv) { @autoreleasepool {
                 }
             };
             auto do_conv_rec = [&](id<MTLComputeCommandEncoder> e, const Q35Layer& ly, uint32_t Mm, uint32_t snap_mode, bool& saved_snaps) {
+                if (b_slots != nullptr && b_pair_alt != nullptr) {
+                    // W7-T3: paired 2-token-per-slot verify (M = 2*npairs): causal conv with
+                    // per-pair snapshot to alt slot after row 2p; per-pair GDN recurrence M=2
+                    // snap=1 with s_in = cur slot and s_out = {alt, cur} (state after token0 ->
+                    // alt, state after token1 -> cur; values bit-identical to the B=1 M=2 snap
+                    // path). Rejected drafts swap cur/alt pointers (zero copy).
+                    const uint32_t npairs = Mm >> 1;
+                    const uint32_t* gdn_row = (b_gdn_slots != nullptr) ? b_gdn_slots : b_slots;
+                    uint32_t sl4[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                    for (uint32_t r = 0u; r < 8u; ++r) sl4[r] = (r < Mm) ? gdn_row[r] : 0u;
+                    const U4 p1{sl4[0], sl4[1], sl4[2], sl4[3]};
+                    const U4 p2{sl4[4], sl4[5], sl4[6], sl4[7]};
+                    const U4 p3{b_pair_alt[0], npairs > 1u ? b_pair_alt[1] : b_pair_alt[0],
+                                npairs > 2u ? b_pair_alt[2] : b_pair_alt[0],
+                                npairs > 3u ? b_pair_alt[3] : b_pair_alt[0]};
+                    const U4 p0{Mm, conv_dim, 1u, 0u};
+                    [e setComputePipelineState:ps.gdn_conv_batched8];
+                    [e setBuffer:qkv_buf offset:0 atIndex:0]; [e setBuffer:ly.conv_w offset:0 atIndex:1];
+                    [e setBuffer:ly.conv_pool offset:0 atIndex:2]; [e setBuffer:conv_out offset:0 atIndex:3];
+                    [e setBytes:&p0 length:sizeof(p0) atIndex:4];
+                    [e setBytes:&p1 length:sizeof(p1) atIndex:5];
+                    [e setBytes:&p2 length:sizeof(p2) atIndex:6];
+                    [e setBytes:&p3 length:sizeof(p3) atIndex:7];
+                    [e dispatchThreadgroups:MTLSizeMake((conv_dim + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    for (uint32_t p = 0u; p < npairs; ++p) {
+                        const uint32_t sl = gdn_row[2u * p];
+                        const uint32_t alt = b_pair_alt[p];
+                        uint32_t so_row[4] = {alt, sl, sl, sl};
+                        Q35GdnParams gp2{2u, hdr.nk, hdr.nv, hdr.dk, hdr.dv, hdr.conv_k, hdr.eps, sl | (1u << 16)};
+                        [e setComputePipelineState:ps.gdn_rec];
+                        [e setBuffer:conv_out offset:NSUInteger(2u * p) * conv_dim * 2 atIndex:0];
+                        [e setBuffer:z_buf offset:NSUInteger(2u * p) * vd * 2 atIndex:1];
+                        [e setBuffer:a_buf offset:NSUInteger(2u * p) * hdr.nv * 2 atIndex:2];
+                        [e setBuffer:b_buf offset:NSUInteger(2u * p) * hdr.nv * 2 atIndex:3];
+                        [e setBuffer:ly.A_log offset:0 atIndex:4]; [e setBuffer:ly.dt_bias offset:0 atIndex:5];
+                        [e setBuffer:ly.gdn_norm offset:0 atIndex:6]; [e setBuffer:ly.ssm_pool offset:0 atIndex:7];
+                        [e setBuffer:attn_out offset:NSUInteger(2u * p) * vd * 2 atIndex:8];
+                        [e setBytes:&gp2 length:sizeof(gp2) atIndex:9];
+                        [e setBytes:so_row length:sizeof(so_row) atIndex:10];
+                        [e dispatchThreadgroups:MTLSizeMake(hdr.nv, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
+                    return;
+                }
                 if (b_slots != nullptr) {
                     // Batched per-slot causal conv (row b -> conv_pool[slot_ids[b]], in place).
                     U4 sl4{b_slots[0], b_slots[1], b_slots[2], b_slots[3]};
@@ -3175,9 +3390,13 @@ int main(int argc, char** argv) { @autoreleasepool {
                     // targets so[1..3] come from the shared scratch slots [n_resident, n_gdn),
                     // never another resident sequence's slot (W6-T4 fix: k=0 overwrote a
                     // neighbouring resident slot when the solo stream rolled into scratch).
+                    // W7-T3: restrict solo MTP rollback scratch to [n_resident, gdn_alt_base);
+                    // slots >= gdn_alt_base are per-resident-slot batched rollback snapshots
+                    // and must never be overwritten by an unrelated solo stream.
                     uint32_t k = 1;
-                    for (uint32_t sl = n_resident_slots; sl < n_gdn_slots && k < 4u; ++sl) if (sl != ly.cur_slot) so[k++] = sl;
-                    for (uint32_t sl = 0; sl < n_resident_slots && k < 4u; ++sl) if (sl != ly.cur_slot) so[k++] = sl;
+                    for (uint32_t sl = n_resident_slots; sl < gdn_alt_base && k < 4u; ++sl) if (sl != ly.cur_slot) so[k++] = sl;
+                    if (!batch_mtp)
+                        for (uint32_t sl = 0; sl < n_resident_slots && k < 4u; ++sl) if (sl != ly.cur_slot) so[k++] = sl;
                     if (!saved_snaps) { std::memcpy(gdn_snap_slots, so, sizeof(so)); saved_snaps = true; }
                 }
                 uint32_t cp[4] = {Mm, conv_dim, snap_mode, ly.cur_slot};
@@ -3256,25 +3475,28 @@ int main(int argc, char** argv) { @autoreleasepool {
                 enc_norm(e, ps, x_buf, (i == 0 || mode != 0) ? nil : proj_out, ly.in_norm, norm_buf, M, D, hdr.eps);
                 if (ly.is_linear) {
                     enc_fwht(e, ps, norm_buf, ly.gdn_signs, rot_buf, gs_buf, M, D, hdr.had_block, 0u);
-                    enc_q2_pair(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.in_qkv, qkv_buf, ly.in_z, z_buf, M, prefill_fp16);
+                    enc_q2_pair(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.in_qkv, qkv_buf, ly.in_z, z_buf, M, prefill_fp16, exact_mt);
                     do_ab(e, ly, M);
                     do_conv_rec(e, ly, M, snap_mode, saved_snaps);
                     enc_fwht(e, ps, attn_out, ly.out_signs, rot_buf, gs_buf, M, vd, hdr.had_block, 0u);
-                    enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.out_proj, proj_out, M, prefill_fp16);
+                    enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.out_proj, proj_out, M, prefill_fp16, exact_mt);
                 } else {
                     enc_fwht(e, ps, norm_buf, ly.qkv_signs, rot_buf, gs_buf, M, D, hdr.had_block, 0u);
-                    enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.qkv_proj, qkv_buf, M, prefill_fp16);
-                    if (b_slots != nullptr)
+                    enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.qkv_proj, qkv_buf, M, prefill_fp16, exact_mt);
+                    if (b_slots != nullptr && b_pair_alt != nullptr)
+                        enc_q35_attn_batched_pair(e, ps, hdr, ly, qkv_buf, attn_out, M >> 1, b_slots, b_pos, max_seq,
+                                                  kv_slice_halfs, attn_qrot, attn_part);
+                    else if (b_slots != nullptr)
                         enc_q35_attn_batched(e, ps, hdr, ly, qkv_buf, attn_out, M, b_slots, b_pos, max_seq,
                                              kv_slice_halfs, attn_qrot, attn_part);
                     else
                         enc_q35_attn(e, ps, hdr, ly, qkv_buf, attn_out, M, pos, max_seq, attn_qrot, attn_part, koff);
                     enc_fwht(e, ps, attn_out, ly.o_signs, rot_buf, gs_buf, M, hdr.nh * hdr.hd, hdr.had_block, 0u);
-                    enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.o_proj, proj_out, M, prefill_fp16);
+                    enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.o_proj, proj_out, M, prefill_fp16, exact_mt);
                 }
                 enc_norm(e, ps, x_buf, proj_out, ly.post_norm, norm_buf, M, D, hdr.eps);
                 enc_fwht(e, ps, norm_buf, ly.gu_signs, rot_buf, gs_buf, M, D, hdr.had_block, 0u);
-                enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.gu_proj, gu_buf, M, prefill_fp16);
+                enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.gu_proj, gu_buf, M, prefill_fp16, exact_mt);
                 {
                     Q35FwhtParams fp{M, Dff, hdr.had_block, 0u, inv_sqrt_had, 0, 0, 0};
                     [e setComputePipelineState:ps.swiglu_fwht];
@@ -3283,7 +3505,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                     [e setBytes:&fp length:sizeof(fp) atIndex:4];
                     [e dispatchThreadgroups:MTLSizeMake(Dff / hdr.had_block, M, 1) threadsPerThreadgroup:MTLSizeMake(hdr.had_block >> 2, 1, 1)];
                 }
-                enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.down_proj, proj_out, M, prefill_fp16);
+                enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.down_proj, proj_out, M, prefill_fp16, exact_mt);
             }
         };
 
@@ -3293,7 +3515,9 @@ int main(int argc, char** argv) { @autoreleasepool {
             const uint32_t rpt = (M == 2u) ? 16u : 8u;
             uint32_t ntgs = (V + rpt - 1u) / rpt;
             if (lm_h.b243) {
-                id<MTLComputePipelineState> lmp = (M == 2u) ? ps.lm_arg_b243_m2 : (M == 3u) ? ps.lm_arg_b243_m3 : ps.lm_arg_b243_m4;
+                id<MTLComputePipelineState> lmp = (M == 2u) ? ps.lm_arg_b243_m2 : (M == 3u) ? ps.lm_arg_b243_m3
+                    : (M == 4u) ? ps.lm_arg_b243_m4 : (M == 6u) ? ps.lm_arg_b243_m6
+                    : (M == 8u) ? ps.lm_arg_b243_m8 : ps.lm_arg_b243_m4;
                 if (b243_r2_enabled() && (M == 2u || M == 3u)) {
                     id<MTLComputePipelineState> rp = (M == 2u) ? ps.lm_arg_b243_m2_r2 : ps.lm_arg_b243_m3_r2;
                     if (rp != nil) { lmp = rp; ntgs = (V + 2u * rpt - 1u) / (2u * rpt); }
@@ -3305,7 +3529,9 @@ int main(int argc, char** argv) { @autoreleasepool {
                 [e setBuffer:gs_buf offset:0 atIndex:6]; [e setBytes:vp length:sizeof(vp) atIndex:7];
                 [e setBuffer:g_b243_lut offset:0 atIndex:8];
             } else {
-                id<MTLComputePipelineState> lmp = (M == 2u) ? ps.lm2 : (M == 3u) ? ps.lm3 : ps.lm4;
+                id<MTLComputePipelineState> lmp = (M == 2u) ? ps.lm2 : (M == 3u) ? ps.lm3
+                    : (M == 4u) ? ps.lm4 : (M == 6u) ? ps.lm6
+                    : (M == 8u) ? ps.lm8 : ps.lm4;
                 [e setComputePipelineState:lmp];
                 [e setBuffer:rot_buf offset:0 atIndex:0]; [e setBuffer:lm_h.w offset:0 atIndex:1];
                 [e setBuffer:lm_h.s offset:0 atIndex:2]; [e setBuffer:tg_v offset:0 atIndex:3];
@@ -3418,6 +3644,69 @@ int main(int argc, char** argv) { @autoreleasepool {
             }
         };
 
+        // W7-T3: batched MTP catch-up + next-draft step. Caller has filled mtp.tok_buf rows
+        // [0..R) and mtp.h_in_buf rows [0..R) (target final-norm hidden rows) and supplies
+        // per-row MTP KV buffers / draft positions plus the slot mapping. Runs the batched
+        // MTP forward, blits each slot's last-row output hidden into its seed buffer and
+        // gathers the B slot last rows into norm_buf rows [0..B) for one batched lm_head
+        // argmax (M=B -> existing lm_head m2/m3/m4). Returns next draft tokens per slot.
+        auto run_mtp_batched = [&](uint32_t R, uint32_t Bslots,
+                                   const std::vector<id<MTLBuffer>>& row_k,
+                                   const std::vector<id<MTLBuffer>>& row_v,
+                                   const std::vector<uint32_t>& row_pos,
+                                   const std::vector<int>& slot_last_row,
+                                   const std::vector<id<MTLBuffer>>& slot_seed_h,
+                                   std::vector<uint32_t>& drafts_out, double& ms_out) {
+            drafts_out.assign(Bslots, 0u);
+            // Pad unused rows up to the Q4 multi-row kernel width (2/4/8) with finite zeros
+            // so the branchless m4/m8 kernels never read out-of-range token ids.
+            const uint32_t mt_pad = (R <= 1u) ? 1u : (R == 2u) ? 2u : (R <= 4u) ? 4u : 8u;
+            if (mt_pad > R) {
+                uint32_t* tp = static_cast<uint32_t*>(mtp.tok_buf.contents);
+                char* hp = static_cast<char*>(mtp.h_in_buf.contents);
+                for (uint32_t r = R; r < mt_pad; ++r) {
+                    tp[r] = 0u;
+                    std::memset(hp + std::size_t(r) * D * 2u, 0, std::size_t(D) * 2u);
+                }
+            }
+            @autoreleasepool {
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+                enc_mtp_forward_batched(e, mtp, R, row_k.data(), row_v.data(), row_pos.data(),
+                    ps.embed, ps.cat2, ps.q4, ps.q4_m2, ps.q4_m4, ps.q4_m8,
+                    ps.full_attn, ps.swiglu, ps.fused_add_rms,
+                    emb.w, emb.s, emb_signs, V, hdr.had_block, hdr.rotary_dim, hdr.eps, hdr.rope_theta,
+                    gs_buf,
+                    [&](id<MTLComputeCommandEncoder> en, id<MTLBuffer> x, id<MTLBuffer> sg, id<MTLBuffer> o, id<MTLBuffer> gs, uint32_t m, uint32_t d, uint32_t b, uint32_t inv) {
+                        enc_fwht(en, ps, x, sg, o, gs, m, d, b, inv);
+                    },
+                    [&](id<MTLComputeCommandEncoder> en, id<MTLBuffer> y, id<MTLBuffer> r, id<MTLBuffer> w, id<MTLBuffer> o, uint32_t m, uint32_t d, float ep) {
+                        enc_norm(en, ps, y, r, w, o, m, d, ep);
+                    },
+                    ps.attn_prep, ps.split_mh1, ps.split_reduce32, attn_qrot, attn_part,
+                    emb.b243 ? ps.embed_b243 : nil, emb.wa, emb.wb);
+                [e endEncoding];
+                id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+                for (uint32_t s = 0u; s < Bslots; ++s) {
+                    const int lr = slot_last_row[s];
+                    if (lr < 0) continue;
+                    const NSUInteger src = NSUInteger(lr) * D * 2u;
+                    [be copyFromBuffer:mtp.out_buf sourceOffset:src toBuffer:slot_seed_h[s]
+                        destinationOffset:0 size:NSUInteger(D) * 2u];
+                    [be copyFromBuffer:mtp.out_buf sourceOffset:src toBuffer:norm_buf
+                        destinationOffset:NSUInteger(s) * D * 2u size:NSUInteger(D) * 2u];
+                }
+                [be endEncoding];
+                id<MTLComputeCommandEncoder> e2 = [cb computeCommandEncoder];
+                enc_lm_arg_mt(e2, Bslots);
+                [e2 endEncoding];
+                [cb commit]; [cb waitUntilCompleted];
+                ms_out += ([cb GPUEndTime] - [cb GPUStartTime]) * 1e3;
+                const uint32_t* ot = static_cast<const uint32_t*>(out_tok.contents);
+                for (uint32_t s = 0u; s < Bslots; ++s) drafts_out[s] = ot[s];
+            }
+        };
+
         auto enc_embed = [&](id<MTLComputeCommandEncoder> e, id<MTLBuffer> ib, NSUInteger ioff, uint32_t M) {
             uint32_t ep[4] = {M, D, V, 0};
             if (emb.b243) {
@@ -3515,6 +3804,36 @@ int main(int argc, char** argv) { @autoreleasepool {
                 }
                 [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
                 ms_out += ([cb GPUEndTime] - [cb GPUStartTime]) * 1e3;
+            }
+        };
+
+        // W7-T3: paired batched target verify (K=1 MTP): npairs slots x 2 causal rows.
+        // Row 2p processes slot row_slots[2p] at row_pos[2p] (= pos), row 2p+1 the same
+        // KV slot at pos+1. GDN conv/SSM snapshot the post-row-0 state into pair_alt[p]
+        // (values bit-identical to the B=1 M=2 verify); attention rows match the B=1 M=2
+        // verify row-for-row. Leaves final-norm hidden rows in norm_buf[0..2*npairs) and
+        // returns the M=2*npairs argmax tokens in outs.
+        auto run_batched_pairs = [&](const uint32_t* row_slots, const uint32_t* row_pos,
+                                     const uint32_t* pair_alt, const uint32_t* in_toks,
+                                     uint32_t npairs, std::vector<uint32_t>& outs, double& ms,
+                                     const uint32_t* gdn_slots = nullptr) {
+            const uint32_t M = 2u * npairs;
+            uint32_t* tb = static_cast<uint32_t*>(tok_buf.contents);
+            for (uint32_t k = 0u; k < M; ++k) tb[k] = in_toks[k];
+            outs.assign(M, 0u);
+            @autoreleasepool {
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+                enc_embed(e, tok_buf, 0, M);
+                enc_fwht(e, ps, x_buf, emb_signs, x_buf, gs_buf, M, D, hdr.had_block, 1u);
+                enc_layers(e, M, 0u, 0, 0u, row_slots, row_pos, 0, pair_alt, gdn_slots);
+                enc_norm(e, ps, x_buf, proj_out, final_norm, norm_buf, M, D, hdr.eps);
+                enc_fwht(e, ps, norm_buf, lm_signs, rot_buf, gs_buf, M, D, hdr.had_block, 0u);
+                enc_lm_arg_mt(e, M);
+                [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                ms = ([cb GPUEndTime] - [cb GPUStartTime]) * 1e3;
+                const uint32_t* ot = static_cast<const uint32_t*>(out_tok.contents);
+                for (uint32_t k = 0u; k < M; ++k) outs[k] = ot[k];
             }
         };
 
@@ -4372,6 +4691,54 @@ int main(int argc, char** argv) { @autoreleasepool {
                 return run_solo_tok(st.slot_id, st.gen.back(), st.pos, ms);
             };
 
+            // W7-T3: per-resident-slot MTP draft state + GDN rollback slot pointers used
+            // by the batched K=1 speculative path (--batch-mtp). Allocated only when
+            // --batch-mtp is enabled so default paths stay byte-identical.
+            struct HMtpSlot { id<MTLBuffer> k = nil, v = nil, seed_h = nil; uint32_t pos = 0, token = 0; float margin = 0.0f; bool has_seed = false; };
+            std::vector<HMtpSlot> hmtp;
+            std::vector<uint32_t> gdn_cur, gdn_alt;
+            if (batch_mtp && mtp.loaded) {
+                hmtp.resize(n_resident_slots);
+                const std::size_t mkv = std::size_t(max_seq) * mtp.nkv * mtp.hd * 2u;
+                for (uint32_t s = 0u; s < n_resident_slots; ++s) {
+                    hmtp[s].k = mk(mkv); hmtp[s].v = mk(mkv); hmtp[s].seed_h = mk(std::size_t(D) * 2u);
+                }
+                gdn_cur.resize(n_resident_slots); gdn_alt.resize(n_resident_slots);
+                for (uint32_t s = 0u; s < n_resident_slots; ++s) {
+                    gdn_cur[s] = s;
+                    gdn_alt[s] = gdn_alt_base + s;
+                }
+            }
+            auto hmtp_bind = [&](uint32_t s) {
+                auto& ms = hmtp[s];
+                mtp.k_cache = ms.k; mtp.v_cache = ms.v; mtp.seed_hidden = ms.seed_h;
+                mtp.mtp_pos = ms.pos; mtp.seed_token = ms.token;
+                mtp.seed_margin = ms.margin; mtp.has_seed = ms.has_seed;
+            };
+            auto hmtp_save = [&](uint32_t s) {
+                auto& ms = hmtp[s];
+                ms.pos = mtp.mtp_pos; ms.token = mtp.seed_token;
+                ms.margin = mtp.seed_margin; ms.has_seed = mtp.has_seed;
+            };
+            auto export_gdn_slot = [&](uint32_t s) {
+                const uint32_t cur = gdn_cur[s];
+                if (cur != s) {
+                    const std::size_t conv_slice = std::size_t(3u) * conv_dim * 2u;
+                    const std::size_t ssm_slice = std::size_t(hdr.nv) * hdr.dv * hdr.dk * 4u;
+                    for (auto& ly : layers) {
+                        if (!ly.is_linear) continue;
+                        std::memcpy(static_cast<char*>(ly.conv_pool.contents) + std::size_t(s) * conv_slice,
+                                    static_cast<const char*>(ly.conv_pool.contents) + std::size_t(cur) * conv_slice,
+                                    conv_slice);
+                        std::memcpy(static_cast<char*>(ly.ssm_pool.contents) + std::size_t(s) * ssm_slice,
+                                    static_cast<const char*>(ly.ssm_pool.contents) + std::size_t(cur) * ssm_slice,
+                                    ssm_slice);
+                    }
+                }
+                gdn_cur[s] = s;
+                gdn_alt[s] = gdn_alt_base + s;
+            };
+
             auto run_batched_raw = [&](const uint32_t* slids, const uint32_t* poss,
                                        const uint32_t* in_toks, uint32_t B,
                                        std::vector<uint32_t>& outs, double& ms) {
@@ -4429,8 +4796,15 @@ int main(int argc, char** argv) { @autoreleasepool {
                             ly.cur_slot = solo_prev_slot;
                         }
                     }
-                    mtp_ready = false; mtp_state_idx = -1;
-                    mtp.mtp_pos = 0u; mtp.has_seed = false; mtp.seed_token = 0u; mtp.seed_margin = 0.0f;
+                    if (batch_mtp && mtp.loaded) {
+                        // Keep the per-slot MTP draft state across solo<->batch transitions.
+                        hmtp_save(solo_prev_slot);
+                        gdn_cur[solo_prev_slot] = solo_prev_slot;
+                        gdn_alt[solo_prev_slot] = gdn_alt_base + solo_prev_slot;
+                    } else {
+                        mtp_ready = false; mtp_state_idx = -1;
+                        mtp.mtp_pos = 0u; mtp.has_seed = false; mtp.seed_token = 0u; mtp.seed_margin = 0.0f;
+                    }
                 }
                 solo_prev = false;
             };
@@ -4443,6 +4817,22 @@ int main(int argc, char** argv) { @autoreleasepool {
                     solo_prev_mtp = false;
                     return;
                 }
+                if (batch_mtp) {
+                    // Continuing the same solo MTP stream: keep the live GDN cur_slot (solo
+                    // MTP rollback may have moved state into a solo scratch slot) and the
+                    // bound MTP buffers/scalars. Only on a fresh solo entry export the
+                    // slot's GDN state to the resident slot and bind its MTP state.
+                    const bool continuing = solo_prev && solo_prev_mtp && mtp_state_idx == idx;
+                    if (!continuing) {
+                        export_gdn_slot(slot);
+                        set_gdn_slot(slot);
+                        hmtp_bind(slot);
+                        mtp_ready = mtp.has_seed;
+                        mtp_state_idx = idx;
+                    }
+                    solo_prev_mtp = true;
+                    return;
+                }
                 // Continuing a solo MTP stream: keep the current GDN slot pointer (MTP
                 // rollback may have moved state into a scratch snapshot slot).
                 const bool continuing = solo_prev_mtp && mtp_ready && mtp_state_idx == idx;
@@ -4452,6 +4842,87 @@ int main(int argc, char** argv) { @autoreleasepool {
                     mtp_ready = false; mtp_state_idx = idx;
                 }
                 solo_prev_mtp = true;
+            };
+            // W7-T3: batched K=1 speculative step for B=2..4 active slots. Verify rows =
+            // 2*B (each slot's 2 consecutive positions), then one batched MTP catch-up +
+            // next-draft pass across all slots. Heterogeneous accept/reject per slot swaps
+            // only that slot's GDN cur/alt pointers; KV rows for a rejected draft at
+            // pos+1 are simply overwritten by the next round.
+            double bmtp_verify_ms = 0.0, bmtp_draft_ms = 0.0;
+            uint64_t bmtp_batched_rounds = 0, bmtp_mixed_rounds = 0;
+            auto run_batched_mtp_step = [&](const std::vector<int>& idxs, double& ms,
+                                            std::vector<std::vector<uint32_t>>& emitted,
+                                            std::vector<uint32_t>& accs) {
+                const uint32_t B = uint32_t(idxs.size());
+                uint32_t row_slots[8] = {0}, row_pos[8] = {0}, pair_alt[4] = {0}, row_toks[8] = {0};
+                uint32_t row_gdn[8] = {0};
+                uint32_t drafts[4] = {0}, sids[4] = {0};
+                for (uint32_t b = 0u; b < B; ++b) {
+                    const auto& st = sched.state(idxs[b]);
+                    const uint32_t s = st.slot_id;
+                    sids[b] = s;
+                    drafts[b] = hmtp[s].token;
+                    row_slots[2u * b] = s; row_slots[2u * b + 1u] = s;
+                    row_pos[2u * b] = st.pos; row_pos[2u * b + 1u] = st.pos + 1u;
+                    row_gdn[2u * b] = gdn_cur[s]; row_gdn[2u * b + 1u] = gdn_cur[s];
+                    pair_alt[b] = gdn_alt[s];
+                    row_toks[2u * b] = st.gen.back(); row_toks[2u * b + 1u] = drafts[b];
+                }
+                std::vector<uint32_t> y;
+                double vms = 0.0;
+                run_batched_pairs(row_slots, row_pos, pair_alt, row_toks, B, y, vms, row_gdn);
+                ms += vms; bmtp_verify_ms += vms;
+                emitted.assign(B, {});
+                accs.assign(B, 0u);
+                std::vector<id<MTLBuffer>> rk, rv, seedh(B);
+                std::vector<uint32_t> rpos;
+                std::vector<int> lastrow(B, -1);
+                rk.reserve(2u * B); rv.reserve(2u * B); rpos.reserve(2u * B);
+                uint32_t* mt = static_cast<uint32_t*>(mtp.tok_buf.contents);
+                char* mh = static_cast<char*>(mtp.h_in_buf.contents);
+                const char* vh = static_cast<const char*>(norm_buf.contents);
+                uint32_t R = 0u;
+                for (uint32_t b = 0u; b < B; ++b) {
+                    const uint32_t s = sids[b];
+                    const bool acc = (y[2u * b] == drafts[b]);
+                    accs[b] = acc ? 1u : 0u;
+                    if (acc) {
+                        emitted[b] = {drafts[b], y[2u * b + 1u]};
+                    } else {
+                        emitted[b] = {y[2u * b]};
+                        std::swap(gdn_cur[s], gdn_alt[s]);
+                    }
+                    const uint32_t nb = acc ? 2u : 1u;
+                    for (uint32_t j = 0u; j < nb; ++j) {
+                        const uint32_t tk = acc ? (j == 0u ? drafts[b] : y[2u * b + 1u]) : y[2u * b];
+                        const uint32_t hid = acc ? (2u * b + j) : (2u * b);
+                        mt[R] = tk;
+                        std::memcpy(mh + std::size_t(R) * D * 2u,
+                                    vh + std::size_t(hid) * D * 2u, std::size_t(D) * 2u);
+                        rk.push_back(hmtp[s].k); rv.push_back(hmtp[s].v);
+                        rpos.push_back(hmtp[s].pos + j);
+                        if (j + 1u == nb) lastrow[b] = int(R);
+                        ++R;
+                    }
+                    seedh[b] = hmtp[s].seed_h;
+                }
+                std::vector<uint32_t> nd;
+                double mms = 0.0;
+                run_mtp_batched(R, B, rk, rv, rpos, lastrow, seedh, nd, mms);
+                ms += mms; bmtp_draft_ms += mms;
+                ++bmtp_batched_rounds;
+                {
+                    bool any_acc = false, any_rej = false;
+                    for (uint32_t b = 0u; b < B; ++b) { if (accs[b]) any_acc = true; else any_rej = true; }
+                    if (any_acc && any_rej) ++bmtp_mixed_rounds;
+                }
+                for (uint32_t b = 0u; b < B; ++b) {
+                    const uint32_t s = sids[b];
+                    hmtp[s].pos += accs[b] ? 2u : 1u;
+                    hmtp[s].token = nd[b];
+                    hmtp[s].margin = 0.0f;
+                    hmtp[s].has_seed = true;
+                }
             };
             auto mtp_solo_step = [&](int idx, double& ms) {
                 const uint32_t slot = sched.state(idx).slot_id;
@@ -4525,6 +4996,39 @@ int main(int argc, char** argv) { @autoreleasepool {
                 ++n_up;
                 run_mtp(n_up, rgpu);
                 ms += rgpu;
+            };
+
+            // W7-T3: keep per-slot MTP state in sync across plain M=B batched steps
+            // (speculation gated off by position threshold or missing seed): 1 catch-up row
+            // (emitted token + target hidden row b) per slot.
+            auto run_mtp_catchup_harness = [&](const std::vector<int>& idxs,
+                                               const std::vector<uint32_t>& toks, double& ms) {
+                const uint32_t B = uint32_t(idxs.size());
+                std::vector<id<MTLBuffer>> rk, rv, seedh(B);
+                std::vector<uint32_t> rpos;
+                std::vector<int> lastrow(B, -1);
+                uint32_t* mt = static_cast<uint32_t*>(mtp.tok_buf.contents);
+                char* mh = static_cast<char*>(mtp.h_in_buf.contents);
+                const char* vh = static_cast<const char*>(norm_buf.contents);
+                for (uint32_t b = 0u; b < B; ++b) {
+                    const uint32_t s = sched.state(idxs[b]).slot_id;
+                    mt[b] = toks[b];
+                    std::memcpy(mh + std::size_t(b) * D * 2u, vh + std::size_t(b) * D * 2u,
+                                std::size_t(D) * 2u);
+                    rk.push_back(hmtp[s].k); rv.push_back(hmtp[s].v);
+                    rpos.push_back(hmtp[s].pos);
+                    lastrow[b] = int(b);
+                    seedh[b] = hmtp[s].seed_h;
+                }
+                std::vector<uint32_t> nd;
+                run_mtp_batched(B, B, rk, rv, rpos, lastrow, seedh, nd, ms);
+                for (uint32_t b = 0u; b < B; ++b) {
+                    const uint32_t s = sched.state(idxs[b]).slot_id;
+                    hmtp[s].pos += 1u;
+                    hmtp[s].token = nd[b];
+                    hmtp[s].margin = 0.0f;
+                    hmtp[s].has_seed = true;
+                }
             };
 
             // In-process repeated decode-step microbenchmark (--batch-bench-steps R):
@@ -4623,6 +5127,13 @@ int main(int argc, char** argv) { @autoreleasepool {
                         }
                     }
                     if (plan.is_first) slot_dirty[slot] = true;
+                    const bool harness_mtp_pf = batch_mtp && mtp.loaded;
+                    if (harness_mtp_pf && plan.is_first) {
+                        // Fresh sequence: reset the slot's persistent MTP draft state and
+                        // GDN rollback pointers (KV rows are rewritten sequentially).
+                        hmtp[slot].pos = 0u; hmtp[slot].token = 0u; hmtp[slot].margin = 0.0f; hmtp[slot].has_seed = false;
+                        gdn_cur[slot] = slot; gdn_alt[slot] = gdn_alt_base + slot;
+                    }
                     std::memcpy(tok_buf.contents, st.prompt.data() + plan.tok_off, std::size_t(plan.len) * 4u);
                     set_gdn_slot(slot);
                     uint32_t out = 0u;
@@ -4635,8 +5146,14 @@ int main(int argc, char** argv) { @autoreleasepool {
                         enc_fwht(e, ps, x_buf, emb_signs, x_buf, gs_buf, plan.len, D, hdr.had_block, 1u);
                         enc_layers(e, plan.len, plan.pos0, 0, 0u, nullptr, nullptr,
                                    int64_t(NSUInteger(slot) * kv_slice_bytes));
-                        if (plan.is_last) {
+                        if (harness_mtp_pf) {
+                            // Keep final-norm hidden rows for this chunk so the MTP draft head
+                            // can prefill incrementally (row per prompt token).
                             enc_norm(e, ps, x_buf, proj_out, final_norm, norm_buf, plan.len, D, hdr.eps);
+                        }
+                        if (plan.is_last) {
+                            if (!harness_mtp_pf)
+                                enc_norm(e, ps, x_buf, proj_out, final_norm, norm_buf, plan.len, D, hdr.eps);
                             const NSUInteger loff = NSUInteger(plan.len - 1u) * D * 2u;
                             Q35FwhtParams fp{1u, D, hdr.had_block, 0u, 1.0f / std::sqrt(float(hdr.had_block)), 0, 0, 0};
                             [e setComputePipelineState:ps.fwht];
@@ -4650,6 +5167,23 @@ int main(int argc, char** argv) { @autoreleasepool {
                         ms = ([cb GPUEndTime] - [cb GPUStartTime]) * 1e3;
                         if (plan.is_last) out = static_cast<const uint32_t*>(out_tok.contents)[0];
                     }
+                    if (harness_mtp_pf) {
+                        // Incremental MTP draft-head prefill over this chunk's rows: row i is
+                        // (next prompt token / bonus token on the final row, target hidden).
+                        hmtp_bind(slot);
+                        uint32_t* mt = static_cast<uint32_t*>(mtp.tok_buf.contents);
+                        const uint32_t Pfull = uint32_t(st.prompt.size());
+                        for (uint32_t i = 0u; i < plan.len; ++i) {
+                            const uint32_t g = plan.tok_off + i;
+                            mt[i] = (g + 1u < Pfull) ? st.prompt[g + 1u] : out;
+                        }
+                        std::memcpy(mtp.h_in_buf.contents, norm_buf.contents,
+                                    std::size_t(plan.len) * D * 2u);
+                        double sms = 0.0;
+                        run_mtp(plan.len, sms);
+                        hmtp_save(slot);
+                        ms += sms;
+                    }
                     const double pwall = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count();
                     sched.finish_prefill_chunk(plan.prefill_state, plan.len, plan.is_last, out, ms);
                     prefill_gpu_ms += ms; prefill_wall_ms += pwall;
@@ -4661,6 +5195,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                     const auto w0 = std::chrono::steady_clock::now();
                     if (mtp.loaded) {
                         mtp_solo_step(idx, ms);
+                        if (batch_mtp) hmtp_save(sched.state(idx).slot_id);
                     } else {
                         double bms = 0.0;
                         const uint32_t tk = run_solo_base(idx, bms);
@@ -4672,15 +5207,45 @@ int main(int argc, char** argv) { @autoreleasepool {
                     ++solo_steps;
                 } else {
                     leave_solo();
-                    std::vector<uint32_t> toks;
-                    double ms = 0.0;
                     const auto w0 = std::chrono::steady_clock::now();
-                    run_batched_step(plan.decode_states, toks, ms);
-                    decode_wall_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count();
-                    sched.finish_decode(plan.decode_states, toks, ms);
-                    decode_gpu_ms += ms;
-                    ++batched_steps;
-                    max_b_seen = std::max<int>(max_b_seen, int(plan.decode_states.size()));
+                    bool use_spec = false;
+                    if (batch_mtp && mtp.loaded && plan.decode_states.size() >= 2u) {
+                        use_spec = true;
+                        uint32_t min_pos = UINT32_MAX;
+                        for (int si : plan.decode_states) {
+                            const uint32_t s = sched.state(si).slot_id;
+                            if (!hmtp[s].has_seed) { use_spec = false; break; }
+                            min_pos = std::min<uint32_t>(min_pos, sched.state(si).pos);
+                        }
+                        if (use_spec && !batch_mtp_allowed(uint32_t(plan.decode_states.size()), min_pos))
+                            use_spec = false;
+                    }
+                    if (use_spec) {
+                        double ms = 0.0;
+                        std::vector<std::vector<uint32_t>> emitted;
+                        std::vector<uint32_t> accs;
+                        run_batched_mtp_step(plan.decode_states, ms, emitted, accs);
+                        decode_wall_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count();
+                        sched.finish_spec_step(plan.decode_states, emitted, accs, ms);
+                        decode_gpu_ms += ms;
+                        ++batched_steps;
+                        max_b_seen = std::max<int>(max_b_seen, int(plan.decode_states.size()));
+                    } else {
+                        std::vector<uint32_t> toks;
+                        double ms = 0.0;
+                        run_batched_step(plan.decode_states, toks, ms);
+                        if (batch_mtp && mtp.loaded) {
+                            bool all_seed = true;
+                            for (int si : plan.decode_states)
+                                if (!hmtp[sched.state(si).slot_id].has_seed) { all_seed = false; break; }
+                            if (all_seed) run_mtp_catchup_harness(plan.decode_states, toks, ms);
+                        }
+                        decode_wall_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count();
+                        sched.finish_decode(plan.decode_states, toks, ms);
+                        decode_gpu_ms += ms;
+                        ++batched_steps;
+                        max_b_seen = std::max<int>(max_b_seen, int(plan.decode_states.size()));
+                    }
                 }
             }
             const double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
@@ -4699,15 +5264,28 @@ int main(int argc, char** argv) { @autoreleasepool {
                 for (std::size_t i = 0; i < s->gen.size(); ++i)
                     std::printf("%s%u", i ? "," : "", s->gen[i]);
                 std::printf("\n");
+                if (batch_mtp)
+                    std::printf("MTP_STAT slot=%d rounds=%u drafted=%u accepted=%u\n",
+                                s->logical_id, s->mtp_rounds, s->mtp_drafted, s->mtp_accepted);
             }
             std::printf("BATCH_STATS slots=%zu batched_steps=%d solo_steps=%d prefill_chunks=%d max_b=%d "
                         "decode_ms=%.2f decode_wall_ms=%.2f prefill_ms=%.2f wall_ms=%.2f total_tokens=%llu "
-                        "decode_tokens=%llu decode_tok_s=%.2f decode_wall_tok_s=%.2f\n",
+                        "decode_tokens=%llu decode_tok_s=%.2f decode_wall_tok_s=%.2f",
                         order.size(), batched_steps, solo_steps, prefill_chunks, max_b_seen,
                         decode_gpu_ms, decode_wall_ms, prefill_gpu_ms, wall_ms,
                         (unsigned long long)total_tokens, (unsigned long long)decode_tokens,
                         decode_gpu_ms > 0.0 ? 1000.0 * double(decode_tokens) / decode_gpu_ms : 0.0,
                         decode_wall_ms > 0.0 ? 1000.0 * double(decode_tokens) / decode_wall_ms : 0.0);
+            if (batch_mtp) {
+                uint64_t dr = 0, ac = 0, rd = 0;
+                for (const auto* s : order) { rd += s->mtp_rounds; ac += s->mtp_accepted; dr += s->mtp_drafted; }
+                std::printf(" mtp_rounds=%llu mtp_drafted=%llu mtp_accepted=%llu verify_ms=%.2f draft_ms=%.2f "
+                            "mtp_batched_rounds=%llu mtp_mixed_rounds=%llu",
+                            (unsigned long long)rd, (unsigned long long)dr, (unsigned long long)ac,
+                            bmtp_verify_ms, bmtp_draft_ms,
+                            (unsigned long long)bmtp_batched_rounds, (unsigned long long)bmtp_mixed_rounds);
+            }
+            std::printf("\n");
             std::fflush(stdout);
             return 0;
         }
@@ -6029,6 +6607,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                     // (resident base = slot index s; may temporarily be an MTP scratch slot
                     // in [n_resident_slots, n_gdn_slots) while this slot runs solo MTP).
                     uint32_t gdn_local = 0;
+                    uint32_t gdn_alt = 0;   // W7-T3 batched-MTP rollback snapshot slot
                     id<MTLBuffer> mtp_k = nil, mtp_v = nil, mtp_seed_hidden = nil;
                     uint32_t mtp_pos = 0, mtp_seed_token = 0;
                     float mtp_seed_margin = 0.0f;
@@ -6047,6 +6626,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                 for (uint32_t s = 0; s < n_slots; ++s) {
                     auto& sl = slots[s];
                     sl.gdn_local = s;  // unified global GDN layout: resident base = slot index
+                    sl.gdn_alt = gdn_alt_base + s;
                     // FullAttn KV lives in the unified slot-major layers[i].k_cache/v_cache
                     // ([n_resident_slots][max_seq+128][nkv][hd]); bind_slot() addresses slot s
                     // by byte offset (solo path) or b_slots (batched path) - no per-slot copies.
@@ -6686,6 +7266,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                         [cb waitUntilCompleted];
                     }
                     sl.gdn_local = s;
+                    sl.gdn_alt = gdn_alt_base + s;
                     if (mtp.loaded) {
                         sl.mtp_pos = (e.len >= 1u) ? (e.len - 1u) : 0u;
                         sl.mtp_seed_token = 0;
@@ -6698,6 +7279,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                     if (bound_slot == int(s)) { save_bound_scalars(); bound_slot = -1; }
                     auto& sl = slots[s];
                     sl.gdn_local = s;
+                    sl.gdn_alt = gdn_alt_base + s;
                     const uint32_t abs = s;
                     for (uint32_t i = 0; i < hdr.num_layers; ++i) {
                         auto& ly = layers[i];
@@ -7214,6 +7796,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                         ? layers[linear_layers[0]].cur_slot : slots[s].gdn_local;
                     if (cur == s) {
                         slots[s].gdn_local = s;
+                        slots[s].gdn_alt = gdn_alt_base + s;
                         if (bound_slot == int(s))
                             for (uint32_t i : linear_layers) layers[i].cur_slot = s;
                         return;
@@ -7229,6 +7812,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                         if (bound_slot == int(s)) ly.cur_slot = s;
                     }
                     slots[s].gdn_local = s;
+                    slots[s].gdn_alt = gdn_alt_base + s;
                 };
                 auto drain_base_pipeline = [&](uint32_t s) {
                     SchedJob& job = *slots[s].job;
@@ -7280,6 +7864,40 @@ int main(int argc, char** argv) { @autoreleasepool {
                         for (uint32_t k = 0; k < B; ++k) outs[k] = ot[k];
                     }
                 };
+                // W7-T3 serve: MTP catch-up for plain M=B batched steps (1 row per slot:
+                // target hidden row + emitted token) so per-slot MTP KV stays in sync when
+                // speculation is gated off for the current (B, pos) and can re-enable later.
+                auto run_mtp_catchup_plane = [&](const std::vector<uint32_t>& ready,
+                                                 const std::vector<uint32_t>& toks,
+                                                 double& ms) {
+                    const uint32_t B = uint32_t(ready.size());
+                    std::vector<id<MTLBuffer>> rk, rv, seedh(B);
+                    std::vector<uint32_t> rpos;
+                    std::vector<int> lastrow(B, -1);
+                    uint32_t* mt = static_cast<uint32_t*>(mtp.tok_buf.contents);
+                    char* mh = static_cast<char*>(mtp.h_in_buf.contents);
+                    const char* vh = static_cast<const char*>(norm_buf.contents);
+                    for (uint32_t b = 0u; b < B; ++b) {
+                        const uint32_t s = ready[b];
+                        auto& sl = slots[s];
+                        mt[b] = toks[b];
+                        std::memcpy(mh + std::size_t(b) * D * 2u, vh + std::size_t(b) * D * 2u,
+                                    std::size_t(D) * 2u);
+                        rk.push_back(sl.mtp_k); rv.push_back(sl.mtp_v);
+                        rpos.push_back(sl.mtp_pos);
+                        lastrow[b] = int(b);
+                        seedh[b] = sl.mtp_seed_hidden;
+                    }
+                    std::vector<uint32_t> nd;
+                    run_mtp_batched(B, B, rk, rv, rpos, lastrow, seedh, nd, ms);
+                    for (uint32_t b = 0u; b < B; ++b) {
+                        auto& sl = slots[ready[b]];
+                        sl.mtp_pos += 1u;
+                        sl.mtp_seed_token = nd[b];
+                        sl.mtp_seed_margin = 0.0f;
+                        sl.mtp_has_seed = true;
+                    }
+                };
                 auto run_batch_quantum = [&](std::vector<uint32_t> cand) -> bool {
                     std::vector<uint32_t> ready;
                     for (uint32_t s : cand) {
@@ -7292,9 +7910,6 @@ int main(int argc, char** argv) { @autoreleasepool {
                         }
                         if (job.stopped || job.send_failed) { finish_slot(s); continue; }
                         if (!job.pf_done || !job.post_done) continue;
-                        // Base-decoding jobs may have pipelined M=1 CBs ahead of the host
-                        // emit frontier: join + consume them so the job is consistent at
-                        // gen.back()/pos before the batched step.
                         if (!mtp.loaded || job.in_mtp_fallback) {
                             if (!job.inflight.empty()) {
                                 drain_base_pipeline(s);
@@ -7306,7 +7921,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                                 }
                             }
                         }
-                        export_slot_gdn_to_base(s);
+                        if (!batch_mtp) export_slot_gdn_to_base(s);
                         ready.push_back(s);
                         if (ready.size() >= 4u) break;
                     }
@@ -7318,13 +7933,119 @@ int main(int argc, char** argv) { @autoreleasepool {
                         stat_sched_solo_steps.fetch_add(1);
                         return true;
                     }
-                    // MTP head state belongs to the solo stream only; invalidate the
-                    // affected jobs so any later solo quantum uses exact base M=1 decode.
-                    if (mtp.loaded)
+                    // Flush any bound-slot scalars (solo MTP state / GDN cur slot) before
+                    // reading per-slot state directly for the batched step.
+                    if (bound_slot >= 0) { save_bound_scalars(); bound_slot = -1; }
+                    uint32_t min_pos = UINT32_MAX;
+                    for (uint32_t s : ready) min_pos = std::min<uint32_t>(min_pos, (*slots[s].job).pos);
+                    bool use_spec = batch_mtp_allowed(uint32_t(ready.size()), min_pos);
+                    if (use_spec) {
+                        for (uint32_t s : ready) if (!slots[s].mtp_has_seed) { use_spec = false; break; }
+                    }
+                    if (use_spec) {
+                        const uint32_t B = uint32_t(ready.size());
+                        uint32_t row_slots[8] = {0}, row_pos[8] = {0}, pair_alt[4] = {0}, row_toks[8] = {0};
+                        uint32_t row_gdn[8] = {0}, gdn_alt_cur[4] = {0}, drafts[4] = {0};
+                        for (uint32_t b = 0u; b < B; ++b) {
+                            const uint32_t s = ready[b];
+                            auto& sl = slots[s];
+                            SchedJob& job = *slots[s].job;
+                            uint32_t cur = sl.gdn_local;
+                            uint32_t alt = sl.gdn_alt;
+                            if (alt == cur) {
+                                alt = (cur == s) ? (gdn_alt_base + s) : s;
+                                sl.gdn_alt = alt;
+                            }
+                            gdn_alt_cur[b] = alt;
+                            drafts[b] = sl.mtp_seed_token;
+                            row_slots[2u * b] = s; row_slots[2u * b + 1u] = s;
+                            row_pos[2u * b] = job.pos; row_pos[2u * b + 1u] = job.pos + 1u;
+                            row_gdn[2u * b] = cur; row_gdn[2u * b + 1u] = cur;
+                            pair_alt[b] = alt;
+                            row_toks[2u * b] = job.gen.back(); row_toks[2u * b + 1u] = drafts[b];
+                        }
+                        std::vector<uint32_t> y;
+                        double vms = 0.0;
+                        run_batched_pairs(row_slots, row_pos, pair_alt, row_toks, B, y, vms, row_gdn);
+                        std::vector<std::vector<uint32_t>> emitted(B);
+                        std::vector<uint32_t> accs(B, 0u);
+                        std::vector<id<MTLBuffer>> rk, rv, seedh(B);
+                        std::vector<uint32_t> rpos;
+                        std::vector<int> lastrow(B, -1);
+                        rk.reserve(2u * B); rv.reserve(2u * B); rpos.reserve(2u * B);
+                        uint32_t* mt = static_cast<uint32_t*>(mtp.tok_buf.contents);
+                        char* mh = static_cast<char*>(mtp.h_in_buf.contents);
+                        const char* vh = static_cast<const char*>(norm_buf.contents);
+                        uint32_t R = 0u;
+                        for (uint32_t b = 0u; b < B; ++b) {
+                            const uint32_t s = ready[b];
+                            auto& sl = slots[s];
+                            const bool acc = (y[2u * b] == drafts[b]);
+                            accs[b] = acc ? 1u : 0u;
+                            if (acc) emitted[b] = {drafts[b], y[2u * b + 1u]};
+                            else { emitted[b] = {y[2u * b]}; std::swap(sl.gdn_local, sl.gdn_alt); }
+                            const uint32_t nb = acc ? 2u : 1u;
+                            for (uint32_t j = 0u; j < nb; ++j) {
+                                const uint32_t tk = acc ? (j == 0u ? drafts[b] : y[2u * b + 1u]) : y[2u * b];
+                                const uint32_t hid = acc ? (2u * b + j) : (2u * b);
+                                mt[R] = tk;
+                                std::memcpy(mh + std::size_t(R) * D * 2u,
+                                            vh + std::size_t(hid) * D * 2u, std::size_t(D) * 2u);
+                                rk.push_back(sl.mtp_k); rv.push_back(sl.mtp_v);
+                                rpos.push_back(sl.mtp_pos + j);
+                                if (j + 1u == nb) lastrow[b] = int(R);
+                                ++R;
+                            }
+                            seedh[b] = sl.mtp_seed_hidden;
+                        }
+                        std::vector<uint32_t> nd;
+                        double mms = 0.0;
+                        run_mtp_batched(R, B, rk, rv, rpos, lastrow, seedh, nd, mms);
+                        for (uint32_t b = 0u; b < B; ++b) {
+                            auto& sl = slots[ready[b]];
+                            sl.mtp_pos += accs[b] ? 2u : 1u;
+                            sl.mtp_seed_token = nd[b];
+                            sl.mtp_seed_margin = 0.0f;
+                            sl.mtp_has_seed = true;
+                        }
+                        stat_sched_batched_steps.fetch_add(1);
+                        stat_sched_batch_tokens.fetch_add(B * 2u);
+                        {
+                            int prev = stat_sched_max_b.load();
+                            while (int(B) > prev && !stat_sched_max_b.compare_exchange_weak(prev, int(B))) {}
+                        }
+                        for (uint32_t b = 0u; b < B; ++b) {
+                            const uint32_t s = ready[b];
+                            SchedJob& job = *slots[s].job;
+                            job.pos += accs[b] + 1u;
+                            ++job.mtp_rounds;
+                            job.mtp_drafted += 1u;
+                            job.mtp_accepted += accs[b];
+                            bool cont = true;
+                            for (uint32_t tk : emitted[b]) {
+                                if (int(job.gen.size()) >= job.spec.max_tokens) { cont = false; break; }
+                                if (stop_match_spec(job.spec, tk) || is_stop_eos_l(tk)) { job.stopped = true; cont = false; break; }
+                                if (!emit_token(job, tk)) { job.stopped = true; cont = false; break; }
+                            }
+                            if (!cont || int(job.gen.size()) >= job.spec.max_tokens || job.pos >= max_seq) {
+                                finish_job(job);
+                                finish_slot(s);
+                            }
+                        }
+                        return true;
+                    }
+                    // Plain M=B batched step. With --batch-mtp keep per-slot MTP state in
+                    // sync via a 1-row catch-up per slot (no speculation this step).
+                    bool mtp_sync = batch_mtp && mtp.loaded;
+                    if (mtp_sync) {
+                        for (uint32_t s : ready) if (!slots[s].mtp_has_seed) { mtp_sync = false; break; }
+                    }
+                    if (mtp.loaded && !mtp_sync)
                         for (uint32_t s : ready) (*slots[s].job).in_mtp_fallback = true;
                     std::vector<uint32_t> toks;
                     double ms = 0.0;
                     run_batched_server(ready, toks, ms);
+                    if (mtp_sync) run_mtp_catchup_plane(ready, toks, ms);
                     stat_sched_batched_steps.fetch_add(1);
                     stat_sched_batch_tokens.fetch_add(ready.size());
                     {
@@ -7337,7 +8058,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                         SchedJob& job = *slots[s].job;
                         const uint32_t tk = toks[k];
                         ++job.pos;
-                        if (!mtp.loaded) job.needs_rearm = true;  // solo continuation re-primes M=1 pipeline
+                        if (!mtp.loaded) job.needs_rearm = true;
                         bool cont = true;
                         if (stop_match_spec(job.spec, tk) || is_stop_eos_l(tk)) { job.stopped = true; cont = false; }
                         else if (!emit_token(job, tk)) { job.stopped = true; cont = false; }

@@ -243,3 +243,51 @@ pos~512 (B=1 MTP solo stream vs B=4 concurrent forked streams) for fork TTFT and
   A–F, `MTL_SHADER_VALIDATION=1` rc 0), `niah --model both` (4/4 distinct needles, no bleed),
   `v2parity --model v1|v2` (12/12 suites both formats), `stepbench`.
 - `unit_gates`: 279 PASS (265 verify + 14 block).
+
+## Wave 7 Track 3 — batched K=1 MTP speculative decode (`--batch-mtp`)
+
+`--batch-mtp` adds batched speculative decoding for `B=2..4` active slots: each slot
+verifies 2 causal rows (`pos`, `pos+1`) in one shared `M=2B` weight pass (`M` in
+`{4,6,8}`), then a batched MTP draft-head catch-up/next-draft pass (`R<=8` rows in one
+Q4 weight pass, per-slot MTP KV, batched `lm_head` argmax). Per-slot GDN/KV state is
+strictly isolated: GDN conv/SSM state is snapshotted after row 0 into a per-slot alt
+pool slot and a rejected draft rolls back by pointer swap (zero copy); attention rows
+use per-row Split-KV with the same arithmetic/reduction order as the B=1 M=1 base path;
+heterogeneous per-slot accept/reject on the same step swaps only that slot's GDN
+pointers. Requires `--mtp` and either `--serve` (`--slots N>1`) or `--batch-spec`.
+
+Auto-gating (`batch_mtp_allowed`, measured realistic code/chat prompts, `max_new=64`,
+v2 `BQ350002`):
+
+| pos | B | plain M=B agg | `--batch-mtp` agg | ratio | accept | per-slot |
+|---:|---:|---:|---:|---:|---:|---:|
+| 512 | 2 | 62.20 | **67.61** | 1.087× | 77.1% | 33.8 |
+| 512 | 3 | 77.15 | 71.19 | 0.923× | 79.0% | — |
+| 512 | 4 | 78.14 | 70.11 | 0.897× | 82.6% | — |
+| 2048 | 2 | 60.68 | **72.17** | 1.189× | 95.3% | 36.1 |
+| 2048 | 3 | 74.81 | 74.37 | 0.994× | 91.8% | — |
+| 2048 | 4 | 75.82 | 71.72 | 0.946× | 90.2% | — |
+| 4096 | 2 | 58.90 | **70.04** | 1.189× | 95.3% | 35.0 |
+| 4096 | 3 | 71.94 | 72.15 | 1.003× | 91.8% | — |
+| 4096 | 4 | 72.79 | 70.06 | 0.962× | 91.6% | — |
+| 8192 | 2 | 55.28 | **66.90** | 1.210× | 100.0% | 33.5 |
+| 8192 | 3 | 66.27 | **70.04** | 1.057× | 99.0% | 23.4 |
+| 8192 | 4 | 67.51 | 68.09 | 1.009× | 99.2% | 17.0 |
+
+Default gating: B=2 always; B=3 only at `pos>=8192`; B=4 disabled (measured +0.9% at 8K,
+below the 2% bar). Override for experiments with `BONSAI2_BATCH_MTP_B=2,3,4` and
+`BONSAI2_BATCH_MTP_MINPOS=<n>`. Default behavior with `--batch-mtp` off is unchanged.
+
+Tests: `scripts/test_batch_mtp.py {parity,niah,validate,bench,serve}` (v2 exact parity
+incl. heterogeneous reject stress + near-tie lcg prompts, dynamic join/leave and
+solo<->batch transitions, v1 parity, 4/4 NIAH isolation + exact parity, shader
+validation rc 0, live serve wave parity + RSS drift 12 MiB). The parity suite also
+covers the fix to `qwen35_split_kv_stage1_slot_mh` (loading `k0/k1/v0/v1` into locals
+to match the base Split-KV kernel's FMA contraction — inline `float4(k4[lane])` in the
+dot/rescale changed rounding on near-tie tokens in the existing plain batched path too).
+
+Remaining bottleneck: scalar `M=6/8` Base-243 GEMV (`gemv_b243_q35_m6/m8`) is bound by
+per-row X-load/FMA instruction issue (~90 ms for M=8 vs ~51 ms for M=4), so at B=3/B=4
+the 2× row verify cost only pays off where acceptance and context length make the
+amortized rate win. Track 1's M=4..8 GEMV/lm_head optimization (fewer instructions per
+MAC, e.g. MMA/MPP OTF) is the prerequisite for 100+ tok/s at B=4.
