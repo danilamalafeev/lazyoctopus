@@ -2691,13 +2691,15 @@ kernel void qwen35_split_kv_stage1_slot_mh(
     for (uint t = t_start; t < t_end; ++t) {
         device const half4* k4 = reinterpret_cast<device const half4*>(kb + ulong(t) * kv_dim);
         device const half4* v4 = reinterpret_cast<device const half4*>(vb + ulong(t) * kv_dim);
-        const float score = simd_sum(dot(q0, float4(k4[lane])) + dot(q1, float4(k4[32u + lane])));
+        const float4 k0 = float4(k4[lane]), k1 = float4(k4[32u + lane]);
+        const float4 v0 = float4(v4[lane]), v1 = float4(v4[32u + lane]);
+        const float score = simd_sum(dot(q0, k0) + dot(q1, k1));
         const float mn = max(mi, score);
         const float al = (li == 0.0f) ? 0.0f : exp2(mi - mn);
         const float pv = exp2(score - mn);
         li = li * al + pv; mi = mn;
-        a0 = a0 * al + pv * float4(v4[lane]);
-        a1 = a1 * al + pv * float4(v4[32u + lane]);
+        a0 = a0 * al + pv * v0;
+        a1 = a1 * al + pv * v1;
     }
     device float4* op4 = reinterpret_cast<device float4*>(out_p);
     op4[lane] = a0;
@@ -3859,4 +3861,309 @@ kernel void lm_head_b243_logits_q35(
     }
     const float sum = simd_sum(acc);
     if (lane == 0u) logits[v] = sum;
+}
+
+// ============================================================================
+// W7-T3: batched K=1 speculative decode (B=2..4 -> verify M=2B in {4,6,8}).
+//   1) exact multi-row GEMV / lm_head for M=6,8 (per-row arithmetic identical to
+//      the M=1/4 kernels: same g-order, half4 FMA chain, strict-fp group term and
+//      xor-4/2/1 reduction -> bit-exact per-row logits).
+//   2) multi-row Q4 GEMV for the batched MTP draft head (rows 2/4/8 in one weight pass).
+//   3) paired per-slot attention (2 causal rows per slot) + conv pair snapshot.
+// ============================================================================
+
+// 1a. v1 2bit_g128 GEMV M=6 / M=8 (template impl is generic over MT).
+DEF_Q2_M(gemv_2bit_g128_q35_m6, 6u)
+DEF_Q2_M(gemv_2bit_g128_q35_m8, 8u)
+
+// 1b. v1 lm_head argmax M=6 / M=8.
+DEF_LM_MT(lm_head_m6_argmax_q35, 6u, 2u)
+DEF_LM_MT(lm_head_m8_argmax_q35, 8u, 2u)
+
+// 2. Multi-row Q4 GEMV (draft head): explicit scalar rows (MT=2/4/8, single weight pass)
+kernel void gemv_q4_g32_q35_m4(
+    device const half* X [[buffer(0)]], device const uint4* W [[buffer(1)]],
+    device const half* scales [[buffer(2)]], device const half* biases [[buffer(3)]],
+    device half* Y [[buffer(4)]], constant Q35LinearParams& p [[buffer(5)]],
+    uint sg_id [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+    uint2 tg [[threadgroup_position_in_grid]]) {
+    const uint row = tg.x * 8u + sg_id * 4u + (lane >> 3);
+    const uint sl = lane & 7u;
+    if (row >= p.N) return;
+    const uint ng = p.num_g;
+    device const uint4* Wr = W + ulong(row) * ng;
+    device const half* Sr = scales + ulong(row) * ng;
+    device const half* Br = biases + ulong(row) * ng;
+    device const half4* xp0 = reinterpret_cast<device const half4*>(X);
+    device const half4* xp1 = xp0 + 1u * (p.K >> 2);
+    device const half4* xp2 = xp0 + 2u * (p.K >> 2);
+    device const half4* xp3 = xp0 + 3u * (p.K >> 2);
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (uint g = sl; g < ng; g += 8u) {
+        const uint4 raw = Wr[g];
+        const float sv = float(Sr[g]), bv = float(Br[g]);
+        half4 h0 = 0.0h, s0 = 0.0h, h1 = 0.0h, s1 = 0.0h, h2 = 0.0h, s2 = 0.0h, h3 = 0.0h, s3 = 0.0h;
+        #pragma clang loop unroll(full)
+        for (uint c = 0u; c < 4u; ++c) {
+            const uint u = raw[c];
+            const half4 w0 = half4(as_type<uchar4>(u & 0x0F0F0F0Fu));
+            const half4 w1 = half4(as_type<uchar4>((u >> 4) & 0x0F0F0F0Fu));
+            { const half4 a0 = xp0[g * 8u + c * 2u], a1 = xp0[g * 8u + c * 2u + 1u];
+              h0 = fma(w0, a0, h0); h0 = fma(w1, a1, h0); s0 += a0 + a1; }
+            { const half4 a0 = xp1[g * 8u + c * 2u], a1 = xp1[g * 8u + c * 2u + 1u];
+              h1 = fma(w0, a0, h1); h1 = fma(w1, a1, h1); s1 += a0 + a1; }
+            { const half4 a0 = xp2[g * 8u + c * 2u], a1 = xp2[g * 8u + c * 2u + 1u];
+              h2 = fma(w0, a0, h2); h2 = fma(w1, a1, h2); s2 += a0 + a1; }
+            { const half4 a0 = xp3[g * 8u + c * 2u], a1 = xp3[g * 8u + c * 2u + 1u];
+              h3 = fma(w0, a0, h3); h3 = fma(w1, a1, h3); s3 += a0 + a1; }
+        }
+        a0 += fma(float(h0.x + h0.y) + float(h0.z + h0.w), sv, (float(s0.x + s0.y) + float(s0.z + s0.w)) * bv);
+        a1 += fma(float(h1.x + h1.y) + float(h1.z + h1.w), sv, (float(s1.x + s1.y) + float(s1.z + s1.w)) * bv);
+        a2 += fma(float(h2.x + h2.y) + float(h2.z + h2.w), sv, (float(s2.x + s2.y) + float(s2.z + s2.w)) * bv);
+        a3 += fma(float(h3.x + h3.y) + float(h3.z + h3.w), sv, (float(s3.x + s3.y) + float(s3.z + s3.w)) * bv);
+    }
+    { float a = a0; a += simd_shuffle_xor(a, 4u); a += simd_shuffle_xor(a, 2u); a += simd_shuffle_xor(a, 1u); if (sl == 0u) Y[0u * p.N + row] = half(a); }
+    { float a = a1; a += simd_shuffle_xor(a, 4u); a += simd_shuffle_xor(a, 2u); a += simd_shuffle_xor(a, 1u); if (sl == 0u) Y[1u * p.N + row] = half(a); }
+    { float a = a2; a += simd_shuffle_xor(a, 4u); a += simd_shuffle_xor(a, 2u); a += simd_shuffle_xor(a, 1u); if (sl == 0u) Y[2u * p.N + row] = half(a); }
+    { float a = a3; a += simd_shuffle_xor(a, 4u); a += simd_shuffle_xor(a, 2u); a += simd_shuffle_xor(a, 1u); if (sl == 0u) Y[3u * p.N + row] = half(a); }
+}
+
+kernel void gemv_q4_g32_q35_m8(
+    device const half* X [[buffer(0)]], device const uint4* W [[buffer(1)]],
+    device const half* scales [[buffer(2)]], device const half* biases [[buffer(3)]],
+    device half* Y [[buffer(4)]], constant Q35LinearParams& p [[buffer(5)]],
+    uint sg_id [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+    uint2 tg [[threadgroup_position_in_grid]]) {
+    const uint row = tg.x * 8u + sg_id * 4u + (lane >> 3);
+    const uint sl = lane & 7u;
+    if (row >= p.N) return;
+    const uint ng = p.num_g;
+    device const uint4* Wr = W + ulong(row) * ng;
+    device const half* Sr = scales + ulong(row) * ng;
+    device const half* Br = biases + ulong(row) * ng;
+    device const half4* xp0 = reinterpret_cast<device const half4*>(X);
+    device const half4* xp1 = xp0 + 1u * (p.K >> 2);
+    device const half4* xp2 = xp0 + 2u * (p.K >> 2);
+    device const half4* xp3 = xp0 + 3u * (p.K >> 2);
+    device const half4* xp4 = xp0 + 4u * (p.K >> 2);
+    device const half4* xp5 = xp0 + 5u * (p.K >> 2);
+    device const half4* xp6 = xp0 + 6u * (p.K >> 2);
+    device const half4* xp7 = xp0 + 7u * (p.K >> 2);
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    for (uint g = sl; g < ng; g += 8u) {
+        const uint4 raw = Wr[g];
+        const float sv = float(Sr[g]), bv = float(Br[g]);
+        half4 h0 = 0.0h, s0 = 0.0h, h1 = 0.0h, s1 = 0.0h, h2 = 0.0h, s2 = 0.0h, h3 = 0.0h, s3 = 0.0h, h4 = 0.0h, s4 = 0.0h, h5 = 0.0h, s5 = 0.0h, h6 = 0.0h, s6 = 0.0h, h7 = 0.0h, s7 = 0.0h;
+        #pragma clang loop unroll(full)
+        for (uint c = 0u; c < 4u; ++c) {
+            const uint u = raw[c];
+            const half4 w0 = half4(as_type<uchar4>(u & 0x0F0F0F0Fu));
+            const half4 w1 = half4(as_type<uchar4>((u >> 4) & 0x0F0F0F0Fu));
+            { const half4 a0 = xp0[g * 8u + c * 2u], a1 = xp0[g * 8u + c * 2u + 1u];
+              h0 = fma(w0, a0, h0); h0 = fma(w1, a1, h0); s0 += a0 + a1; }
+            { const half4 a0 = xp1[g * 8u + c * 2u], a1 = xp1[g * 8u + c * 2u + 1u];
+              h1 = fma(w0, a0, h1); h1 = fma(w1, a1, h1); s1 += a0 + a1; }
+            { const half4 a0 = xp2[g * 8u + c * 2u], a1 = xp2[g * 8u + c * 2u + 1u];
+              h2 = fma(w0, a0, h2); h2 = fma(w1, a1, h2); s2 += a0 + a1; }
+            { const half4 a0 = xp3[g * 8u + c * 2u], a1 = xp3[g * 8u + c * 2u + 1u];
+              h3 = fma(w0, a0, h3); h3 = fma(w1, a1, h3); s3 += a0 + a1; }
+            { const half4 a0 = xp4[g * 8u + c * 2u], a1 = xp4[g * 8u + c * 2u + 1u];
+              h4 = fma(w0, a0, h4); h4 = fma(w1, a1, h4); s4 += a0 + a1; }
+            { const half4 a0 = xp5[g * 8u + c * 2u], a1 = xp5[g * 8u + c * 2u + 1u];
+              h5 = fma(w0, a0, h5); h5 = fma(w1, a1, h5); s5 += a0 + a1; }
+            { const half4 a0 = xp6[g * 8u + c * 2u], a1 = xp6[g * 8u + c * 2u + 1u];
+              h6 = fma(w0, a0, h6); h6 = fma(w1, a1, h6); s6 += a0 + a1; }
+            { const half4 a0 = xp7[g * 8u + c * 2u], a1 = xp7[g * 8u + c * 2u + 1u];
+              h7 = fma(w0, a0, h7); h7 = fma(w1, a1, h7); s7 += a0 + a1; }
+        }
+        a0 += fma(float(h0.x + h0.y) + float(h0.z + h0.w), sv, (float(s0.x + s0.y) + float(s0.z + s0.w)) * bv);
+        a1 += fma(float(h1.x + h1.y) + float(h1.z + h1.w), sv, (float(s1.x + s1.y) + float(s1.z + s1.w)) * bv);
+        a2 += fma(float(h2.x + h2.y) + float(h2.z + h2.w), sv, (float(s2.x + s2.y) + float(s2.z + s2.w)) * bv);
+        a3 += fma(float(h3.x + h3.y) + float(h3.z + h3.w), sv, (float(s3.x + s3.y) + float(s3.z + s3.w)) * bv);
+        a4 += fma(float(h4.x + h4.y) + float(h4.z + h4.w), sv, (float(s4.x + s4.y) + float(s4.z + s4.w)) * bv);
+        a5 += fma(float(h5.x + h5.y) + float(h5.z + h5.w), sv, (float(s5.x + s5.y) + float(s5.z + s5.w)) * bv);
+        a6 += fma(float(h6.x + h6.y) + float(h6.z + h6.w), sv, (float(s6.x + s6.y) + float(s6.z + s6.w)) * bv);
+        a7 += fma(float(h7.x + h7.y) + float(h7.z + h7.w), sv, (float(s7.x + s7.y) + float(s7.z + s7.w)) * bv);
+    }
+    { float a = a0; a += simd_shuffle_xor(a, 4u); a += simd_shuffle_xor(a, 2u); a += simd_shuffle_xor(a, 1u); if (sl == 0u) Y[0u * p.N + row] = half(a); }
+    { float a = a1; a += simd_shuffle_xor(a, 4u); a += simd_shuffle_xor(a, 2u); a += simd_shuffle_xor(a, 1u); if (sl == 0u) Y[1u * p.N + row] = half(a); }
+    { float a = a2; a += simd_shuffle_xor(a, 4u); a += simd_shuffle_xor(a, 2u); a += simd_shuffle_xor(a, 1u); if (sl == 0u) Y[2u * p.N + row] = half(a); }
+    { float a = a3; a += simd_shuffle_xor(a, 4u); a += simd_shuffle_xor(a, 2u); a += simd_shuffle_xor(a, 1u); if (sl == 0u) Y[3u * p.N + row] = half(a); }
+    { float a = a4; a += simd_shuffle_xor(a, 4u); a += simd_shuffle_xor(a, 2u); a += simd_shuffle_xor(a, 1u); if (sl == 0u) Y[4u * p.N + row] = half(a); }
+    { float a = a5; a += simd_shuffle_xor(a, 4u); a += simd_shuffle_xor(a, 2u); a += simd_shuffle_xor(a, 1u); if (sl == 0u) Y[5u * p.N + row] = half(a); }
+    { float a = a6; a += simd_shuffle_xor(a, 4u); a += simd_shuffle_xor(a, 2u); a += simd_shuffle_xor(a, 1u); if (sl == 0u) Y[6u * p.N + row] = half(a); }
+    { float a = a7; a += simd_shuffle_xor(a, 4u); a += simd_shuffle_xor(a, 2u); a += simd_shuffle_xor(a, 1u); if (sl == 0u) Y[7u * p.N + row] = half(a); }
+}
+
+// 3a. W7: batched attention prep for up to 8 rows (row slot/pos tables passed as 16 uints).
+struct Q35RowSlots { uint slot[8]; uint pos[8]; };
+kernel void qwen35_attn_prep_batched8(
+    device const half*      QKV      [[buffer(0)]],
+    device half*            K_cache  [[buffer(1)]],
+    device half*            V_cache  [[buffer(2)]],
+    device half*            q_rot    [[buffer(3)]],
+    device const half*      q_norm   [[buffer(4)]],
+    device const half*      k_norm   [[buffer(5)]],
+    constant Q35AttnParams& p        [[buffer(6)]],
+    constant Q35RowSlots&   rows     [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint sgid [[simdgroup_index_in_threadgroup]]
+) {
+    const uint h = tgid.x, b = tgid.y;
+    if (h >= p.nh || b >= p.M || p.hd != 256u) return;
+    const uint hd = 256u, rdim = p.rotary_dim, half_r = rdim >> 1;
+    const uint q_tot = p.nh * 512u, kv_dim = p.nkv * 256u, qkv_stride = q_tot + 2u * kv_dim;
+    const uint kv_group = p.nh / p.nkv, kv_h = h / kv_group;
+    const uint cur_pos = rows.pos[b];
+    const ulong slot_base = ulong(rows.slot[b]) * ulong(p.pad);
+    threadgroup half q_tg[256], k_tg[256];
+    threadgroup float sg_qss[4], sg_kss[4];
+
+    device const half* row = QKV + ulong(b) * qkv_stride;
+    device const half* qs = row + h * 512u;
+    device const half* ks = row + q_tot + kv_h * 256u;
+    device const half* vs = row + q_tot + kv_dim + kv_h * 256u;
+    const float qa = float(qs[tid]), qb = float(qs[tid + 128u]);
+    const float ka = float(ks[tid]), kb = float(ks[tid + 128u]);
+    const float qss = simd_sum(qa * qa + qb * qb);
+    const float kss = simd_sum(ka * ka + kb * kb);
+    if (lane == 0u) { sg_qss[sgid] = qss; sg_kss[sgid] = kss; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float q_ir = rsqrt(((sg_qss[0] + sg_qss[1]) + (sg_qss[2] + sg_qss[3])) / 256.0f + p.eps);
+    const float k_ir = rsqrt(((sg_kss[0] + sg_kss[1]) + (sg_kss[2] + sg_kss[3])) / 256.0f + p.eps);
+    q_tg[tid]        = half(qa * q_ir * float(q_norm[tid]));
+    q_tg[tid + 128u] = half(qb * q_ir * float(q_norm[tid + 128u]));
+    k_tg[tid]        = half(ka * k_ir * float(k_norm[tid]));
+    k_tg[tid + 128u] = half(kb * k_ir * float(k_norm[tid + 128u]));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < half_r) {
+        const float freq = float(cur_pos) * pow(p.theta, -float(tid * 2u) / float(rdim));
+        float c, s = sincos(freq, c);
+        const float q0 = float(q_tg[tid]), q1 = float(q_tg[tid + half_r]);
+        q_tg[tid] = half(q0 * c - q1 * s); q_tg[tid + half_r] = half(q0 * s + q1 * c);
+        const float k0 = float(k_tg[tid]), k1 = float(k_tg[tid + half_r]);
+        k_tg[tid] = half(k0 * c - k1 * s); k_tg[tid + half_r] = half(k0 * s + k1 * c);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device half* qr_out = q_rot + (ulong(b) * p.nh + ulong(h)) * hd;
+    qr_out[tid] = q_tg[tid]; qr_out[tid + 128u] = q_tg[tid + 128u];
+    if ((h % kv_group) == 0u && cur_pos < p.max_seq) {
+        const ulong dst_o = slot_base + (ulong(cur_pos) * ulong(p.nkv) + ulong(kv_h)) * hd;
+        K_cache[dst_o + tid]        = k_tg[tid];
+        K_cache[dst_o + tid + 128u] = k_tg[tid + 128u];
+        V_cache[dst_o + tid]        = vs[tid];
+        V_cache[dst_o + tid + 128u] = vs[tid + 128u];
+    }
+}
+
+// 3b. Paired per-slot Split-KV stage1 for 2 causal rows per slot (row 2p at pos, row
+//     2p+1 at pos+1, same KV slice). Chunk = ceil((pos[2p+1]+1)/nsplits) and per-row
+//     causal bound t < pos[r]+1 exactly match the B=1 M=2 verify kernel
+//     qwen35_split_kv_stage1_mh2 per row -> bit-identical partials per row.
+kernel void qwen35_split_kv_stage1_pair_slot_mh(
+    device const half*      q_rot    [[buffer(0)]],
+    device const half*      K_cache  [[buffer(1)]],
+    device const half*      V_cache  [[buffer(2)]],
+    device float*           part     [[buffer(3)]],
+    constant Q35AttnParams& p        [[buffer(4)]],
+    constant uint&          nsplits  [[buffer(5)]],
+    constant Q35RowSlots&   rows     [[buffer(6)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]], uint sgid [[simdgroup_index_in_threadgroup]]
+) {
+    const uint kv_h = tgid.x, split_id = tgid.y, b = tgid.z;
+    const uint kv_group = p.nh / p.nkv;
+    if (kv_h >= p.nkv || b >= p.M || p.hd != 256u || kv_group != 6u || split_id >= nsplits) return;
+    const uint h = kv_h * 6u + sgid;
+    // Per-row chunk = ceil((pos+1)/nsplits) exactly matching the B=1 M=1 base decode
+    // kernel qwen35_split_kv_stage1_mh1 for this row's position (bit-identical partials
+    // and reduction order per row, independent of the pair's second position).
+    const uint seqm = (p.max_seq > 0u) ? min(rows.pos[b] + 1u, p.max_seq) : 0u;
+    const uint chunk = (seqm + nsplits - 1u) / nsplits;
+    const uint t_start = split_id * chunk;
+    const uint t_end = min(seqm, t_start + chunk);
+    device float* out_p = part + ((ulong(b) * p.nh + ulong(h)) * ulong(nsplits) + ulong(split_id)) * 260u;
+    if (t_start >= t_end) {
+        device float4* op4 = reinterpret_cast<device float4*>(out_p);
+        op4[lane] = 0.0f;
+        op4[32u + lane] = 0.0f;
+        if (lane == 0u) { out_p[256u] = -INFINITY; out_p[257u] = 0.0f; }
+        return;
+    }
+    const uint kv_dim = p.nkv * 256u;
+    const float scale_log2e = p.scale * 1.4426950408889634f;
+    device const half4* qr4 = reinterpret_cast<device const half4*>(q_rot + (ulong(b) * p.nh + ulong(h)) * 256u);
+    const float4 q0 = float4(qr4[lane]) * scale_log2e;
+    const float4 q1 = float4(qr4[32u + lane]) * scale_log2e;
+    const ulong slot_base = ulong(rows.slot[b]) * ulong(p.pad);
+    device const half* kb = K_cache + slot_base + ulong(kv_h) * 256u;
+    device const half* vb = V_cache + slot_base + ulong(kv_h) * 256u;
+    float4 a0 = 0.0f, a1 = 0.0f;
+    float mi = -INFINITY, li = 0.0f;
+    for (uint t = t_start; t < t_end; ++t) {
+        device const half4* k4 = reinterpret_cast<device const half4*>(kb + ulong(t) * kv_dim);
+        device const half4* v4 = reinterpret_cast<device const half4*>(vb + ulong(t) * kv_dim);
+        const float4 k0 = float4(k4[lane]), k1 = float4(k4[32u + lane]);
+        const float4 v0 = float4(v4[lane]), v1 = float4(v4[32u + lane]);
+        const float score = simd_sum(dot(q0, k0) + dot(q1, k1));
+        const float mn = max(mi, score);
+        const float al = (li == 0.0f) ? 0.0f : exp2(mi - mn);
+        const float pv = exp2(score - mn);
+        li = li * al + pv; mi = mn;
+        a0 = a0 * al + pv * v0;
+        a1 = a1 * al + pv * v1;
+    }
+    device float4* op4 = reinterpret_cast<device float4*>(out_p);
+    op4[lane] = a0;
+    op4[32u + lane] = a1;
+    if (lane == 0u) { out_p[256u] = mi; out_p[257u] = li; }
+}
+
+// 3c. W7: batched paired causal conv1d + SiLU with per-pair rollback snapshot. Rows r
+//     are processed sequentially; rows 2p (pos p) and 2p+1 share pool slot slots[2p].
+//     After row 2p the updated state is also written to alt[p] so a rejected draft can
+//     roll back by swapping slot pointers (state values bit-identical to the B=1 M=2
+//     conv snapshot path with s_out = {alt, cur}).
+kernel void gdn_conv_silu_batched8_q35(
+    device const half*  qkv       [[buffer(0)]], // [M, conv_dim]
+    device const float* conv_w    [[buffer(1)]],
+    device half*        conv_pool [[buffer(2)]],
+    device half*        out       [[buffer(3)]],
+    constant uint4&     p0        [[buffer(4)]], // {M, C, paired, 0}
+    constant uint4&     p1        [[buffer(5)]], // slots[0..3]
+    constant uint4&     p2        [[buffer(6)]], // slots[4..7]
+    constant uint4&     p3        [[buffer(7)]], // alt[0..3]
+    uint                c         [[thread_position_in_grid]]
+) {
+    const uint M = p0.x, C = p0.y, paired = p0.z;
+    if (c >= C) return;
+    const uint slots[8] = {p1.x, p1.y, p1.z, p1.w, p2.x, p2.y, p2.z, p2.w};
+    const uint alts[4] = {p3.x, p3.y, p3.z, p3.w};
+    const ulong slot_stride = 3ul * ulong(C);
+    const float w0 = conv_w[ulong(c) * 4u + 0u];
+    const float w1 = conv_w[ulong(c) * 4u + 1u];
+    const float w2 = conv_w[ulong(c) * 4u + 2u];
+    const float w3 = conv_w[ulong(c) * 4u + 3u];
+    for (uint r = 0u; r < M; ++r) {
+        const ulong so_off = ulong(slots[r]) * slot_stride;
+        device half* ci = conv_pool + so_off;
+        const float s0 = float(ci[0u * C + c]);
+        const float s1 = float(ci[1u * C + c]);
+        const float s2 = float(ci[2u * C + c]);
+        const float x = float(qkv[ulong(r) * C + c]);
+        const float y = s0 * w0 + s1 * w1 + s2 * w2 + x * w3;
+        out[ulong(r) * C + c] = half(y / (1.0f + exp(-y)));
+        ci[0u * C + c] = half(s1);
+        ci[1u * C + c] = half(s2);
+        ci[2u * C + c] = half(x);
+        if (paired != 0u && (r & 1u) == 0u) {
+            device half* ca = conv_pool + ulong(alts[r >> 1]) * slot_stride;
+            ca[0u * C + c] = half(s1);
+            ca[1u * C + c] = half(s2);
+            ca[2u * C + c] = half(x);
+        }
+    }
 }
