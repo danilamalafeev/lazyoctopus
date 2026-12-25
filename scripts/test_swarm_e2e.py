@@ -70,13 +70,13 @@ def find_tokenizer():
 
 
 def find_v2_model():
-    cands = [os.environ.get("V2_MODEL", "")] if os.environ.get("V2_MODEL") else []
-    parent = os.path.dirname(ROOT)
+    cands = []
+    for k in ("V2_MODEL", "BONSAI_V2_MODEL"):
+        if os.environ.get(k):
+            cands.append(os.environ[k])
     cands += [
-        os.path.join(parent, "w3_base243", "w3_v2_model.bq35"),
-        os.path.join(ROOT, "models", "w3_v2_model.bq35"),
+        os.path.join(ROOT, "models", "bonsai-2.5-27b-v2.bq35"),
     ]
-    cands += sorted(glob.glob(os.path.join(parent, "*", "*v2*.bq35")))
     for c in cands:
         if c and os.path.isfile(c):
             return c

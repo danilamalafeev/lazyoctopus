@@ -343,13 +343,11 @@ def create_v2_path():
     cands = []
     if os.environ.get("V2_MODEL"):
         cands.append(os.environ["V2_MODEL"])
-    parent = os.path.dirname(ROOT)
+    if os.environ.get("BONSAI_V2_MODEL"):
+        cands.append(os.environ["BONSAI_V2_MODEL"])
     cands += [
-        os.path.join(parent, "w3_base243", "w3_v2_model.bq35"),
-        os.path.join(ROOT, "models", "w3_v2_model.bq35"),
         os.path.join(ROOT, "models", "bonsai-2.5-27b-v2.bq35"),
     ]
-    cands += sorted(glob.glob(os.path.join(parent, "*", "*v2*.bq35")))
     for c in cands:
         if c and os.path.isfile(c):
             return c

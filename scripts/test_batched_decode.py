@@ -30,7 +30,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 BIN = ROOT / "build/bonsai2_llm"
 V1_MODEL = ROOT / "models/bonsai-2.5-27b.bq35"
 V2_MODEL = pathlib.Path(os.environ.get(
-    "BONSAI_V2_MODEL", str(ROOT.parent / "w3_base243/w3_v2_model.bq35")))
+    "BONSAI_V2_MODEL", str(ROOT / "models" / "bonsai-2.5-27b-v2.bq35")))
 MTP = ROOT / "models/bonsai-2.5-27b-mtp.bm2"
 PARITY_CACHE = ROOT / ".research/parity_cache.json"
 

@@ -67,7 +67,7 @@ def _font(size: int, bold: bool = False):
 
     candidates = []
     mpl_ttf = pathlib.Path("/opt/anaconda3/lib/python3.12/site-packages/matplotlib/mpl-data/fonts/ttf")
-    for base in (mpl_ttf, pathlib.Path("/Users/danilamalafeev/.local/lib/python3.12/site-packages/matplotlib/mpl-data/fonts/ttf")):
+    for base in (mpl_ttf, pathlib.Path.home() / ".local/lib/python3.12/site-packages/matplotlib/mpl-data/fonts/ttf"):
         name = "DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf"
         candidates.append(str(base / name))
     if bold:

@@ -29,7 +29,8 @@ import urllib.request
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.environ.get("BIN", os.path.join(ROOT, "build", "bonsai2_llm"))
 MODEL = os.environ.get("MODEL", os.path.join(ROOT, "models", "bonsai-2.5-27b.bq35"))
-V2_MODEL = os.environ.get("V2_MODEL", os.path.join(os.path.dirname(ROOT), "w3_base243", "w3_v2_model.bq35"))
+V2_MODEL = (os.environ.get("V2_MODEL") or os.environ.get("BONSAI_V2_MODEL")
+            or os.path.join(ROOT, "models", "bonsai-2.5-27b-v2.bq35"))
 MTP = os.environ.get("MTP", os.path.join(ROOT, "models", "bonsai-2.5-27b-mtp.bm2"))
 MODEL_ID = "bonsai-2.5-27b"
 TMP = tempfile.mkdtemp(prefix="w7_slots8_")

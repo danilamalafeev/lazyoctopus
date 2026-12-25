@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Generate .research/wave8_step0_microbench.md from wave8_step0_microbench.json."""
 import json
+import pathlib
 from collections import defaultdict
 
-RES = "/Users/danilamalafeev/Documents/ternary module/.research"
+RES = str(pathlib.Path(__file__).resolve().parent.parent / ".research")
 d = json.load(open(f"{RES}/wave8_step0_microbench.json"))
 shapes = [s["name"] for s in d["shapes"]]
 rows = d["results"]

@@ -59,7 +59,7 @@ import audit_w8a8_quality as aw  # noqa: E402  (reuse logits_metrics/greedy_comp
 BIN = ROOT / "build" / "bonsai2_llm"
 V1 = ROOT / "models" / "bonsai-2.5-27b.bq35"
 V2 = pathlib.Path(os.environ.get(
-    "BONSAI_V2_MODEL", str(ROOT.parent / "w3_base243" / "w3_v2_model.bq35")))
+    "BONSAI_V2_MODEL", str(ROOT / "models" / "bonsai-2.5-27b-v2.bq35")))
 MTP = ROOT / "models" / "bonsai-2.5-27b-mtp.bm2"
 DEFAULT_VOCAB = 248320
 

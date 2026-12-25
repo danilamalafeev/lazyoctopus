@@ -294,7 +294,8 @@ def mode_serve(args):
     cmd = [str(BIN), "--model", str(model), "--mtp", str(MTP), "--batch-decode", "--batch-mtp",
            "--slots", "4", "--prefix-pool", "4", "--prefix-pool-mb", "512",
            "--serve", str(port), "--max-seq", str(max_seq), "--prefill-chunk", "512", "--max-new", "64"]
-    errf = open("/tmp/serve_batch_mtp_err.log", "w")
+    fd_err, err_path = tempfile.mkstemp(prefix="serve_batch_mtp_err_", suffix=".log")
+    errf = os.fdopen(fd_err, "w")
     srv = subprocess.Popen(cmd, cwd=str(ROOT), stdout=subprocess.DEVNULL, stderr=errf, env=env)
     overall = True
     try:
@@ -385,6 +386,10 @@ def mode_serve(args):
         try: srv.wait(timeout=5)
         except Exception: srv.kill()
         errf.close()
+        try:
+            os.unlink(err_path)
+        except OSError:
+            pass
         leftover = subprocess.run(["pgrep", "-f", f"bonsai2_llm.*--serve {port}"],
                                   capture_output=True, text=True).stdout.strip()
         if leftover:

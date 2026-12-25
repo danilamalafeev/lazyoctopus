@@ -13,7 +13,7 @@
 #     (X-Prefix-Reused: 1) and usage.prompt_tokens_details.cached_tokens
 #   - stop text strings (stream + non-stream), max_completion_tokens / finish_reason length
 #   - mid-stream client cancel cleanup (client_disconnected=1, server stays healthy)
-# Runs v1+MTP full, v1 base smoke, and v2 (V2_MODEL or worktree BQ350002) + MTP if present.
+# Runs v1+MTP full, v1 base smoke, and v2 (V2_MODEL or models/bonsai-2.5-27b-v2.bq35) + MTP if present.
 # Run via daemon probe (starts/stops model processes itself; single GPU FIFO owner).
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -51,7 +51,7 @@ echo "[tools] using tokenizer $TOKENIZER"
 # Optional v2 (BQ350002) model path for cross-format coverage.
 V2_MODEL="${V2_MODEL:-}"
 if [ -z "$V2_MODEL" ]; then
-  for cand in "$ROOT/../w3_base243/w3_v2_model.bq35" "$ROOT/models/w3_v2_model.bq35"; do
+  for cand in "$ROOT/models/bonsai-2.5-27b-v2.bq35"; do
     if [ -f "$cand" ]; then V2_MODEL="$cand"; break; fi
   done
 fi

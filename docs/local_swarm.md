@@ -6,10 +6,13 @@ multi-slot resident pool + hybrid scheduler of `build/bonsai2_llm --serve`:
 - `--slots N` (4 here) = independent resident sequences (own FullAttn KV slice, GDN conv/SSM
   state, MTP head state) sharing one read-only weight buffer.
 - **Hybrid decode**: 1 active decoding slot -> solo path (base M=1 pipelined decode, or
-  Adaptive MTP `K in {1,2}` when `--mtp` is loaded); 2..4 active decoding slots -> **one
-  batched M=B forward per token step** (Track-2 kernels; one token per slot, one weight-read
-  pass). Joining prefills use branch-matched <=256-token slices interleaved with decode
-  quanta so active SSE streams keep streaming.
+  Adaptive MTP `K in {1,2}` when `--mtp` is loaded); 2..8 active decoding slots -> **one
+  batched M=B forward per token step** (one token per slot, one weight-read pass; B=5..8 use
+  the exact narrow MPP M=8 path when 8 rows are active). With `--batch-decode --batch-mtp`
+  (pair verify M=2B), B=2 and B=4 use K=1 batched MTP by default at all positions (B=3 at
+  pos >= 8192); without `--batch-mtp`, batched slots run plain M=B decode. Joining prefills
+  use branch-matched <=256-token slices interleaved with decode quanta so active SSE streams
+  keep streaming.
 - `--prefix-pool N` (in-RAM LRU, GPU-blit copy-on-fork): a primed shared prefix (KV + GDN +
   MTP head state) is forked into any slot in milliseconds, exact greedy parity preserved.
 - `--tokenizer <tokenizer.json>`: Qwen3.5 ChatML template, OpenAI `tools` / `tool_calls`
@@ -27,8 +30,10 @@ TOKENIZER="${TOKENIZER:-$(ls ~/.cache/huggingface/hub/models--prism-ml--Ternary-
   --model models/bonsai-2.5-27b.bq35 \
   --mtp models/bonsai-2.5-27b-mtp.bm2 \
   --tokenizer "$TOKENIZER" \
+  --batch-decode --batch-mtp \
   --slots 4 --prefix-pool 4 --prefix-pool-mb 2048 \
   --serve 8080 --max-seq 8192 --max-new 512
+# optional v2 Base-243 format: --model models/bonsai-2.5-27b-v2.bq35
 ```
 
 Notes:

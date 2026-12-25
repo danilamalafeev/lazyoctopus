@@ -2,7 +2,7 @@
 // the current 2bit_g128 Bonsai-2.5-27B M=1 GEMV kernel.
 // Run ONLY through the bench daemon probe suite:
 //   python3 scripts/bench_submit.py --suite probe --worktree "$PWD" \
-//       --probe-argv build/probe_base243 --agent w3_base243 --note "..."
+//       --probe-argv build/probe_base243 --agent researcher --note "..."
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <algorithm>
