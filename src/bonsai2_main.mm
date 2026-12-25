@@ -83,6 +83,12 @@ static id<MTLBuffer> g_v1_int2_lut = nil;
 static id<MTLBuffer> g_v2_int2_lut = nil;
 // --batch-exact-scalar: restore Wave-7 scalar M=2..8 GEMV path (literal bit-identity).
 static bool g_batch_exact_scalar = false;
+// Serve batch-MTP verify M=8 exact scalar fallback: dynamic multi-slot serving mixes
+// batch sizes (B=2/3/4 and solo) within one request stream; use the literal scalar M=8
+// GEMV for server pair-verify rows so all decode paths are bit-identical per row and
+// near-tie greedy parity is independent of request arrival order. CLI batch-spec B=4
+// MTP keeps the narrow int2b_format MPP path.
+static bool g_m8_scalar_verify = false;
 // H1d: reusable cache-hot single int8 device scratch buffer for the per-N-slab
 // unpack + device-tensor W8A8 GEMM path (bounded extra RAM <= cap; serialized
 // unpack->gemm reuses the same buffer so it stays cache-resident, ~2x faster
@@ -614,7 +620,7 @@ static void enc_q2(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MTLBuff
         // W8-T2: M=8 batched-decode narrow MPP matmul2d (int2b_format TG weights, exact
         // ternary trits, FP32 per-group scale epilogue). --batch-exact-scalar restores
         // the Wave-7 scalar M=8 GEMV for literal bit-identity to B=1.
-        if (exact_rows && row0 == 0u && M == 8u && !g_batch_exact_scalar &&
+        if (exact_rows && row0 == 0u && M == 8u && !g_batch_exact_scalar && !g_m8_scalar_verify &&
             ps.q2_mpp_v2_m8 != nil && (pr.N & 31u) == 0u && g_v2_int2_lut != nil) {
             Q35NarrowParams np{8u, pr.N, pr.K, ng};
             [e setComputePipelineState:ps.q2_mpp_v2_m8];
@@ -714,7 +720,7 @@ static void enc_q2(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MTLBuff
     // W8-T2: M=8 batched-decode narrow MPP matmul2d (v1 2-bit SWAR -> int2b_format TG
     // weights, exact ternary trits, FP32 per-group scale epilogue). --batch-exact-scalar
     // restores the Wave-7 scalar M=8 GEMV.
-    if (exact_rows && row0 == 0u && M == 8u && !g_batch_exact_scalar &&
+    if (exact_rows && row0 == 0u && M == 8u && !g_batch_exact_scalar && !g_m8_scalar_verify &&
         ps.q2_mpp_v1_m8 != nil && (pr.N & 31u) == 0u && g_v1_int2_lut != nil) {
         Q35NarrowParams np{8u, pr.N, pr.K, ng};
         [e setComputePipelineState:ps.q2_mpp_v1_m8];
@@ -8275,6 +8281,16 @@ int main(int argc, char** argv) { @autoreleasepool {
                         const uint32_t B = uint32_t(ready.size());
                         uint32_t row_slots[8] = {0}, row_pos[8] = {0}, pair_alt[4] = {0}, row_toks[8] = {0};
                         uint32_t row_gdn[8] = {0}, gdn_alt_cur[4] = {0}, drafts[4] = {0};
+                        // Solo MTP rollback leaves the live GDN state in a shared scratch
+                        // slot [n_resident, gdn_alt_base); export it to the resident slot
+                        // before joining a batched MTP round so the batch uses the same
+                        // resident/alt slot pair as the CLI batched-MTP path and cannot
+                        // collide with scratch slots reused by another solo stream.
+                        for (uint32_t s : ready) {
+                            uint32_t gl = slots[s].gdn_local;
+                            if (gl >= n_resident_slots && gl < gdn_alt_base)
+                                export_slot_gdn_to_base(s);
+                        }
                         for (uint32_t b = 0u; b < B; ++b) {
                             const uint32_t s = ready[b];
                             auto& sl = slots[s];
@@ -8295,7 +8311,12 @@ int main(int argc, char** argv) { @autoreleasepool {
                         }
                         std::vector<uint32_t> y;
                         double vms = 0.0;
-                        run_batched_pairs(row_slots, row_pos, pair_alt, row_toks, B, y, vms, row_gdn);
+                        {
+                            const bool saved_m8 = g_m8_scalar_verify;
+                            g_m8_scalar_verify = true;
+                            run_batched_pairs(row_slots, row_pos, pair_alt, row_toks, B, y, vms, row_gdn);
+                            g_m8_scalar_verify = saved_m8;
+                        }
                         std::vector<std::vector<uint32_t>> emitted(B);
                         std::vector<uint32_t> accs(B, 0u);
                         std::vector<id<MTLBuffer>> rk, rv, seedh(B);
@@ -8371,6 +8392,10 @@ int main(int argc, char** argv) { @autoreleasepool {
                     }
                     if (mtp.loaded && !mtp_sync)
                         for (uint32_t s : ready) (*slots[s].job).in_mtp_fallback = true;
+                    // Plain batched fallback (e.g. B>4, B=3 below the auto-gate threshold,
+                    // or --batch-mtp gated off): run_batched_server indexes GDN state by
+                    // resident slot id, so export any solo-MTP scratch state first too.
+                    for (uint32_t s : ready) export_slot_gdn_to_base(s);
                     std::vector<uint32_t> toks;
                     double ms = 0.0;
                     run_batched_server(ready, toks, ms);
