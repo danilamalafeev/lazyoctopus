@@ -3185,32 +3185,48 @@ int main(int argc, char** argv) { @autoreleasepool {
         const uint32_t n_resident_slots = (serve_port > 0) ? std::max(serve_n_slots, batch_n_slots) : batch_n_slots;
         const uint32_t gdn_alt_base = n_resident_slots + (mtp_path.empty() ? 0u : (max_k + 1u));
         const uint32_t n_gdn_slots = gdn_alt_base + ((batch_mtp && !mtp_path.empty()) ? n_resident_slots : 0u);
-        // W7-T3 auto-gate: --batch-mtp only speculates when the measured batched K=1 net
-        // tok/s strictly beats plain M=B batched decode for this active batch size and
-        // context position. Default table reflects the measured realistic-prompt results
-        // (see .research/experiments/exp_156_w7_batched_mtp.md); BONSAI2_BATCH_MTP_B
-        // ("2,3,4") and BONSAI2_BATCH_MTP_MINPOS override for experiments.
+        // W7-T3 / W8-T3 auto-gate: --batch-mtp only speculates when the measured batched
+        // K=1 net tok/s strictly beats plain M=B batched decode for this active batch size
+        // and context position. Auto table (realistic code/chat prompts, max_new=64,
+        // pos 512/2048/4096/8192; .research/experiments/exp_161_*):
+        //   B=2: wins at every position (1.09x-1.21x) -> minpos 0
+        //   B=3: loses at 512/2048, neutral at 4096, wins at 8192 (+5.7%) -> minpos 8192
+        //   B=4: loses 512..4096 (-10%..-4%), +0.9% at 8192 (<2% bar) -> off
+        // After the Track-2 narrow-MPP M=8 backbone merge the M=8 verify row cost drops
+        // (M=2B=6/8 verify), so B=3/B=4 become profitable at every position; unlock with:
+        //   BONSAI2_BATCH_MTP_B=2,3,4            (explicit enable list, bypasses minpos)
+        //   BONSAI2_BATCH_MTP_MINPOS_B4=0        (per-B threshold; enables B=4 in auto mode)
+        // Env overrides (clean, precedence: explicit B list > per-B minpos > global minpos >
+        // auto table):
+        //   BONSAI2_BATCH_MTP_B="2,3,4"          explicit batch-size enable list
+        //   BONSAI2_BATCH_MTP_MINPOS=N           global minimum context position
+        //   BONSAI2_BATCH_MTP_MINPOS_B2/B3/B4=N  per-batch minimum context position
         auto batch_mtp_allowed = [&](uint32_t active_b, uint32_t min_pos) -> bool {
-            if (!batch_mtp) return false;
-            uint32_t mask = 0u;  // bit (b-2) for B=2,3,4
+            if (!batch_mtp || active_b < 2u || active_b > 4u) return false;
+            static const uint32_t kAutoMinPos[5] = {0u, 0u, 0u, 8192u, 0xFFFFFFFFu};
+            auto per_b_env = [](uint32_t b) -> const char* {
+                char key[40];
+                std::snprintf(key, sizeof(key), "BONSAI2_BATCH_MTP_MINPOS_B%u", b);
+                return std::getenv(key);
+            };
             const char* ev = std::getenv("BONSAI2_BATCH_MTP_B");
-            if (ev) {
-                for (const char* q = ev; *q; ++q) {
+            const bool explicit_mask = (ev != nullptr && ev[0] != '\0');
+            uint32_t mask = 0u;
+            if (explicit_mask) {
+                for (const char* q = ev; *q; ++q)
                     if (*q >= '2' && *q <= '4') mask |= 1u << uint32_t(*q - '2');
-                }
             } else {
-                // Measured realistic-prompt net tok/s (pos 512/2048/4096/8192):
-                //   B=2: wins at every position (1.09x-1.21x) -> always enabled.
-                //   B=3: 4096 +0.3% (neutral), 8192 +5.7% -> enabled only at pos>=8192.
-                //   B=4: loses 512..4096 (-10%..-4%), 8192 +0.9% (<2% bar) -> disabled
-                //        (force with BONSAI2_BATCH_MTP_B=4 for experiments).
-                if (active_b == 2u) mask = 1u << 0;
-                if (active_b == 3u && min_pos >= 8192u) mask = 1u << 1;
+                for (uint32_t b = 2u; b <= 4u; ++b)
+                    if (kAutoMinPos[b] != 0xFFFFFFFFu || per_b_env(b) != nullptr)
+                        mask |= 1u << (b - 2u);
             }
-            if (active_b < 2u || active_b > 4u) return false;
             if ((mask & (1u << (active_b - 2u))) == 0u) return false;
-            uint32_t minpos = 0u;
-            if (const char* ep = std::getenv("BONSAI2_BATCH_MTP_MINPOS")) minpos = uint32_t(std::max(0, std::atoi(ep)));
+            uint32_t minpos = explicit_mask ? 0u : kAutoMinPos[active_b];
+            if (minpos == 0xFFFFFFFFu) minpos = 0u;
+            if (const char* ep = std::getenv("BONSAI2_BATCH_MTP_MINPOS"))
+                minpos = uint32_t(std::max(0, std::atoi(ep)));
+            if (const char* epb = per_b_env(active_b))
+                minpos = uint32_t(std::max(0, std::atoi(epb)));
             return min_pos >= minpos;
         };
         const uint32_t gdn_pool_slots = n_gdn_slots;
