@@ -428,7 +428,13 @@ def mode_mtp(args) -> int:
     for mname, model in resolve_models(args):
         print(f"\n=== batched-MTP self-consistency model={mname} batches={args.batches} "
               f"flags={flags} ===")
-        for B in args.batches:
+        # batch-MTP supports B=2..4 (verify M=2B in {4,6,8}); B=8 slots are plain
+        # 8-slot batched decode, not a speculative batch-MTP configuration.
+        mtp_batches = [B for B in args.batches if 2 <= B <= 4]
+        if len(mtp_batches) != len(args.batches):
+            print(f"NOTE: batch-MTP self-consistency tests B=2..4 only; skipping "
+                  f"{[B for B in args.batches if B > 4]}")
+        for B in mtp_batches:
             # (a) mixed short/long lcg prompts (forces mixed accept/reject in practice)
             p_mix = [tbd.lcg_prompt(23, 1), tbd.lcg_prompt(64, 2),
                      tbd.lcg_prompt(260, 5), tbd.lcg_prompt(512, 300 + B)][:B]
