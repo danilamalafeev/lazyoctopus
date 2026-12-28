@@ -578,7 +578,9 @@ static void enc_slab_gemm_path(id<MTLComputeCommandEncoder> e, const Q35Psos& ps
             [e setBuffer:pr.sma offset:0 atIndex:2]; [e setBuffer:dst offset:0 atIndex:3];
             [e setBytes:&sp length:sizeof(sp) atIndex:4];
         }
-        const uint32_t jobs = n * ng * 8u;  // coalesced unpack: 1 uint (16 codes) -> 1 uint4 per thread
+        // q35_unpack2_slab unpacks 1 full g128 group per thread (jobs = n * ng);
+        // q35_unpack1_slab unpacks 16 codes (1/8 group) per thread (jobs = n * ng * 8).
+        const uint32_t jobs = pr.b243 ? (n * ng) : (n * ng * 8u);
         [e dispatchThreadgroups:MTLSizeMake((jobs + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         [e setComputePipelineState:ps.q2_slab_gemm];
         [e setBuffer:xq offset:0 atIndex:0]; [e setBuffer:sx offset:0 atIndex:1];
@@ -3070,8 +3072,9 @@ int main(int argc, char** argv) { @autoreleasepool {
                 sp.join_after_decodes = std::max(0, join);
                 sp.leave_after = std::max(0, leave);
                 const uint32_t P = uint32_t(sp.prompt.size());
+                const uint32_t calign = prefill_fp16 ? 256u : 32u;
                 const bool ch = prefill_chunk > 0 && (uint32_t(prefill_chunk) % 256u == 0u) &&
-                                P > uint32_t(prefill_chunk) && (P % 256u == 0u);
+                                P > uint32_t(prefill_chunk) && (P % calign == 0u);
                 const uint32_t req = ch ? uint32_t(prefill_chunk) : P;
                 batch_work_m = std::max(batch_work_m, std::max(req, 4u));
                 batch_specs.push_back(std::move(sp));
@@ -3433,13 +3436,13 @@ int main(int argc, char** argv) { @autoreleasepool {
             if (g_poison_buffers && b != nil) std::memset(b.contents, 0x7F, b.length);
             return b;
         };
-        // T19: when chunked prefill is enabled (plain CLI non-MTP path with M multiple of 256),
-        // per-token work buffers only need one chunk's rows (max chunk length <= prefill_chunk),
-        // cutting peak scratchpad RAM ~8x at pp4096/C=512. tok_buf still holds all prompt tokens
-        // (embed reads chunk k at byte offset start*4).
+        // T19 + W9-2 H2c: when chunked prefill is enabled (plain CLI non-MTP path with M
+        // aligned to 32 on W8A8 int8 or 256 on --prefill-fp16), per-token work buffers only
+        // need one chunk's rows (max chunk length <= prefill_chunk).
+        const uint32_t chunk_align = prefill_fp16 ? 256u : 32u;
         const bool can_shrink_work = (prefill_chunk > 0) && profile_kernels != "decode" && profile_kernels != "verify" &&
             mtp_path.empty() && serve_port == 0 && load_prefix_path.empty() &&
-            (uint32_t(prefill_chunk) % 256u == 0u) && (uint32_t(prompt.size()) % 256u == 0u);
+            (uint32_t(prefill_chunk) % 256u == 0u) && (uint32_t(prompt.size()) % chunk_align == 0u);
         const uint32_t work_m = can_shrink_work
             ? std::max<uint32_t>(64u, std::min<uint32_t>(uint32_t(prefill_chunk), max_m)) : max_m;
         id<MTLBuffer> tok_buf = mk(max_m * 4), x_buf = mk(std::size_t(work_m) * D * 2), norm_buf = mk(std::size_t(work_m) * D * 2);
@@ -3514,12 +3517,14 @@ int main(int argc, char** argv) { @autoreleasepool {
         uint32_t gdn_snap_slots[4] = {0, 0, 0, 0};
         uint32_t gdn_slot_base = 0u;  // W6: first GDN pool slot of the currently bound sequence slot
         const uint32_t gdn_split_cap = (prefill_chunk > 0) ? uint32_t(prefill_chunk) : 0u;
-        // T19: chunked prefill gate. Chunk lengths and M must both be multiples of 256 so the
-        // MPP kernel dispatch (bm256_bk256 vs bm128) and K-tile accumulation order stay identical
-        // to the unchunked baseline per token -> exact greedy parity.
+        // T19 + W9-2 H2c: chunked prefill gate. With default W8A8 int8 prefill, every
+        // M-dependent branch (do_ab MPP, gdn_rec_split, W8A8 MPP/slab, FullAttn BQ=16)
+        // only depends on M >= 32 && M % 32 == 0, so C % 256 == 0 and M % 32 == 0 keeps
+        // every chunk (including tail >= 32) on the exact same branch with bit-exact parity.
+        // --prefill-fp16 keeps M % 256 == 0 to match q2_mpp256_256.
         auto chunk_enabled_for = [&](uint32_t M) -> bool {
             return prefill_chunk > 0 && (uint32_t(prefill_chunk) % 256u == 0u) &&
-                   (M > uint32_t(prefill_chunk)) && (M % 256u == 0u);
+                   (M > uint32_t(prefill_chunk)) && (M % chunk_align == 0u);
         };
         // W6-T2: solo_slot is the resident slot used by the single-sequence paths
         // (base M=1 decode / Adaptive MTP); its KV slice is bound at solo_slot*kv_slice_bytes
@@ -5012,7 +5017,7 @@ int main(int argc, char** argv) { @autoreleasepool {
         if (!batch_specs.empty()) {
             const uint32_t eos = hdr.eos_token_id;
             tme::HybridScheduler sched(n_resident_slots, std::min<uint32_t>(8u, n_resident_slots),
-                                       uint32_t(std::max(0, prefill_chunk)), eos, true);
+                                       uint32_t(std::max(0, prefill_chunk)), eos, true, chunk_align);
             for (const auto& sp : batch_specs) sched.add_spec(sp);
             for (auto& ly : layers) if (ly.is_linear) ly.cur_slot = 0u;
 
@@ -5401,7 +5406,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                     prompt[i] = batch_specs[i].prompt;
                     const uint32_t slot = i, len = uint32_t(prompt[i].size());
                     const bool ch = prefill_chunk > 0 && (uint32_t(prefill_chunk) % 256u == 0u) &&
-                                    len > uint32_t(prefill_chunk) && (len % 256u == 0u);
+                                    len > uint32_t(prefill_chunk) && (len % chunk_align == 0u);
                     const uint32_t step_len = ch ? uint32_t(prefill_chunk) : len;
                     uint32_t out = 0u;
                     for (uint32_t c0 = 0u; c0 < len; c0 += step_len) {
@@ -7530,9 +7535,13 @@ int main(int argc, char** argv) { @autoreleasepool {
                 };
 
                 auto serve_prefill_slice = 256u;
+                bool serve_slice_explicit = false;
                 if (const char* e = std::getenv("BONSAI2_SERVE_SLICE")) {
                     const int v = std::atoi(e);
-                    if (v >= 0 && v < 100000) serve_prefill_slice = (v == 0) ? 0u : uint32_t(std::max(32, v));
+                    if (v >= 0 && v < 100000) {
+                        serve_prefill_slice = (v == 0) ? 0u : uint32_t(std::max(32, v));
+                        serve_slice_explicit = true;
+                    }
                 }
                 auto run_prefill_slice = [&](SchedJob& job, uint32_t row_off, uint32_t M_slice, bool is_last, uint32_t pos_base) {
                     std::memcpy(tok_buf.contents, job.spec.prompt_ids.data() + job.reuse_len + row_off,
@@ -8020,7 +8029,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                     job.pf_done = (job.suffix_len == 0u);
                     force_bind(s);
                 };
-                auto step_slot = [&](uint32_t s) -> bool {
+                auto step_slot = [&](uint32_t s, uint32_t pf_slice_override = 0u) -> bool {
                     SchedJob& job = *slots[s].job;
                     if (job.conn->cancel.load()) {
                         job.send_failed = true;
@@ -8063,10 +8072,11 @@ int main(int argc, char** argv) { @autoreleasepool {
                                     static_cast<const uint8_t*>(norm_buf.contents) + hrow + std::size_t(D) * 2u);
                             }
                         } else {
+                            const uint32_t eff_slice = (pf_slice_override > 0u) ? pf_slice_override : serve_prefill_slice;
                             const uint32_t remaining = job.suffix_len - job.pf_consumed;
                             const uint32_t qlim = job.slice_ab_mpp
-                                ? std::max<uint32_t>(32u, serve_prefill_slice & ~31u)
-                                : serve_prefill_slice;
+                                ? std::max<uint32_t>(32u, eff_slice & ~31u)
+                                : eff_slice;
                             uint32_t sz = remaining;
                             if (remaining > qlim) {
                                 sz = 0u;
@@ -8596,7 +8606,15 @@ int main(int argc, char** argv) { @autoreleasepool {
                         else do_prefill = !last_was_prefill;  // interleave prefill chunk / decode step
                         if (do_prefill) {
                             const uint32_t s = pf[0];
-                            const bool done = step_slot(s);
+                            // W9-2 H2c: when no decoding slots are active, use 1024-token prefill
+                            // slices (multiple of 32; hits v2 slab + gdn_rec_split and reads
+                            // weights 4x less often). Revert to serve_prefill_slice (256) whenever
+                            // any decoding slot is active for smooth SSE interleaving.
+                            const uint32_t no_dec_slice = (gdn_split_cap >= 32u)
+                                ? std::min<uint32_t>(1024u, gdn_split_cap) : 1024u;
+                            const uint32_t pf_slice = (!serve_slice_explicit && dec.empty() && serve_prefill_slice > 0u)
+                                ? std::max<uint32_t>(serve_prefill_slice, no_dec_slice) : 0u;
+                            const bool done = step_slot(s, pf_slice);
                             if (done) finish_slot(s);
                             stat_sched_prefill_quanta.fetch_add(1);
                             last_was_prefill = true;

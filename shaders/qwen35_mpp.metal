@@ -814,17 +814,19 @@ inline void q35_b243_int8row_mpp_impl(
     const device ushort* wbRow = WB + ulong(g_row) * ng;
     const device half* sRow = S + ulong(g_row) * ng;
     for (uint g = 0u; g < ng; ++g) {
+        uint fu = 0u, kw = 0u;
+        uint q1_y = 0u, l30_y = 0u;
+        const device uint2* wq = reinterpret_cast<const device uint2*>(waRow + g * 6u);
         if (valid_row) {
             const int f = int(clamp(rint(float(sRow[g]) * inv_sma), 0.0f, 127.0f));
-            const uint fu = uint(f);
-            const uint kw = 0x80808080u - fu * 0x01010101u;
-            const device uint2* wq = reinterpret_cast<const device uint2*>(waRow + g * 6u);
-            const uint2 q0 = wq[0], q1 = wq[1], q2 = wq[2];
-            const uint tail = uint(wbRow[g]);
-            // 6 x 4-byte blocks = 24 bytes / 120 codes (26 LUT loads total, 8 uint4 stores)
+            fu = uint(f);
+            kw = 0x80808080u - fu * 0x01010101u;
+            // Phase 1 (13 LUT loads, 16 scale ops): unpack exact 64 codes -> d0v[0..3].
+            // Carry only q1.y and L30.y (2 uints) across op.run(tB0) for Phase 2.
+            const uint2 q0 = wq[0], q1 = wq[1];
+            q1_y = q1.y;
             const uchar4 ba0 = as_type<uchar4>(q0.x), ba1 = as_type<uchar4>(q0.y);
-            const uchar4 ba2 = as_type<uchar4>(q1.x), ba3 = as_type<uchar4>(q1.y);
-            const uchar4 ba4 = as_type<uchar4>(q2.x), ba5 = as_type<uchar4>(q2.y);
+            const uchar4 ba2 = as_type<uchar4>(q1.x);
             B243U5 u = b243_mpp_block4(lut[ba0.x], lut[ba0.y], lut[ba0.z], lut[ba0.w], fu, kw);
             d0v[0] = uint4(u.a, u.b, u.c, u.d);
             uint c0 = u.e;
@@ -833,13 +835,31 @@ inline void q35_b243_int8row_mpp_impl(
             c0 = u.d; uint c1 = u.e;
             u = b243_mpp_block4(lut[ba2.x], lut[ba2.y], lut[ba2.z], lut[ba2.w], fu, kw);
             d0v[2] = uint4(c0, c1, u.a, u.b);
-            c0 = u.c; c1 = u.d; uint c2 = u.e;
-            u = b243_mpp_block4(lut[ba3.x], lut[ba3.y], lut[ba3.z], lut[ba3.w], fu, kw);
-            d0v[3] = uint4(c0, c1, c2, u.a);
-            d1v[0] = uint4(u.b, u.c, u.d, u.e);
-            u = b243_mpp_block4(lut[ba4.x], lut[ba4.y], lut[ba4.z], lut[ba4.w], fu, kw);
+            const uint2 L30 = lut[q1_y & 0xffu];
+            l30_y = L30.y;
+            d0v[3] = uint4(u.c, u.d, u.e, b243_mpp_scale(L30.x, fu, kw));
+        } else {
+            d0v[0] = uint4(0u); d0v[1] = uint4(0u); d0v[2] = uint4(0u); d0v[3] = uint4(0u);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto mA0s = tA.slice(int(g * 128u), m0);
+        op.run(mA0s, tB0, acc);
+        if (valid_row) {
+            // Phase 2 (13 LUT loads, 16 scale ops): unpack remaining 64 codes -> d1v[0..3]
+            // while other SIMD groups finish op.run(tB0). Barrier 1 already fenced prev B1.
+            const uchar4 ba3 = as_type<uchar4>(q1_y);
+            const uint2 L31 = lut[ba3.y], L32 = lut[ba3.z], L33 = lut[ba3.w];
+            d1v[0] = uint4(
+                b243_mpp_scale((l30_y >> 24) | (L31.x << 8), fu, kw),
+                b243_mpp_scale((L31.y >> 16) | (L32.x << 16), fu, kw),
+                b243_mpp_scale((L32.y >> 8) | (L33.x << 24), fu, kw),
+                b243_mpp_scale(L33.y, fu, kw));
+            const uint2 q2 = wq[2];
+            const uint tail = uint(wbRow[g]);
+            const uchar4 ba4 = as_type<uchar4>(q2.x), ba5 = as_type<uchar4>(q2.y);
+            B243U5 u = b243_mpp_block4(lut[ba4.x], lut[ba4.y], lut[ba4.z], lut[ba4.w], fu, kw);
             d1v[1] = uint4(u.a, u.b, u.c, u.d);
-            c0 = u.e;
+            uint c0 = u.e;
             u = b243_mpp_block4(lut[ba5.x], lut[ba5.y], lut[ba5.z], lut[ba5.w], fu, kw);
             d1v[2] = uint4(c0, u.a, u.b, u.c);
             const uint2 Lt0 = lut[tail & 0xffu];
@@ -848,21 +868,11 @@ inline void q35_b243_int8row_mpp_impl(
             const uint w31 = b243_mpp_scale((Lt0.y >> 24) | (Lt1.x << 8), fu, kw);
             d1v[3] = uint4(u.d, u.e, w30, w31);
         } else {
-            d0v[0] = uint4(0u); d0v[1] = uint4(0u); d0v[2] = uint4(0u); d0v[3] = uint4(0u);
             d1v[0] = uint4(0u); d1v[1] = uint4(0u); d1v[2] = uint4(0u); d1v[3] = uint4(0u);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        auto mA0s = tA.slice(int(g * 128u), m0);
-        op.run(mA0s, tB0, acc);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
         auto mA1s = tA.slice(int(g * 128u + 64u), m0);
         op.run(mA1s, tB1, acc);
-        // Next iteration refills BOTH B0/B1 (d0v/d1v) before its barrier; without
-        // this barrier a fast thread overwrites B1 while slower threads are still in
-        // op.run on tB1 (observed nondeterministic BQ350002 prefill in repeated
-        // --serve requests). The v1 double-buffer fills B0 first + barriers before
-        // filling B1, so it did not need this trailing barrier.
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     auto out_h = op.template get_destination_cooperative_tensor<decltype(mA0), decltype(tB0), half>();
     #pragma clang loop unroll(full)
