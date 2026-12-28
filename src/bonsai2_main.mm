@@ -3907,6 +3907,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                 [e setBuffer:g_v1_int2_lut offset:0 atIndex:6];
                 [e setBytes:&np length:sizeof(np) atIndex:8];
                 [e dispatchThreadgroups:MTLSizeMake(ntgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                if (concurrent_enc) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
                 [e setComputePipelineState:ps.arg_red_mt];
                 [e setBuffer:tg_v offset:0 atIndex:0]; [e setBuffer:tg_i offset:0 atIndex:1];
                 [e setBuffer:out_tok offset:0 atIndex:2]; [e setBytes:&ntgs length:sizeof(ntgs) atIndex:3];
@@ -3924,6 +3925,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                 [e setBuffer:g_v2_int2_lut offset:0 atIndex:7];
                 [e setBytes:&np length:sizeof(np) atIndex:8];
                 [e dispatchThreadgroups:MTLSizeMake(ntgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                if (concurrent_enc) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
                 [e setComputePipelineState:ps.arg_red_mt];
                 [e setBuffer:tg_v offset:0 atIndex:0]; [e setBuffer:tg_i offset:0 atIndex:1];
                 [e setBuffer:out_tok offset:0 atIndex:2]; [e setBytes:&ntgs length:sizeof(ntgs) atIndex:3];
