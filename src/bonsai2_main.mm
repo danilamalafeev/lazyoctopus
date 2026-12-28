@@ -462,6 +462,8 @@ struct Q35Psos {
     // W8-T2 + W9-1: narrow MPP matmul2d (Metal 4.1 int2b_format, shaders/qwen35_mpp_narrow.metal).
     id<MTLComputePipelineState> q2_mpp_v1_m8 = nil, q2_mpp_v2_m8 = nil;
     id<MTLComputePipelineState> lm_mpp_v1_m8 = nil, lm_mpp_v2_m8 = nil;
+    // W9-3: Chunkwise Parallel WY GDN prefill (Metal 4.0 MPP matmul2d, shaders/qwen35_gdn_wy.metal).
+    id<MTLComputePipelineState> gdn_wy_prep_qk = nil, gdn_wy_wu = nil, gdn_wy_rec = nil;
 };
 
 static id<MTLComputePipelineState> make_pso(id<MTLDevice> dev, id<MTLLibrary> lib, const char* nm) {
@@ -3238,6 +3240,29 @@ int main(int argc, char** argv) { @autoreleasepool {
                                     }
                                 }
                             }
+                            // W9-3: Chunkwise Parallel WY GDN prefill library (Metal 4.0).
+                            std::ifstream wyfs("shaders/qwen35_gdn_wy.metal");
+                            if (wyfs) {
+                                std::stringstream wyss; wyss << wyfs.rdbuf();
+                                MTLCompileOptions* wyopts = [MTLCompileOptions new];
+                                wyopts.languageVersion = MTLLanguageVersion4_0; wyopts.mathMode = MTLMathModeFast;
+                                NSError* wyerr = nil;
+                                id<MTLLibrary> wylib = [dev newLibraryWithSource:[NSString stringWithUTF8String:wyss.str().c_str()]
+                                                                         options:wyopts error:&wyerr];
+                                if (wylib) {
+                                    try {
+                                        ps.gdn_wy_prep_qk = make_pso(dev, wylib, "gdn_wy32_prep_qk_q35");
+                                        ps.gdn_wy_wu      = make_pso(dev, wylib, "gdn_wy32_wu_q35");
+                                        ps.gdn_wy_rec     = make_pso(dev, wylib, "gdn_wy32_rec_q35");
+                                    } catch (const std::exception& ex) {
+                                        std::fprintf(stderr, "Warning: gdn_wy PSO error: %s\n", ex.what());
+                                        ps.gdn_wy_prep_qk = ps.gdn_wy_wu = ps.gdn_wy_rec = nil;
+                                    }
+                                } else {
+                                    std::fprintf(stderr, "Warning: qwen35_gdn_wy.metal compile error: %s\n",
+                                                 wyerr ? [[wyerr localizedDescription] UTF8String] : "unknown");
+                                }
+                            }
                         } catch (const std::exception& ex) {
                             mpp_err_msg = ex.what();
                         }
@@ -3459,6 +3484,14 @@ int main(int argc, char** argv) { @autoreleasepool {
         id<MTLBuffer> logits = mk(std::size_t(V) * 4), out_tok = mk(32);
         id<MTLBuffer> attn_qrot = mk(std::size_t(std::max<uint32_t>(work_m + 32u, 4u)) * hdr.nh * hdr.hd * 2);
         id<MTLBuffer> attn_part = mk(std::size_t(8u) * hdr.nh * 32u * 260u * 4);
+        const bool gdn_wy_enabled = (std::getenv("BONSAI2_GDN_WY") == nullptr || std::atoi(std::getenv("BONSAI2_GDN_WY")) != 0);
+        const uint32_t gdn_wy_mb_ch = (std::getenv("BONSAI2_GDN_WY_MB") != nullptr)
+            ? std::max<uint32_t>(1u, std::min<uint32_t>(8u, uint32_t(std::atoi(std::getenv("BONSAI2_GDN_WY_MB"))))) : 8u;
+        const bool gdn_wy_ready = gdn_wy_enabled && ps.gdn_wy_prep_qk != nil && ps.gdn_wy_wu != nil && ps.gdn_wy_rec != nil;
+        const std::size_t gdn_wy_ws_halfs =
+            std::size_t(8u) * hdr.nk * (4096u + 4096u + 1024u + 1024u) +
+            std::size_t(8u) * hdr.nv * (1024u + 4096u + 4096u + 128u + 8u);
+        id<MTLBuffer> gdn_wy_ws = gdn_wy_ready ? mk(gdn_wy_ws_halfs * 2u) : nil;
         const uint32_t lm_tgs = (V + 7u) / 8u;
         // W6-T2: batched decode M=B (up to 4) writes per-row lm_head partials; size the
         // argmax scratch for max(MTP verify rows, batched rows). Default path unchanged.
@@ -3686,7 +3719,39 @@ int main(int argc, char** argv) { @autoreleasepool {
                 const bool rec_split = (snap_mode == 0u && Mm >= 32u && Mm <= gdn_split_cap &&
                     ps.gdn_rec_split != nil && ps.gdn_gate_norm != nil &&
                     uint64_t(Mm) * uint64_t(vd) * 4u <= uint64_t(rot_buf.length));
-                if (rec_split) {
+                const uint32_t wy_mb_tok = gdn_wy_mb_ch * 32u;
+                const bool rec_wy = (rec_split && gdn_wy_ready && Mm >= 64u &&
+                    gdn_wy_ws != nil && hdr.dk == 128u && hdr.dv == 128u);
+                if (rec_wy) {
+                    struct Q35GdnWy32Params { uint32_t M, m_off, mb_len, n_ch, nk, nv, s_in, s_out; };
+                    for (uint32_t mb0 = 0u; mb0 < Mm; mb0 += wy_mb_tok) {
+                        const uint32_t mb_len = std::min<uint32_t>(wy_mb_tok, Mm - mb0);
+                        const uint32_t n_ch = (mb_len + 31u) / 32u;
+                        Q35GdnWy32Params wp{Mm, mb0, mb_len, n_ch, hdr.nk, hdr.nv, (mb0 == 0u) ? ly.cur_slot : so[0], so[0]};
+                        [e setComputePipelineState:ps.gdn_wy_prep_qk];
+                        [e setBuffer:conv_out offset:0 atIndex:0]; [e setBuffer:gdn_wy_ws offset:0 atIndex:1];
+                        [e setBytes:&wp length:sizeof(wp) atIndex:2];
+                        [e dispatchThreadgroups:MTLSizeMake(hdr.nk, n_ch, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                        [e setComputePipelineState:ps.gdn_wy_wu];
+                        [e setBuffer:conv_out offset:0 atIndex:0]; [e setBuffer:a_buf offset:0 atIndex:1];
+                        [e setBuffer:b_buf offset:0 atIndex:2]; [e setBuffer:ly.A_log offset:0 atIndex:3];
+                        [e setBuffer:ly.dt_bias offset:0 atIndex:4]; [e setBuffer:gdn_wy_ws offset:0 atIndex:5];
+                        [e setBytes:&wp length:sizeof(wp) atIndex:6];
+                        [e dispatchThreadgroups:MTLSizeMake(hdr.nv, n_ch, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                        [e setComputePipelineState:ps.gdn_wy_rec];
+                        [e setBuffer:gdn_wy_ws offset:0 atIndex:0]; [e setBuffer:rot_buf offset:0 atIndex:1];
+                        [e setBuffer:ly.ssm_pool offset:0 atIndex:2]; [e setBytes:&wp length:sizeof(wp) atIndex:3];
+                        [e dispatchThreadgroups:MTLSizeMake(hdr.nv * 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    }
+                    Q35GdnParams gp{Mm, hdr.nk, hdr.nv, hdr.dk, hdr.dv, hdr.conv_k, hdr.eps, ly.cur_slot};
+                    [e setComputePipelineState:ps.gdn_gate_norm];
+                    [e setBuffer:rot_buf offset:0 atIndex:0]; [e setBuffer:z_buf offset:0 atIndex:1];
+                    [e setBuffer:ly.gdn_norm offset:0 atIndex:2]; [e setBuffer:attn_out offset:0 atIndex:3];
+                    [e setBytes:&gp length:sizeof(gp) atIndex:4];
+                    [e dispatchThreadgroups:MTLSizeMake(hdr.nv, Mm, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                } else if (rec_split) {
                     Q35GdnParams gp{Mm, hdr.nk, hdr.nv, hdr.dk, hdr.dv, hdr.conv_k, hdr.eps, ly.cur_slot};
                     [e setComputePipelineState:ps.gdn_rec_split];
                     [e setBuffer:conv_out offset:0 atIndex:0]; [e setBuffer:a_buf offset:0 atIndex:1];
@@ -4696,7 +4761,45 @@ int main(int argc, char** argv) { @autoreleasepool {
                             const bool rec_split_p = (snap_mode == 0u && M_p >= 32u && M_p <= gdn_split_cap &&
                                 ps.gdn_rec_split != nil && ps.gdn_gate_norm != nil &&
                                 uint64_t(M_p) * uint64_t(vd) * 4u <= uint64_t(rot_buf.length));
-                            if (rec_split_p) {
+                            const uint32_t wy_mb_tok_p = gdn_wy_mb_ch * 32u;
+                            const bool rec_wy_p = (rec_split_p && gdn_wy_ready && M_p >= 64u &&
+                                gdn_wy_ws != nil && hdr.dk == 128u && hdr.dv == 128u);
+                            if (rec_wy_p) {
+                                struct Q35GdnWy32Params { uint32_t M, m_off, mb_len, n_ch, nk, nv, s_in, s_out; };
+                                for (uint32_t mb0 = 0u; mb0 < M_p; mb0 += wy_mb_tok_p) {
+                                    const uint32_t mb_len = std::min<uint32_t>(wy_mb_tok_p, M_p - mb0);
+                                    const uint32_t n_ch = (mb_len + 31u) / 32u;
+                                    Q35GdnWy32Params wp{M_p, mb0, mb_len, n_ch, hdr.nk, hdr.nv, (mb0 == 0u) ? ly.cur_slot : so[0], so[0]};
+                                    prof.op("GDN.wy32_prep_qk", 0u, 0u, [&](id<MTLComputeCommandEncoder> e) {
+                                        [e setComputePipelineState:ps.gdn_wy_prep_qk];
+                                        [e setBuffer:conv_out offset:0 atIndex:0]; [e setBuffer:gdn_wy_ws offset:0 atIndex:1];
+                                        [e setBytes:&wp length:sizeof(wp) atIndex:2];
+                                        [e dispatchThreadgroups:MTLSizeMake(hdr.nk, n_ch, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                                    });
+                                    prof.op("GDN.wy32_wu", 0u, 0u, [&](id<MTLComputeCommandEncoder> e) {
+                                        [e setComputePipelineState:ps.gdn_wy_wu];
+                                        [e setBuffer:conv_out offset:0 atIndex:0]; [e setBuffer:a_buf offset:0 atIndex:1];
+                                        [e setBuffer:b_buf offset:0 atIndex:2]; [e setBuffer:ly.A_log offset:0 atIndex:3];
+                                        [e setBuffer:ly.dt_bias offset:0 atIndex:4]; [e setBuffer:gdn_wy_ws offset:0 atIndex:5];
+                                        [e setBytes:&wp length:sizeof(wp) atIndex:6];
+                                        [e dispatchThreadgroups:MTLSizeMake(hdr.nv, n_ch, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                                    });
+                                    prof.op("GDN.wy32_rec", 0u, 0u, [&](id<MTLComputeCommandEncoder> e) {
+                                        [e setComputePipelineState:ps.gdn_wy_rec];
+                                        [e setBuffer:gdn_wy_ws offset:0 atIndex:0]; [e setBuffer:rot_buf offset:0 atIndex:1];
+                                        [e setBuffer:ly.ssm_pool offset:0 atIndex:2]; [e setBytes:&wp length:sizeof(wp) atIndex:3];
+                                        [e dispatchThreadgroups:MTLSizeMake(hdr.nv * 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                                    });
+                                }
+                                Q35GdnParams gp{M_p, hdr.nk, hdr.nv, hdr.dk, hdr.dv, hdr.conv_k, hdr.eps, ly.cur_slot};
+                                prof.op("GDN.gate_norm", uint64_t(M_p) * uint64_t(vd) * 8u, 0u, [&](id<MTLComputeCommandEncoder> e) {
+                                    [e setComputePipelineState:ps.gdn_gate_norm];
+                                    [e setBuffer:rot_buf offset:0 atIndex:0]; [e setBuffer:z_buf offset:0 atIndex:1];
+                                    [e setBuffer:ly.gdn_norm offset:0 atIndex:2]; [e setBuffer:attn_out offset:0 atIndex:3];
+                                    [e setBytes:&gp length:sizeof(gp) atIndex:4];
+                                    [e dispatchThreadgroups:MTLSizeMake(hdr.nv, M_p, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                                });
+                            } else if (rec_split_p) {
                                 Q35GdnParams gp{M_p, hdr.nk, hdr.nv, hdr.dk, hdr.dv, hdr.conv_k, hdr.eps, ly.cur_slot};
                                 prof.op("GDN.recurrent", uint64_t(hdr.nv) * hdr.dv * hdr.dk * 4u, 0u, [&](id<MTLComputeCommandEncoder> e) {
                                     [e setComputePipelineState:ps.gdn_rec_split];
@@ -4807,7 +4910,45 @@ int main(int argc, char** argv) { @autoreleasepool {
                         const bool rec_split_p = (snap_mode == 0u && M_p >= 32u && M_p <= gdn_split_cap &&
                             ps.gdn_rec_split != nil && ps.gdn_gate_norm != nil &&
                             uint64_t(M_p) * uint64_t(vd) * 4u <= uint64_t(rot_buf.length));
-                        if (rec_split_p) {
+                        const uint32_t wy_mb_tok_p = gdn_wy_mb_ch * 32u;
+                        const bool rec_wy_p = (rec_split_p && gdn_wy_ready && M_p >= 64u &&
+                            gdn_wy_ws != nil && hdr.dk == 128u && hdr.dv == 128u);
+                        if (rec_wy_p) {
+                            struct Q35GdnWy32Params { uint32_t M, m_off, mb_len, n_ch, nk, nv, s_in, s_out; };
+                            for (uint32_t mb0 = 0u; mb0 < M_p; mb0 += wy_mb_tok_p) {
+                                const uint32_t mb_len = std::min<uint32_t>(wy_mb_tok_p, M_p - mb0);
+                                const uint32_t n_ch = (mb_len + 31u) / 32u;
+                                Q35GdnWy32Params wp{M_p, mb0, mb_len, n_ch, hdr.nk, hdr.nv, (mb0 == 0u) ? ly.cur_slot : so[0], so[0]};
+                                prof.op("GDN.wy32_prep_qk", 0u, 0u, [&](id<MTLComputeCommandEncoder> e) {
+                                    [e setComputePipelineState:ps.gdn_wy_prep_qk];
+                                    [e setBuffer:conv_out offset:0 atIndex:0]; [e setBuffer:gdn_wy_ws offset:0 atIndex:1];
+                                    [e setBytes:&wp length:sizeof(wp) atIndex:2];
+                                    [e dispatchThreadgroups:MTLSizeMake(hdr.nk, n_ch, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                                });
+                                prof.op("GDN.wy32_wu", 0u, 0u, [&](id<MTLComputeCommandEncoder> e) {
+                                    [e setComputePipelineState:ps.gdn_wy_wu];
+                                    [e setBuffer:conv_out offset:0 atIndex:0]; [e setBuffer:a_buf offset:0 atIndex:1];
+                                    [e setBuffer:b_buf offset:0 atIndex:2]; [e setBuffer:ly.A_log offset:0 atIndex:3];
+                                    [e setBuffer:ly.dt_bias offset:0 atIndex:4]; [e setBuffer:gdn_wy_ws offset:0 atIndex:5];
+                                    [e setBytes:&wp length:sizeof(wp) atIndex:6];
+                                    [e dispatchThreadgroups:MTLSizeMake(hdr.nv, n_ch, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                                });
+                                prof.op("GDN.wy32_rec", 0u, 0u, [&](id<MTLComputeCommandEncoder> e) {
+                                    [e setComputePipelineState:ps.gdn_wy_rec];
+                                    [e setBuffer:gdn_wy_ws offset:0 atIndex:0]; [e setBuffer:rot_buf offset:0 atIndex:1];
+                                    [e setBuffer:ly.ssm_pool offset:0 atIndex:2]; [e setBytes:&wp length:sizeof(wp) atIndex:3];
+                                    [e dispatchThreadgroups:MTLSizeMake(hdr.nv * 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                                });
+                            }
+                            Q35GdnParams gp{M_p, hdr.nk, hdr.nv, hdr.dk, hdr.dv, hdr.conv_k, hdr.eps, ly.cur_slot};
+                            prof.op("GDN.gate_norm", uint64_t(M_p) * uint64_t(vd) * 8u, 0u, [&](id<MTLComputeCommandEncoder> e) {
+                                [e setComputePipelineState:ps.gdn_gate_norm];
+                                [e setBuffer:rot_buf offset:0 atIndex:0]; [e setBuffer:z_buf offset:0 atIndex:1];
+                                [e setBuffer:ly.gdn_norm offset:0 atIndex:2]; [e setBuffer:attn_out offset:0 atIndex:3];
+                                [e setBytes:&gp length:sizeof(gp) atIndex:4];
+                                [e dispatchThreadgroups:MTLSizeMake(hdr.nv, M_p, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                            });
+                        } else if (rec_split_p) {
                             Q35GdnParams gp{M_p, hdr.nk, hdr.nv, hdr.dk, hdr.dv, hdr.conv_k, hdr.eps, ly.cur_slot};
                             prof.op("GDN.recurrent", uint64_t(hdr.nv) * hdr.dv * hdr.dk * 4u, 0u, [&](id<MTLComputeCommandEncoder> e) {
                                 [e setComputePipelineState:ps.gdn_rec_split];
