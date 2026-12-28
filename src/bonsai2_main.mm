@@ -577,7 +577,9 @@ static void enc_slab_gemm_path(id<MTLComputeCommandEncoder> e, const Q35Psos& ps
             [e setBuffer:pr.sma offset:0 atIndex:2]; [e setBuffer:dst offset:0 atIndex:3];
             [e setBytes:&sp length:sizeof(sp) atIndex:4];
         }
-        const uint32_t jobs = n * ng * 8u;  // coalesced unpack: 1 uint (16 codes) -> 1 uint4 per thread
+        // q35_unpack2_slab unpacks 1 full g128 group per thread (jobs = n * ng);
+        // q35_unpack1_slab unpacks 16 codes (1/8 group) per thread (jobs = n * ng * 8).
+        const uint32_t jobs = pr.b243 ? (n * ng) : (n * ng * 8u);
         [e dispatchThreadgroups:MTLSizeMake((jobs + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         [e setComputePipelineState:ps.q2_slab_gemm];
         [e setBuffer:xq offset:0 atIndex:0]; [e setBuffer:sx offset:0 atIndex:1];
