@@ -11,17 +11,21 @@ Zero-dependency C++20 + Metal 4.1 inference engine for 27B ternary `Qwen3.5` / `
 
 </div>
 
+- **`180.5 tok/s`** aggregate decode at **`B=16`** (`pos=512`, `v1 2-bit`, `Wave 9` native M5 `BM=16` `int2b_format` MPP; **`165.2 tok/s`** at `pos=2048`, **`126.2 tok/s`** at `pos=8192` in `13.32 GiB` RSS) and **`149.9 tok/s`** at **`B=8 + Batched K=1 MTP`** (`v2`, `pos=2048`, `10.61 GiB` at `pos=8192`).
 - **`61.4 tok/s`** single-stream decode (`B=1 + Adaptive MTP`, `pos=2048`, `v2 Base-243`) in **`6.95 GiB`** max RSS across `512–8192` (`1.41×` faster and `>2.1 GiB` smaller than official `mlx_vlm`; up to **`1.61×`** at `pos=8192`, **`55.1` vs `34.2 tok/s`**).
-- **`103.9 tok/s`** aggregate decode at `B=8` (`pos=512`, `v1 2-bit`) via Metal 4.1 narrow `int2b_format` MPP (**`3.48×`** vs single-stream `mlx_vlm`, **`10.15 GiB`** max RSS; **`86.9 tok/s`** at `pos=8192`).
-- **`603.1` / `639.3 tok/s`** live HTTP serve aggregate throughput (prompt+gen) at **`4×16K`** (`11.24 GiB`) and **`8×8K`** (`12.26 GiB`) concurrent slots.
-- **`0.0208% / 0.0207%` NRMSE** vs FP32 exact reference (`v1` / `v2`), **`100%` greedy agreement** (`128/128`), **`279` unit gates**, and `MTL_SHADER_VALIDATION=1` clean.
+- **`103.9 tok/s`** aggregate decode at `B=8` (`pos=512`, `v1 2-bit`) via Wave 8 narrow `int2b_format` MPP (**`3.48×`** vs single-stream `mlx_vlm`, **`10.15 GiB`** max RSS; **`86.9 tok/s`** at `pos=8192`).
+- **`603.1` / `639.3 tok/s`** live HTTP serve aggregate throughput (prompt+gen) at **`4×16K`** (`11.24 GiB`) and **`8×8K`** (`12.26 GiB`) concurrent slots (Wave 9 adaptive `1024/256` serve slicing lifts `v2 8×8K`/`4×16K` prefill **`1.17–1.18×`** vs fixed 256).
+- **`0.0208% / 0.0207%` NRMSE** vs FP32 exact reference (`v1` / `v2`), **`100%` greedy agreement** (`128/128` at `B=8`, `16/16` exact & zero NIAH bleeds at `B=16`), **`279` unit gates**, and `MTL_SHADER_VALIDATION=1` clean.
 
 ## Live Demos
 
 Real-time (`1.0×`) recordings from live `bonsai2_llm --serve` on an Apple M5 Pro (no timelapse, no synthetic metrics):
 
+- **16-slot swarm `B=16` (`v1 2-bit`, Wave 9 `BM=16`, 16 slots):** [▶ `demo_16_xmas_final.mp4`](demo_16_xmas_final.mp4) — 13.6 s, 16 concurrent slots crafting 48 New Year ornaments & wishes in one stream per slot (3 ornaments each, live glyph trajectory links), `Avg 106.6 | Peak 176.0 tok/s`, `1,433` tokens, `RSS 11.36 GiB`.
 - **Single-stream `B=1` (27B, `v2 Base-243` + MTP, 1 slot):** [▶ `demo_1_chat_final.mp4`](demo_1_chat_final.mp4) — 12.9 s, `59.4 tok/s`, `TTFT 441 ms`, `RSS 6.91 GiB`; live `LazySegTree` C++20 generation.
 - **8-slot swarm `B=8` (`v1 2-bit`, `8×8K`, 8 slots):** [▶ `demo_8_sorts_final.mp4`](demo_8_sorts_final.mp4) — 20.7 s, 8 concurrent sorting algorithms, `8/8 PASS 50/50`, `Avg 69.5 | Peak 80.0 tok/s`, `RSS 10.86 GiB`.
+
+[![16-slot B=16 Wave 9 BM=16 live demo](demo_16_xmas_final.gif)](demo_16_xmas_final.mp4)
 
 | Single-stream `B=1` | 8-slot swarm `B=8` |
 | :---: | :---: |
@@ -154,6 +158,25 @@ With 48 linear-attention GDN layers (constant state size) and Split-KV across th
 - Regenerate README charts: `uv run --offline --with matplotlib python3 scripts/generate_readme_charts.py`.
 
 </details>
+
+### Wave 9 Improvements (`BM=16` / `B≤16` / `B=5..8` Batched MTP / Chunkwise WY Prefill)
+
+Built on top of the Wave 8 baseline above (same Apple M5 Pro, `MTL_SHADER_VALIDATION=1` clean, exact greedy parity across `v1` and `v2`):
+
+- **Native M5 `BM=16` narrow `int2b_format` MPP (`BN=32, NSG=2`):** extends batched decode to **`B<=16`** and Batched `K=1` MTP to **`B=5..8`** (`M<=16`). Step-bench aggregate throughput:
+
+| Regime | Format | `pos=512` | `pos=2048` | `pos=4096` | `pos=8192` | `8K` RSS |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `B=12` plain (`BM=16`) | `v1 2-bit` | `150.4 tok/s` | `140.1 tok/s` | `126.5 tok/s` | `110.2 tok/s` | — |
+| `B=16` plain (`BM=16`) | `v1 2-bit` | **`180.5 tok/s`** | **`165.2 tok/s`** | **`147.2 tok/s`** | **`126.2 tok/s`** | `13.32 GiB` |
+| `B=16` plain (`BM=16`) | `v2 Base-243` | **`166.9 tok/s`** | **`154.7 tok/s`** | **`141.8 tok/s`** | **`122.2 tok/s`** | `12.15 GiB` |
+| `B=8 + Batched MTP` | `v1 2-bit` | **`149.3 tok/s`** (`1.39×`) | **`147.7 tok/s`** (`1.41×`) | `127.5 tok/s` (`1.24×`) | **`126.7 tok/s`** (`1.35×`) | `11.78 GiB` |
+| `B=8 + Batched MTP` | `v2 Base-243` | **`148.8 tok/s`** (`1.38×`) | **`149.9 tok/s`** (`1.46×`) | `124.5 tok/s` (`1.27×`) | **`120.1 tok/s`** (`1.42×`) | `10.61 GiB` |
+
+- **Chunkwise WY MPP GDN prefill (`shaders/qwen35_gdn_wy.metal`):** `C=32` 3-kernel pure-TG WY recurrence with register-resident FP32 `S_acc` and in-place `U_tg` decay cuts GDN prefill recurrence **`2.04×`** (`46.7 → 22.9 ms` at `M=512`), delivering **`+4.03–4.77%`** end-to-end prefill across `pp512/pp2048/pp4096` (`7/7` exact greedy parity on `v1+v2`).
+- **Balanced Base-243 OTF unpack + adaptive serve slicing:** 50/50 Phase 1/2 unpack split (`13+13` LUTs) lifts `v2 pp512` from `725.6 → 829.2 tok/s` (**`1.14×`**); adaptive `1024/256` serve prefill slicing lifts `v2 8×8K` (`709.9 → 827.8 tok/s`, **`1.17×`**) and `v2 4×16K` (`663.2 → 780.3 tok/s`, **`1.18×`**) vs fixed `256`, with safe `M%32` CLI W8A8 chunking.
+- **Single concurrent compute encoder + fused `lm_head` argmax:** merges batched decode / paired MTP verify GDN wave tails (**`+3.3–3.6%`** on `B=8`) and extends narrow `int2b_format` MPP `lm_head` with fused TG argmax (`v1 M=5..8`, `v2 M=6..8`).
+- **Parity:** `16/16` exact MPP vs scalar at `pos=512/2048`, `16/16` NIAH hits with `0` bleeds (`v1+v2`), `B=5..8` batched MTP self-consistency PASS (`v1+v2`), `test_wave8_batched.py all --model both` PASS, `unit_gates` PASS.
 
 ## Why It's Fast
 
@@ -302,16 +325,17 @@ Short-prompt (`64–96` tok, `temp=0`) LOCT comparison on the same Apple M5 Pro:
 CMakeLists.txt             # Release build (runtime Metal library compilation)
 include/ternary/           # packers, dual-linear, transformer block headers
 src/
-  bonsai2_main.mm          # bonsai2_llm (BQ35 v1/v2, MTP, W8A8/FP16 prefill, B=2..8, --serve)
-  batch_decode.hpp         # hybrid multi-slot scheduler (prefill chunks + solo/batch decode)
+  bonsai2_main.mm          # bonsai2_llm (BQ35 v1/v2, MTP, W8A8/FP16 prefill, B=2..16, --serve)
+  batch_decode.hpp         # hybrid multi-slot scheduler (adaptive prefill chunks + solo/batch decode)
   bonsai2_mtp.hpp          # BM2MTP01 Q4 g32 draft head + tail-only MTP prefill
   convert_bq35_v2.cpp      # bq35_to_v2: BQ350001 -> BQ350002 Base-243 converter
   llm_main.mm              # ternary_llm (LOCT v1/v2, SpecDec)
   bench_main.cpp / block_bench_main.cpp   # 279 verification checks
 shaders/
-  qwen35_ops.metal         # FWHT/NOSX, GDN, Split-KV attention, M=1..8 GEMV, batched MTP
+  qwen35_ops.metal         # FWHT/NOSX, GDN, Split-KV attention, M=1..16 GEMV, batched MTP
+  qwen35_gdn_wy.metal      # C=32 3-kernel pure-TG Chunkwise WY MPP GDN prefill
   qwen35_mpp.metal         # Metal 4.0 OTF ternary -> INT8/FP16 matmul2d
-  qwen35_mpp_narrow.metal  # Metal 4.1 int2b_format M=8 decode (BM8 BN32 BK128 NSG2)
+  qwen35_mpp_narrow.metal  # Metal 4.1 int2b_format M=8/M=16 decode & fused lm_head argmax
 scripts/
   convert_bonsai2.py / convert_bonsai2_mtp.py / convert_bonsai.py / convert_bitnet.py
   bench_vs_mlx_final.py    # Release Closure interleaved MLX A/B + serve concurrency
