@@ -77,11 +77,12 @@ inline void narrow_unpack_group(
     }
 }
 
-template <int FMT>
+template <int FMT, bool LM>
 inline void narrow_int2_impl(
     device const half* X, device const uchar* Wraw, device const ushort* WB,
-    device const half* S, device half* Y, device const uint* lut1, device const ushort* lut2,
-    constant Q35NarrowParams& p, threadgroup uchar (*Braw)[1088], threadgroup float (*S_tg)[32],
+    device const half* S, device half* Y, device float* tv, device uint* ti,
+    device const uint* lut1, device const ushort* lut2,
+    constant Q35NarrowParams& p, threadgroup uint (*Braw)[272], threadgroup float (*S_tg)[32],
     uint tid, uint2 tg
 ) {
     constexpr int BM = 8, BN = 32, BK = 128, NSG = 2;
@@ -90,9 +91,9 @@ inline void narrow_int2_impl(
     auto tA = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
         const_cast<device half*>(X), dextents<int32_t, 2>(int(K), int(M)));
     auto tB0 = tensor<threadgroup metal::int2b_format, dextents<int32_t, 2>, tensor_inline>(
-        Braw[0], dextents<int32_t, 2>(BK, BN));
+        reinterpret_cast<threadgroup uchar*>(Braw[0]), dextents<int32_t, 2>(BK, BN));
     auto tB1 = tensor<threadgroup metal::int2b_format, dextents<int32_t, 2>, tensor_inline>(
-        Braw[1], dextents<int32_t, 2>(BK, BN));
+        reinterpret_cast<threadgroup uchar*>(Braw[1]), dextents<int32_t, 2>(BK, BN));
     constexpr auto desc = matmul2d_descriptor(
         BM, BN, BK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroups<NSG>> op;
@@ -115,8 +116,8 @@ inline void narrow_int2_impl(
             acc[i] = 0.0f;
         }
     }
-    threadgroup uint* Bw0 = reinterpret_cast<threadgroup uint*>(Braw[0]);
-    threadgroup uint* Bw1 = reinterpret_cast<threadgroup uint*>(Braw[1]);
+    threadgroup uint* Bw0 = Braw[0];
+    threadgroup uint* Bw1 = Braw[1];
     const uint row = tid >> 1, q = tid & 1u;
     const ulong wr = ulong(n0 + row);
 
@@ -164,11 +165,47 @@ inline void narrow_int2_impl(
             }
         }
     }
-    #pragma clang loop unroll(full)
-    for (uint16_t i = 0; i < CAP; ++i) {
-        if (i < acc.get_capacity() && val[i]) {
-            const uint n = n0 + lnco[i];
-            if (n < N && mco[i] < M) Y[ulong(mco[i]) * N + ulong(n)] = half(outv[i]);
+    if constexpr (!LM) {
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < CAP; ++i) {
+            if (i < acc.get_capacity() && val[i]) {
+                const uint n = n0 + lnco[i];
+                if (n < N && mco[i] < M) Y[ulong(mco[i]) * N + ulong(n)] = half(outv[i]);
+            }
+        }
+    } else {
+        // H1c: fused per-TG argmax over BN=32 vocab rows, reusing Braw[0] (1088 B >= 8*32*4 B).
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup float* Y_tg = reinterpret_cast<threadgroup float*>(Braw[0]);
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < CAP; ++i) {
+            if (i < acc.get_capacity() && val[i]) {
+                const uint r = lnco[i], m = mco[i];
+                if (m < 8u && r < 32u) {
+                    Y_tg[m * 32u + r] = (n0 + r < N) ? outv[i] : -INFINITY;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint m = tid >> 3, k = tid & 7u, r0 = k * 4u;
+        float bv = Y_tg[m * 32u + r0];
+        uint bi = n0 + r0;
+        #pragma clang loop unroll(full)
+        for (uint j = 1u; j < 4u; ++j) {
+            const float v = Y_tg[m * 32u + r0 + j];
+            const uint idx = n0 + r0 + j;
+            if (v > bv || (v == bv && idx < bi)) { bv = v; bi = idx; }
+        }
+        #pragma clang loop unroll(full)
+        for (uint off = 4u; off > 0u; off >>= 1) {
+            const float ov = simd_shuffle_xor(bv, off);
+            const uint oi = simd_shuffle_xor(bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (k == 0u && m < M) {
+            const uint ntgs = (N + 31u) / 32u;
+            tv[ulong(m) * ntgs + tg.x] = bv;
+            ti[ulong(m) * ntgs + tg.x] = bi;
         }
     }
 }
@@ -179,9 +216,9 @@ kernel void q35_narrow_v1_int2_m8(
     device half* Y [[buffer(4)]], device const uint* lut1 [[buffer(5)]],
     device const ushort* lut2 [[buffer(6)]], constant Q35NarrowParams& p [[buffer(7)]],
     uint tid [[thread_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {
-    threadgroup uchar Braw[2][1088];
+    threadgroup uint Braw[2][272];
     threadgroup float S_tg[2][32];
-    narrow_int2_impl<0>(X, Wraw, WB, S, Y, lut1, lut2, p, Braw, S_tg, tid, tg);
+    narrow_int2_impl<0, false>(X, Wraw, WB, S, Y, nullptr, nullptr, lut1, lut2, p, Braw, S_tg, tid, tg);
 }
 
 kernel void q35_narrow_v2_int2_m8(
@@ -190,7 +227,31 @@ kernel void q35_narrow_v2_int2_m8(
     device half* Y [[buffer(4)]], device const uint* lut1 [[buffer(5)]],
     device const ushort* lut2 [[buffer(6)]], constant Q35NarrowParams& p [[buffer(7)]],
     uint tid [[thread_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {
-    threadgroup uchar Braw[2][1088];
+    threadgroup uint Braw[2][272];
     threadgroup float S_tg[2][32];
-    narrow_int2_impl<1>(X, Wraw, WB, S, Y, lut1, lut2, p, Braw, S_tg, tid, tg);
+    narrow_int2_impl<1, false>(X, Wraw, WB, S, Y, nullptr, nullptr, lut1, lut2, p, Braw, S_tg, tid, tg);
+}
+
+kernel void q35_narrow_v1_int2_lm_m8(
+    device const half* X [[buffer(0)]], device const uchar* Wraw [[buffer(1)]],
+    device const ushort* WB [[buffer(2)]], device const half* S [[buffer(3)]],
+    device float* tv [[buffer(4)]], device uint* ti [[buffer(5)]],
+    device const uint* lut1 [[buffer(6)]], device const ushort* lut2 [[buffer(7)]],
+    constant Q35NarrowParams& p [[buffer(8)]],
+    uint tid [[thread_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {
+    threadgroup uint Braw[2][272];
+    threadgroup float S_tg[2][32];
+    narrow_int2_impl<0, true>(X, Wraw, WB, S, nullptr, tv, ti, lut1, lut2, p, Braw, S_tg, tid, tg);
+}
+
+kernel void q35_narrow_v2_int2_lm_m8(
+    device const half* X [[buffer(0)]], device const uchar* Wraw [[buffer(1)]],
+    device const ushort* WB [[buffer(2)]], device const half* S [[buffer(3)]],
+    device float* tv [[buffer(4)]], device uint* ti [[buffer(5)]],
+    device const uint* lut1 [[buffer(6)]], device const ushort* lut2 [[buffer(7)]],
+    constant Q35NarrowParams& p [[buffer(8)]],
+    uint tid [[thread_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {
+    threadgroup uint Braw[2][272];
+    threadgroup float S_tg[2][32];
+    narrow_int2_impl<1, true>(X, Wraw, WB, S, nullptr, tv, ti, lut1, lut2, p, Braw, S_tg, tid, tg);
 }

@@ -459,8 +459,9 @@ struct Q35Psos {
     id<MTLComputePipelineState> q4_m4 = nil, q4_m8 = nil;
     id<MTLComputePipelineState> attn_prep_batched8 = nil, split_pair_slot_mh = nil;
     id<MTLComputePipelineState> gdn_conv_batched8 = nil;
-    // W8-T2: M=8 narrow MPP matmul2d (Metal 4.1 int2b_format, shaders/qwen35_mpp_narrow.metal).
+    // W8-T2 + W9-1: narrow MPP matmul2d (Metal 4.1 int2b_format, shaders/qwen35_mpp_narrow.metal).
     id<MTLComputePipelineState> q2_mpp_v1_m8 = nil, q2_mpp_v2_m8 = nil;
+    id<MTLComputePipelineState> lm_mpp_v1_m8 = nil, lm_mpp_v2_m8 = nil;
 };
 
 static id<MTLComputePipelineState> make_pso(id<MTLDevice> dev, id<MTLLibrary> lib, const char* nm) {
@@ -3226,8 +3227,11 @@ int main(int argc, char** argv) { @autoreleasepool {
                                     try {
                                         ps.q2_mpp_v1_m8 = make_pso(dev, nlib, "q35_narrow_v1_int2_m8");
                                         ps.q2_mpp_v2_m8 = make_pso(dev, nlib, "q35_narrow_v2_int2_m8");
+                                        ps.lm_mpp_v1_m8 = make_pso(dev, nlib, "q35_narrow_v1_int2_lm_m8");
+                                        ps.lm_mpp_v2_m8 = make_pso(dev, nlib, "q35_narrow_v2_int2_lm_m8");
                                     } catch (const std::exception&) {
                                         ps.q2_mpp_v1_m8 = ps.q2_mpp_v2_m8 = nil;
+                                        ps.lm_mpp_v1_m8 = ps.lm_mpp_v2_m8 = nil;
                                     }
                                 }
                             }
@@ -3784,6 +3788,41 @@ int main(int argc, char** argv) { @autoreleasepool {
         auto enc_lm_arg_mt = [&](id<MTLComputeCommandEncoder> e, uint32_t M) {
             enc_fwht(e, ps, norm_buf, lm_signs, rot_buf, gs_buf, M, D, hdr.had_block, 0u);
             uint32_t vp[2] = {V, D};
+            // W9-1 H1c: narrow int2b MPP lm_head + fused TG argmax (v1 M=5..8, v2 M=6..8).
+            if (!lm_h.b243 && M >= 5u && M <= 8u && !g_batch_exact_scalar && !g_m8_scalar_verify &&
+                ps.lm_mpp_v1_m8 != nil && (V & 31u) == 0u && g_v1_int2_lut != nil) {
+                uint32_t ntgs = V / 32u;
+                Q35NarrowParams np{M, V, D, D >> 7};
+                [e setComputePipelineState:ps.lm_mpp_v1_m8];
+                [e setBuffer:rot_buf offset:0 atIndex:0]; [e setBuffer:lm_h.w offset:0 atIndex:1];
+                [e setBuffer:lm_h.s offset:0 atIndex:3];
+                [e setBuffer:tg_v offset:0 atIndex:4]; [e setBuffer:tg_i offset:0 atIndex:5];
+                [e setBuffer:g_v1_int2_lut offset:0 atIndex:6];
+                [e setBytes:&np length:sizeof(np) atIndex:8];
+                [e dispatchThreadgroups:MTLSizeMake(ntgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                [e setComputePipelineState:ps.arg_red_mt];
+                [e setBuffer:tg_v offset:0 atIndex:0]; [e setBuffer:tg_i offset:0 atIndex:1];
+                [e setBuffer:out_tok offset:0 atIndex:2]; [e setBytes:&ntgs length:sizeof(ntgs) atIndex:3];
+                [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                return;
+            }
+            if (lm_h.b243 && M >= 6u && M <= 8u && !g_batch_exact_scalar && !g_m8_scalar_verify &&
+                ps.lm_mpp_v2_m8 != nil && (V & 31u) == 0u && g_v2_int2_lut != nil) {
+                uint32_t ntgs = V / 32u;
+                Q35NarrowParams np{M, V, D, D >> 7};
+                [e setComputePipelineState:ps.lm_mpp_v2_m8];
+                [e setBuffer:rot_buf offset:0 atIndex:0]; [e setBuffer:lm_h.wa offset:0 atIndex:1];
+                [e setBuffer:lm_h.wb offset:0 atIndex:2]; [e setBuffer:lm_h.s offset:0 atIndex:3];
+                [e setBuffer:tg_v offset:0 atIndex:4]; [e setBuffer:tg_i offset:0 atIndex:5];
+                [e setBuffer:g_v2_int2_lut offset:0 atIndex:7];
+                [e setBytes:&np length:sizeof(np) atIndex:8];
+                [e dispatchThreadgroups:MTLSizeMake(ntgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                [e setComputePipelineState:ps.arg_red_mt];
+                [e setBuffer:tg_v offset:0 atIndex:0]; [e setBuffer:tg_i offset:0 atIndex:1];
+                [e setBuffer:out_tok offset:0 atIndex:2]; [e setBytes:&ntgs length:sizeof(ntgs) atIndex:3];
+                [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                return;
+            }
             // W7-T1 + W7-T2: b243 exact single-pass M=5..8 lm_head (one weight pass) wins
             // over block decomposition; M<=4 / v1 M=5..7 use the exact block schedule.
             if (lm_h.b243 && M >= 5u && M <= 8u && b243_mt_single_enabled()) {
