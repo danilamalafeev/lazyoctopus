@@ -524,6 +524,12 @@ static void enc_fwht(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MTLBu
     [e dispatchThreadgroups:MTLSizeMake(D / block, M, 1) threadsPerThreadgroup:MTLSizeMake(block >> 2, 1, 1)];
 }
 
+static bool concurrent_gdn_enabled() {
+    static const char* e = std::getenv("BONSAI2_CONCURRENT_GDN");
+    static const bool on = !(e != nullptr && e[0] == '0' && e[1] == '\0');
+    return on;
+}
+
 static bool b243_r2_enabled() {
     static const char* e = std::getenv("BONSAI2_B243_R2");
     static const bool on = !(e != nullptr && e[0] == '0' && e[1] == '\0');
@@ -1158,7 +1164,8 @@ static void enc_q35_attn_batched(id<MTLComputeCommandEncoder> e, const Q35Psos& 
                                  const Q35Layer& ly, id<MTLBuffer> qkv, id<MTLBuffer> attn_out,
                                  uint32_t B, const uint32_t* slot_ids, const uint32_t* positions,
                                  uint32_t max_seq, uint32_t kv_slot_halfs,
-                                 id<MTLBuffer> q_rot, id<MTLBuffer> part) {
+                                 id<MTLBuffer> q_rot, id<MTLBuffer> part,
+                                 bool concurrent_enc = false) {
     const uint32_t qkv_stride = hdr.nh * 512u + 2u * hdr.nkv * 256u;
     const uint32_t o_stride   = hdr.nh * 256u;
     const NSUInteger slot_bytes = NSUInteger(kv_slot_halfs) * 2u;
@@ -1184,6 +1191,7 @@ static void enc_q35_attn_batched(id<MTLComputeCommandEncoder> e, const Q35Psos& 
         [e setBytes:sid length:sizeof(sid) atIndex:7];
         [e setBytes:posv length:sizeof(posv) atIndex:8];
         [e dispatchThreadgroups:MTLSizeMake(hdr.nh, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        if (concurrent_enc) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
         const uint32_t nsplits = q35_split_n(positions[0]);
         [e setComputePipelineState:ps.split_slot_mh];
         [e setBuffer:q_rot offset:0 atIndex:0];
@@ -1194,6 +1202,7 @@ static void enc_q35_attn_batched(id<MTLComputeCommandEncoder> e, const Q35Psos& 
         [e setBytes:sid length:sizeof(sid) atIndex:6];
         [e setBytes:posv length:sizeof(posv) atIndex:7];
         [e dispatchThreadgroups:MTLSizeMake(hdr.nkv, nsplits, B) threadsPerThreadgroup:MTLSizeMake(192, 1, 1)];
+        if (concurrent_enc) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
         [e setComputePipelineState:ps.split_reduce32];
         [e setBuffer:part offset:0 atIndex:0];
         [e setBuffer:qkv offset:0 atIndex:1];
@@ -1204,6 +1213,7 @@ static void enc_q35_attn_batched(id<MTLComputeCommandEncoder> e, const Q35Psos& 
         [e setBytes:&stride length:sizeof(stride) atIndex:5];
         [e dispatchThreadgroups:MTLSizeMake(hdr.nh, B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         if (all_long) return;
+        if (concurrent_enc) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
         // Mixed batch: rows at pos < 256 must use the exact B=1 scalar qwen35_full_attn
         // path (same kernel/arithmetic as the base M=1 decode); re-run those rows after
         // the Split-KV pass so their K/V append + attn_out overwrite the Split-KV result.
@@ -1234,7 +1244,8 @@ static void enc_q35_attn_batched_pair(id<MTLComputeCommandEncoder> e, const Q35P
                                       const Q35Layer& ly, id<MTLBuffer> qkv, id<MTLBuffer> attn_out,
                                       uint32_t npairs, const uint32_t* row_slots, const uint32_t* row_pos,
                                       uint32_t max_seq, uint32_t kv_slot_halfs,
-                                      id<MTLBuffer> q_rot, id<MTLBuffer> part) {
+                                      id<MTLBuffer> q_rot, id<MTLBuffer> part,
+                                      bool concurrent_enc = false) {
     const uint32_t M = 2u * npairs;
     const uint32_t qkv_stride = hdr.nh * 512u + 2u * hdr.nkv * 256u;
     const uint32_t o_stride   = hdr.nh * 256u;
@@ -1259,6 +1270,7 @@ static void enc_q35_attn_batched_pair(id<MTLComputeCommandEncoder> e, const Q35P
         [e setBytes:&ap length:sizeof(ap) atIndex:6];
         [e setBytes:rs length:sizeof(rs) atIndex:7];
         [e dispatchThreadgroups:MTLSizeMake(hdr.nh, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        if (concurrent_enc) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
         const uint32_t nsplits = q35_split_n(row_pos[0]);
         [e setComputePipelineState:ps.split_pair_slot_mh];
         [e setBuffer:q_rot offset:0 atIndex:0];
@@ -1268,6 +1280,7 @@ static void enc_q35_attn_batched_pair(id<MTLComputeCommandEncoder> e, const Q35P
         [e setBytes:&nsplits length:sizeof(nsplits) atIndex:5];
         [e setBytes:rs length:sizeof(rs) atIndex:6];
         [e dispatchThreadgroups:MTLSizeMake(hdr.nkv, nsplits, M) threadsPerThreadgroup:MTLSizeMake(192, 1, 1)];
+        if (concurrent_enc) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
         [e setComputePipelineState:ps.split_reduce32];
         [e setBuffer:part offset:0 atIndex:0];
         [e setBuffer:qkv offset:0 atIndex:1];
@@ -1278,6 +1291,7 @@ static void enc_q35_attn_batched_pair(id<MTLComputeCommandEncoder> e, const Q35P
         [e setBytes:&stride length:sizeof(stride) atIndex:5];
         [e dispatchThreadgroups:MTLSizeMake(hdr.nh, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         if (!any_short) return;
+        if (concurrent_enc) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
     }
     [e setComputePipelineState:ps.full_attn];
     for (uint32_t p = 0u; p < npairs; ++p) {
@@ -1294,6 +1308,7 @@ static void enc_q35_attn_batched_pair(id<MTLComputeCommandEncoder> e, const Q35P
             [e setBuffer:ly.q_norm offset:0 atIndex:4]; [e setBuffer:ly.k_norm offset:0 atIndex:5];
             [e setBytes:&ap length:sizeof(ap) atIndex:6];
             [e dispatchThreadgroups:MTLSizeMake(hdr.nh, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            if (concurrent_enc && j == 0u) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
         }
     }
 }
@@ -3515,7 +3530,8 @@ int main(int argc, char** argv) { @autoreleasepool {
         auto enc_layers = [&](id<MTLComputeCommandEncoder> e, uint32_t M, uint32_t pos, int mode, uint32_t snap_mode = 0u,
                               const uint32_t* b_slots = nullptr, const uint32_t* b_pos = nullptr,
                               int64_t kv_off_override = -1, const uint32_t* b_pair_alt = nullptr,
-                              const uint32_t* b_gdn_slots = nullptr) {
+                              const uint32_t* b_gdn_slots = nullptr, bool concurrent_enc = false) {
+            auto barr = [&]() { if (concurrent_enc) [e memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
             bool saved_snaps = false;
             const NSUInteger koff = (kv_off_override >= 0)
                 ? NSUInteger(kv_off_override) : NSUInteger(solo_slot) * kv_slice_bytes;
@@ -3575,6 +3591,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                     [e setBytes:&p2 length:sizeof(p2) atIndex:6];
                     [e setBytes:&p3 length:sizeof(p3) atIndex:7];
                     [e dispatchThreadgroups:MTLSizeMake((conv_dim + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    barr();
                     for (uint32_t p = 0u; p < npairs; ++p) {
                         const uint32_t sl = gdn_row[2u * p];
                         const uint32_t alt = b_pair_alt[p];
@@ -3604,6 +3621,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                     [e setBuffer:ly.conv_pool offset:0 atIndex:2]; [e setBuffer:conv_out offset:0 atIndex:3];
                     [e setBytes:cp_b length:sizeof(cp_b) atIndex:4]; [e setBytes:sl8 length:sizeof(sl8) atIndex:5];
                     [e dispatchThreadgroups:MTLSizeMake((conv_dim + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    barr();
                     // Per-slot recurrent step: dispatch the existing M=1 gdn_recurrent_norm_q35
                     // once per row on its own slot slice (s_in = s_out = slot_ids[b], row b
                     // buffer offsets). Reusing the exact B=1 kernel (same H2 8-lane regstate
@@ -3611,6 +3629,8 @@ int main(int argc, char** argv) { @autoreleasepool {
                     // base M=1 decode; a row-parallel batched variant was measured to differ
                     // by 1-ULP on rare near-tie rows under mathMode fast (DEAD_ENDS), so the
                     // exact path reuses the M=1 kernel indexed by slot_id[b] + row.
+                    // On the concurrent encoder, all B independent slot dispatches overlap
+                    // without inter-slot barriers, merging 8/20 wave tails bit-exactly.
                     for (uint32_t bb = 0u; bb < Mm; ++bb) {
                         const uint32_t sl = b_slots[bb];
                         uint32_t so_row[4] = {sl, sl, sl, sl};
@@ -3732,30 +3752,44 @@ int main(int argc, char** argv) { @autoreleasepool {
                     continue;
                 }
                 enc_norm(e, ps, x_buf, (i == 0 || mode != 0) ? nil : proj_out, ly.in_norm, norm_buf, M, D, hdr.eps);
+                barr();
                 if (ly.is_linear) {
                     enc_fwht(e, ps, norm_buf, ly.gdn_signs, rot_buf, gs_buf, M, D, hdr.had_block, 0u);
+                    barr();
                     enc_q2_pair(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.in_qkv, qkv_buf, ly.in_z, z_buf, M, prefill_fp16, exact_rows);
                     do_ab(e, ly, M);
+                    barr();
                     do_conv_rec(e, ly, M, snap_mode, saved_snaps, i);
+                    barr();
                     enc_fwht(e, ps, attn_out, ly.out_signs, rot_buf, gs_buf, M, vd, hdr.had_block, 0u);
+                    barr();
                     enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.out_proj, proj_out, M, prefill_fp16, exact_rows);
+                    barr();
                 } else {
                     enc_fwht(e, ps, norm_buf, ly.qkv_signs, rot_buf, gs_buf, M, D, hdr.had_block, 0u);
+                    barr();
                     enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.qkv_proj, qkv_buf, M, prefill_fp16, exact_rows);
+                    barr();
                     if (b_slots != nullptr && b_pair_alt != nullptr)
                         enc_q35_attn_batched_pair(e, ps, hdr, ly, qkv_buf, attn_out, M >> 1, b_slots, b_pos, max_seq,
-                                                  kv_slice_halfs, attn_qrot, attn_part);
+                                                  kv_slice_halfs, attn_qrot, attn_part, concurrent_enc);
                     else if (b_slots != nullptr)
                         enc_q35_attn_batched(e, ps, hdr, ly, qkv_buf, attn_out, M, b_slots, b_pos, max_seq,
-                                             kv_slice_halfs, attn_qrot, attn_part);
+                                             kv_slice_halfs, attn_qrot, attn_part, concurrent_enc);
                     else
                         enc_q35_attn(e, ps, hdr, ly, qkv_buf, attn_out, M, pos, max_seq, attn_qrot, attn_part, koff);
+                    barr();
                     enc_fwht(e, ps, attn_out, ly.o_signs, rot_buf, gs_buf, M, hdr.nh * hdr.hd, hdr.had_block, 0u);
+                    barr();
                     enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.o_proj, proj_out, M, prefill_fp16, exact_rows);
+                    barr();
                 }
                 enc_norm(e, ps, x_buf, proj_out, ly.post_norm, norm_buf, M, D, hdr.eps);
+                barr();
                 enc_fwht(e, ps, norm_buf, ly.gu_signs, rot_buf, gs_buf, M, D, hdr.had_block, 0u);
+                barr();
                 enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.gu_proj, gu_buf, M, prefill_fp16, exact_rows);
+                barr();
                 {
                     Q35FwhtParams fp{M, Dff, hdr.had_block, 0u, inv_sqrt_had, 0, 0, 0};
                     [e setComputePipelineState:ps.swiglu_fwht];
@@ -3764,7 +3798,9 @@ int main(int argc, char** argv) { @autoreleasepool {
                     [e setBytes:&fp length:sizeof(fp) atIndex:4];
                     [e dispatchThreadgroups:MTLSizeMake(Dff / hdr.had_block, M, 1) threadsPerThreadgroup:MTLSizeMake(hdr.had_block >> 2, 1, 1)];
                 }
+                barr();
                 enc_q2(e, ps, rot_buf, gs_buf, xq_buf, sx_buf, ly.down_proj, proj_out, M, prefill_fp16, exact_rows);
+                barr();
             }
         };
 
@@ -3772,8 +3808,9 @@ int main(int argc, char** argv) { @autoreleasepool {
         // up to 4 (existing m4 / m3 / m2 / m1 kernels, arithmetic identical per row to
         // the B=1 lm_head argmax), with X/GS/tv/ti/out_tok offset by row0. For M<=4 this
         // is exactly the previous single-block dispatch.
-        auto enc_lm_arg_mt = [&](id<MTLComputeCommandEncoder> e, uint32_t M) {
+        auto enc_lm_arg_mt = [&](id<MTLComputeCommandEncoder> e, uint32_t M, bool concurrent_enc = false) {
             enc_fwht(e, ps, norm_buf, lm_signs, rot_buf, gs_buf, M, D, hdr.had_block, 0u);
+            if (concurrent_enc) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
             uint32_t vp[2] = {V, D};
             // W7-T1 + W7-T2: b243 exact single-pass M=5..8 lm_head (one weight pass) wins
             // over block decomposition; M<=4 / v1 M=5..7 use the exact block schedule.
@@ -3790,6 +3827,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                 [e setBuffer:gs_buf offset:0 atIndex:6]; [e setBytes:vp length:sizeof(vp) atIndex:7];
                 [e setBuffer:g_b243_lut offset:0 atIndex:8];
                 [e dispatchThreadgroups:MTLSizeMake(ntgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(rpt * 8u, 1, 1)];
+                if (concurrent_enc) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
                 [e setComputePipelineState:ps.arg_red_mt];
                 [e setBuffer:tg_v offset:0 atIndex:0]; [e setBuffer:tg_i offset:0 atIndex:1];
                 [e setBuffer:out_tok offset:0 atIndex:2]; [e setBytes:&ntgs length:sizeof(ntgs) atIndex:3];
@@ -3807,6 +3845,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                 [e setBuffer:tg_i offset:0 atIndex:4]; [e setBuffer:gs_buf offset:0 atIndex:5];
                 [e setBytes:vp length:sizeof(vp) atIndex:6];
                 [e dispatchThreadgroups:MTLSizeMake(ntgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(rpt * 8u, 1, 1)];
+                if (concurrent_enc) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
                 [e setComputePipelineState:ps.arg_red_mt];
                 [e setBuffer:tg_v offset:0 atIndex:0]; [e setBuffer:tg_i offset:0 atIndex:1];
                 [e setBuffer:out_tok offset:0 atIndex:2]; [e setBytes:&ntgs length:sizeof(ntgs) atIndex:3];
@@ -3847,6 +3886,7 @@ int main(int argc, char** argv) { @autoreleasepool {
 
                 }
                 [e dispatchThreadgroups:MTLSizeMake(ntgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(rpt * 8u, 1, 1)];
+                if (concurrent_enc) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
                 [e setComputePipelineState:ps.arg_red_mt];
                 [e setBuffer:tg_v offset:tvo atIndex:0]; [e setBuffer:tg_i offset:tvo atIndex:1];
                 [e setBuffer:out_tok offset:NSUInteger(r0) * 4u atIndex:2]; [e setBytes:&ntgs length:sizeof(ntgs) atIndex:3];
@@ -4132,14 +4172,19 @@ int main(int argc, char** argv) { @autoreleasepool {
             for (uint32_t k = 0u; k < M; ++k) tb[k] = in_toks[k];
             outs.assign(M, 0u);
             @autoreleasepool {
+                const bool conc = concurrent_gdn_enabled();
                 id<MTLCommandBuffer> cb = [q commandBuffer];
-                id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+                id<MTLComputeCommandEncoder> e = conc
+                    ? [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
+                    : [cb computeCommandEncoder];
                 enc_embed(e, tok_buf, 0, M);
+                if (conc) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
                 enc_fwht(e, ps, x_buf, emb_signs, x_buf, gs_buf, M, D, hdr.had_block, 1u);
-                enc_layers(e, M, 0u, 0, 0u, row_slots, row_pos, 0, pair_alt, gdn_slots);
+                if (conc) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                enc_layers(e, M, 0u, 0, 0u, row_slots, row_pos, 0, pair_alt, gdn_slots, conc);
                 enc_norm(e, ps, x_buf, proj_out, final_norm, norm_buf, M, D, hdr.eps);
-                enc_fwht(e, ps, norm_buf, lm_signs, rot_buf, gs_buf, M, D, hdr.had_block, 0u);
-                enc_lm_arg_mt(e, M);
+                if (conc) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                enc_lm_arg_mt(e, M, conc);
                 [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
                 ms = ([cb GPUEndTime] - [cb GPUStartTime]) * 1e3;
                 const uint32_t* ot = static_cast<const uint32_t*>(out_tok.contents);
@@ -5056,14 +5101,19 @@ int main(int argc, char** argv) { @autoreleasepool {
                 for (uint32_t k = 0; k < B; ++k) tb[k] = in_toks[k];
                 outs.assign(B, 0u);
                 @autoreleasepool {
+                    const bool conc = concurrent_gdn_enabled();
                     id<MTLCommandBuffer> cb = [q commandBuffer];
-                    id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+                    id<MTLComputeCommandEncoder> e = conc
+                        ? [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
+                        : [cb computeCommandEncoder];
                     enc_embed(e, tok_buf, 0, B);
+                    if (conc) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
                     enc_fwht(e, ps, x_buf, emb_signs, x_buf, gs_buf, B, D, hdr.had_block, 1u);
-                    enc_layers(e, B, 0u, 0, 0u, slids, poss, 0);
+                    if (conc) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    enc_layers(e, B, 0u, 0, 0u, slids, poss, 0, nullptr, nullptr, conc);
                     enc_norm(e, ps, x_buf, proj_out, final_norm, norm_buf, B, D, hdr.eps);
-                    enc_fwht(e, ps, norm_buf, lm_signs, rot_buf, gs_buf, B, D, hdr.had_block, 0u);
-                    enc_lm_arg_mt(e, B);
+                    if (conc) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    enc_lm_arg_mt(e, B, conc);
                     [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
                     ms = ([cb GPUEndTime] - [cb GPUStartTime]) * 1e3;
                     const uint32_t* ot = static_cast<const uint32_t*>(out_tok.contents);
@@ -8185,14 +8235,19 @@ int main(int argc, char** argv) { @autoreleasepool {
                     for (uint32_t k = 0; k < B; ++k) tb[k] = intoks[k];
                     outs.assign(B, 0u);
                     @autoreleasepool {
+                        const bool conc = concurrent_gdn_enabled();
                         id<MTLCommandBuffer> cb = [q commandBuffer];
-                        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+                        id<MTLComputeCommandEncoder> e = conc
+                            ? [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
+                            : [cb computeCommandEncoder];
                         enc_embed(e, tok_buf, 0, B);
+                        if (conc) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
                         enc_fwht(e, ps, x_buf, emb_signs, x_buf, gs_buf, B, D, hdr.had_block, 1u);
-                        enc_layers(e, B, 0u, 0, 0u, slids, poss, 0);
+                        if (conc) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                        enc_layers(e, B, 0u, 0, 0u, slids, poss, 0, nullptr, nullptr, conc);
                         enc_norm(e, ps, x_buf, proj_out, final_norm, norm_buf, B, D, hdr.eps);
-                        enc_fwht(e, ps, norm_buf, lm_signs, rot_buf, gs_buf, B, D, hdr.had_block, 0u);
-                        enc_lm_arg_mt(e, B);
+                        if (conc) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                        enc_lm_arg_mt(e, B, conc);
                         [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
                         ms = ([cb GPUEndTime] - [cb GPUStartTime]) * 1e3;
                         const uint32_t* ot = static_cast<const uint32_t*>(out_tok.contents);
