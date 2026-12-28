@@ -815,17 +815,18 @@ inline void q35_b243_int8row_mpp_impl(
     const device half* sRow = S + ulong(g_row) * ng;
     for (uint g = 0u; g < ng; ++g) {
         uint fu = 0u, kw = 0u;
-        uint4 b1_0 = uint4(0u);
+        uint q1_y = 0u, l30_y = 0u;
         const device uint2* wq = reinterpret_cast<const device uint2*>(waRow + g * 6u);
         if (valid_row) {
             const int f = int(clamp(rint(float(sRow[g]) * inv_sma), 0.0f, 127.0f));
             fu = uint(f);
             kw = 0x80808080u - fu * 0x01010101u;
-            // Phase 1: unpack first 64 codes -> d0v[0..3] and stage codes 64..79 in b1_0
-            // so B1 is never touched until after op.run on tB0 (removes the 3rd barrier).
+            // Phase 1 (13 LUT loads, 16 scale ops): unpack exact 64 codes -> d0v[0..3].
+            // Carry only q1.y and L30.y (2 uints) across op.run(tB0) for Phase 2.
             const uint2 q0 = wq[0], q1 = wq[1];
+            q1_y = q1.y;
             const uchar4 ba0 = as_type<uchar4>(q0.x), ba1 = as_type<uchar4>(q0.y);
-            const uchar4 ba2 = as_type<uchar4>(q1.x), ba3 = as_type<uchar4>(q1.y);
+            const uchar4 ba2 = as_type<uchar4>(q1.x);
             B243U5 u = b243_mpp_block4(lut[ba0.x], lut[ba0.y], lut[ba0.z], lut[ba0.w], fu, kw);
             d0v[0] = uint4(u.a, u.b, u.c, u.d);
             uint c0 = u.e;
@@ -834,10 +835,9 @@ inline void q35_b243_int8row_mpp_impl(
             c0 = u.d; uint c1 = u.e;
             u = b243_mpp_block4(lut[ba2.x], lut[ba2.y], lut[ba2.z], lut[ba2.w], fu, kw);
             d0v[2] = uint4(c0, c1, u.a, u.b);
-            c0 = u.c; c1 = u.d; uint c2 = u.e;
-            u = b243_mpp_block4(lut[ba3.x], lut[ba3.y], lut[ba3.z], lut[ba3.w], fu, kw);
-            d0v[3] = uint4(c0, c1, c2, u.a);
-            b1_0 = uint4(u.b, u.c, u.d, u.e);
+            const uint2 L30 = lut[q1_y & 0xffu];
+            l30_y = L30.y;
+            d0v[3] = uint4(u.c, u.d, u.e, b243_mpp_scale(L30.x, fu, kw));
         } else {
             d0v[0] = uint4(0u); d0v[1] = uint4(0u); d0v[2] = uint4(0u); d0v[3] = uint4(0u);
         }
@@ -845,9 +845,15 @@ inline void q35_b243_int8row_mpp_impl(
         auto mA0s = tA.slice(int(g * 128u), m0);
         op.run(mA0s, tB0, acc);
         if (valid_row) {
-            // Phase 2: write B1 only after B0 MMA starts; Barrier 1 already fenced
-            // the previous iteration's B1 MMA, so overlapping B1 writes is race-free.
-            d1v[0] = b1_0;
+            // Phase 2 (13 LUT loads, 16 scale ops): unpack remaining 64 codes -> d1v[0..3]
+            // while other SIMD groups finish op.run(tB0). Barrier 1 already fenced prev B1.
+            const uchar4 ba3 = as_type<uchar4>(q1_y);
+            const uint2 L31 = lut[ba3.y], L32 = lut[ba3.z], L33 = lut[ba3.w];
+            d1v[0] = uint4(
+                b243_mpp_scale((l30_y >> 24) | (L31.x << 8), fu, kw),
+                b243_mpp_scale((L31.y >> 16) | (L32.x << 16), fu, kw),
+                b243_mpp_scale((L32.y >> 8) | (L33.x << 24), fu, kw),
+                b243_mpp_scale(L33.y, fu, kw));
             const uint2 q2 = wq[2];
             const uint tail = uint(wbRow[g]);
             const uchar4 ba4 = as_type<uchar4>(q2.x), ba5 = as_type<uchar4>(q2.y);
