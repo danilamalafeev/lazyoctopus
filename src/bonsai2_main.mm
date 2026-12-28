@@ -3474,7 +3474,7 @@ int main(int argc, char** argv) { @autoreleasepool {
         const bool gdn_wy_ready = gdn_wy_enabled && ps.gdn_wy_prep_qk != nil && ps.gdn_wy_wu != nil && ps.gdn_wy_rec != nil;
         const std::size_t gdn_wy_ws_halfs =
             std::size_t(8u) * hdr.nk * (4096u + 4096u + 1024u + 1024u) +
-            std::size_t(8u) * hdr.nv * (1024u + 4096u + 4096u + 4096u + 64u + 8u);
+            std::size_t(8u) * hdr.nv * (1024u + 4096u + 4096u + 128u + 8u);
         id<MTLBuffer> gdn_wy_ws = gdn_wy_ready ? mk(gdn_wy_ws_halfs * 2u) : nil;
         const uint32_t lm_tgs = (V + 7u) / 8u;
         // W6-T2: batched decode M=B (up to 4) writes per-row lm_head partials; size the
