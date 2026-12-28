@@ -617,12 +617,12 @@ static void enc_q2(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MTLBuff
         }
     }
     if (pr.b243) {
-        // W8-T2: M=8 batched-decode narrow MPP matmul2d (int2b_format TG weights, exact
-        // ternary trits, FP32 per-group scale epilogue). --batch-exact-scalar restores
-        // the Wave-7 scalar M=8 GEMV for literal bit-identity to B=1.
-        if (exact_rows && row0 == 0u && M == 8u && !g_batch_exact_scalar && !g_m8_scalar_verify &&
+        // W8-T2 + W9-1 H1b: M=6..8 batched-decode narrow MPP matmul2d (int2b_format TG
+        // weights, exact ternary trits, FP32 per-group scale epilogue). --batch-exact-scalar
+        // restores the Wave-7 scalar GEMV for literal bit-identity to B=1.
+        if (exact_rows && row0 == 0u && M >= 6u && M <= 8u && !g_batch_exact_scalar && !g_m8_scalar_verify &&
             ps.q2_mpp_v2_m8 != nil && (pr.N & 31u) == 0u && g_v2_int2_lut != nil) {
-            Q35NarrowParams np{8u, pr.N, pr.K, ng};
+            Q35NarrowParams np{M, pr.N, pr.K, ng};
             [e setComputePipelineState:ps.q2_mpp_v2_m8];
             [e setBuffer:x offset:0 atIndex:0];
             [e setBuffer:pr.wa offset:0 atIndex:1];
@@ -717,12 +717,12 @@ static void enc_q2(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MTLBuff
         }
         return;
     }
-    // W8-T2: M=8 batched-decode narrow MPP matmul2d (v1 2-bit SWAR -> int2b_format TG
-    // weights, exact ternary trits, FP32 per-group scale epilogue). --batch-exact-scalar
-    // restores the Wave-7 scalar M=8 GEMV.
-    if (exact_rows && row0 == 0u && M == 8u && !g_batch_exact_scalar && !g_m8_scalar_verify &&
+    // W8-T2 + W9-1 H1b: M=5..8 batched-decode narrow MPP matmul2d (v1 2-bit SWAR ->
+    // int2b_format TG weights, exact ternary trits, FP32 per-group scale epilogue).
+    // --batch-exact-scalar restores the Wave-7 scalar GEMV.
+    if (exact_rows && row0 == 0u && M >= 5u && M <= 8u && !g_batch_exact_scalar && !g_m8_scalar_verify &&
         ps.q2_mpp_v1_m8 != nil && (pr.N & 31u) == 0u && g_v1_int2_lut != nil) {
-        Q35NarrowParams np{8u, pr.N, pr.K, ng};
+        Q35NarrowParams np{M, pr.N, pr.K, ng};
         [e setComputePipelineState:ps.q2_mpp_v1_m8];
         [e setBuffer:x offset:0 atIndex:0];
         [e setBuffer:pr.w offset:0 atIndex:1];
@@ -893,8 +893,10 @@ static void enc_q2_pair(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MT
     if (pr1.b243 || pr2.b243) {
         if (!pr1.b243 || !pr2.b243 || pr1.K != pr2.K)
             throw std::runtime_error("BQ350002 Base-243: pair kernel requires matched Base-243 projections");
-        // W7-T1 + W7-T2: single-pass exact M=5..8 GEMV for each projection (weight/LUT once).
-        if (exact_rows && row0 == 0u && M >= 5u && M <= 8u && b243_mt_single_enabled()) {
+        // W7-T1 + W7-T2 + W9-1 H1b: single-pass M=5..8 (narrow MPP M=6..8 or exact scalar M=5..8).
+        if (exact_rows && row0 == 0u && M >= 5u && M <= 8u &&
+            (b243_mt_single_enabled() ||
+             (M >= 6u && !g_batch_exact_scalar && !g_m8_scalar_verify && ps.q2_mpp_v2_m8 != nil))) {
             enc_q2(e, ps, x, gs, xq, sx, pr1, y1, M, prefill_fp16, true, 0u);
             enc_q2(e, ps, x, gs, xq, sx, pr2, y2, M, prefill_fp16, true, 0u);
             return;
@@ -942,6 +944,13 @@ static void enc_q2_pair(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, id<MT
         }
         enc_q2(e, ps, x, gs, xq, sx, pr1, y1, M, prefill_fp16, exact_rows, row0);
         enc_q2(e, ps, x, gs, xq, sx, pr2, y2, M, prefill_fp16, exact_rows, row0);
+        return;
+    }
+    // W9-1 H1b: v1 narrow MPP matmul2d for M=5..8 (delegates to enc_q2).
+    if (exact_rows && row0 == 0u && M >= 5u && M <= 8u && !g_batch_exact_scalar && !g_m8_scalar_verify &&
+        ps.q2_mpp_v1_m8 != nil && (pr1.N & 31u) == 0u && (pr2.N & 31u) == 0u && g_v1_int2_lut != nil) {
+        enc_q2(e, ps, x, gs, xq, sx, pr1, y1, M, prefill_fp16, true, 0u);
+        enc_q2(e, ps, x, gs, xq, sx, pr2, y2, M, prefill_fp16, true, 0u);
         return;
     }
     // W7-T3: v1 single-pass exact M=6/8 GEMV for each projection (one weight pass).
