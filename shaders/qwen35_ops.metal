@@ -4001,8 +4001,8 @@ kernel void gemv_q4_g32_q35_m8(
     { float a = a7; a += simd_shuffle_xor(a, 4u); a += simd_shuffle_xor(a, 2u); a += simd_shuffle_xor(a, 1u); if (sl == 0u) Y[7u * p.N + row] = half(a); }
 }
 
-// 3a. W7: batched attention prep for up to 8 rows (row slot/pos tables passed as 16 uints).
-struct Q35RowSlots { uint slot[8]; uint pos[8]; };
+// 3a. W7/W9: batched attention prep for up to 16 rows (row slot/pos tables passed as 32 uints).
+struct Q35RowSlots { uint slot[16]; uint pos[16]; };
 kernel void qwen35_attn_prep_batched8(
     device const half*      QKV      [[buffer(0)]],
     device half*            K_cache  [[buffer(1)]],
@@ -4167,6 +4167,45 @@ kernel void gdn_conv_silu_batched8_q35(
         ci[2u * C + c] = half(x);
         if (paired != 0u && (r & 1u) == 0u) {
             device half* ca = conv_pool + ulong(alts[r >> 1]) * slot_stride;
+            ca[0u * C + c] = half(s1);
+            ca[1u * C + c] = half(s2);
+            ca[2u * C + c] = half(x);
+        }
+    }
+}
+
+// 3d. W9-5: batched paired causal conv1d + SiLU for up to 16 rows (npairs <= 8).
+struct Q35ConvPair16 { uint slots[16]; uint alts[8]; };
+kernel void gdn_conv_silu_batched16_q35(
+    device const half*       qkv       [[buffer(0)]], // [M, conv_dim]
+    device const float*      conv_w    [[buffer(1)]],
+    device half*             conv_pool [[buffer(2)]],
+    device half*             out       [[buffer(3)]],
+    constant uint4&          p0        [[buffer(4)]], // {M, C, paired, 0}
+    constant Q35ConvPair16&  meta      [[buffer(5)]],
+    uint                     c         [[thread_position_in_grid]]
+) {
+    const uint M = p0.x, C = p0.y, paired = p0.z;
+    if (c >= C) return;
+    const ulong slot_stride = 3ul * ulong(C);
+    const float w0 = conv_w[ulong(c) * 4u + 0u];
+    const float w1 = conv_w[ulong(c) * 4u + 1u];
+    const float w2 = conv_w[ulong(c) * 4u + 2u];
+    const float w3 = conv_w[ulong(c) * 4u + 3u];
+    for (uint r = 0u; r < M; ++r) {
+        const ulong so_off = ulong(meta.slots[r]) * slot_stride;
+        device half* ci = conv_pool + so_off;
+        const float s0 = float(ci[0u * C + c]);
+        const float s1 = float(ci[1u * C + c]);
+        const float s2 = float(ci[2u * C + c]);
+        const float x = float(qkv[ulong(r) * C + c]);
+        const float y = s0 * w0 + s1 * w1 + s2 * w2 + x * w3;
+        out[ulong(r) * C + c] = half(y / (1.0f + exp(-y)));
+        ci[0u * C + c] = half(s1);
+        ci[1u * C + c] = half(s2);
+        ci[2u * C + c] = half(x);
+        if (paired != 0u && (r & 1u) == 0u) {
+            device half* ca = conv_pool + ulong(meta.alts[r >> 1]) * slot_stride;
             ca[0u * C + c] = half(s1);
             ca[1u * C + c] = half(s2);
             ca[2u * C + c] = half(x);

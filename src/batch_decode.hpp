@@ -72,8 +72,10 @@ struct BatchStepPlan {
 class HybridScheduler {
 public:
     HybridScheduler(uint32_t resident_slots, uint32_t max_batch, uint32_t prefill_chunk,
-                    uint32_t eos_token_id, bool interleave_prefill = true)
+                    uint32_t eos_token_id, bool interleave_prefill = true,
+                    uint32_t chunk_align = 256u)
         : resident_(resident_slots), max_batch_(max_batch), chunk_(prefill_chunk),
+          chunk_align_(chunk_align ? chunk_align : 256u),
           eos_(eos_token_id), interleave_(interleave_prefill) {
         slot_used_.assign(resident_, false);
     }
@@ -87,9 +89,9 @@ public:
     }
 
     // True if the prompt should be split into chunks under the B=1 chunk gate:
-    // prefill_chunk > 0, C % 256 == 0, P > C and P % 256 == 0 (same rule as run_step).
+    // prefill_chunk > 0, C % 256 == 0, P > C and P % chunk_align == 0 (same rule as run_step).
     bool chunked_prompt(uint32_t P) const {
-        return chunk_ > 0u && (chunk_ % 256u) == 0u && P > chunk_ && (P % 256u) == 0u;
+        return chunk_ > 0u && (chunk_ % 256u) == 0u && P > chunk_ && (P % chunk_align_) == 0u;
     }
 
     bool all_done() const {
@@ -297,7 +299,7 @@ private:
         }
     }
 
-    uint32_t resident_ = 4, max_batch_ = 8, chunk_ = 512, eos_ = 0;
+    uint32_t resident_ = 4, max_batch_ = 8, chunk_ = 512, chunk_align_ = 256, eos_ = 0;
     bool interleave_ = true;
     bool last_was_prefill_ = false;
     int decode_steps_ = 0;

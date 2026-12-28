@@ -184,8 +184,8 @@ static inline void enc_q4(id<MTLComputeCommandEncoder> e, id<MTLComputePipelineS
 }
 
 
-// W7-T3: multi-row Q4 GEMV dispatch for the batched MTP draft head (rows M <= 8 in one
-// weight pass using gemv_q4_g32_q35_m4 / _m8; M=1/2 keep the m1/m2 kernels unchanged).
+// W7-T3 + W9-5: multi-row Q4 GEMV dispatch for the batched MTP draft head (rows M <= 16:
+// chunks of <= 8 rows via gemv_q4_g32_q35_m1/m2/m4/m8; M <= 8 stays single-pass unchanged).
 static inline void enc_q4_mt(id<MTLComputeCommandEncoder> e,
                              id<MTLComputePipelineState> pso,
                              id<MTLComputePipelineState> pso_m2,
@@ -193,31 +193,21 @@ static inline void enc_q4_mt(id<MTLComputeCommandEncoder> e,
                              id<MTLComputePipelineState> pso_m8,
                              id<MTLBuffer> x, const Q4Proj& pr, id<MTLBuffer> y, uint32_t M) {
     struct LP { uint32_t M, N, K, num_g; };
-    if (M == 0u) return;
-    if (M == 1u) {
-        LP lp{1u, pr.N, pr.K, pr.K >> 5};
-        [e setComputePipelineState:pso];
-        [e setBuffer:x offset:0 atIndex:0]; [e setBuffer:pr.w offset:0 atIndex:1];
+    uint32_t done = 0u;
+    while (done < M) {
+        const uint32_t chunk = std::min<uint32_t>(8u, M - done);
+        const NSUInteger xoff = NSUInteger(done) * pr.K * 2u;
+        const NSUInteger yoff = NSUInteger(done) * pr.N * 2u;
+        id<MTLComputePipelineState> p = (chunk == 1u) ? pso : (chunk == 2u) ? pso_m2
+                                      : (chunk <= 4u) ? pso_m4 : pso_m8;
+        LP lp{chunk, pr.N, pr.K, pr.K >> 5};
+        [e setComputePipelineState:p];
+        [e setBuffer:x offset:xoff atIndex:0]; [e setBuffer:pr.w offset:0 atIndex:1];
         [e setBuffer:pr.s offset:0 atIndex:2]; [e setBuffer:pr.b offset:0 atIndex:3];
-        [e setBuffer:y offset:0 atIndex:4]; [e setBytes:&lp length:sizeof(lp) atIndex:5];
+        [e setBuffer:y offset:yoff atIndex:4]; [e setBytes:&lp length:sizeof(lp) atIndex:5];
         [e dispatchThreadgroups:MTLSizeMake((pr.N + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-        return;
+        done += chunk;
     }
-    if (M == 2u) {
-        LP lp{2u, pr.N, pr.K, pr.K >> 5};
-        [e setComputePipelineState:pso_m2];
-        [e setBuffer:x offset:0 atIndex:0]; [e setBuffer:pr.w offset:0 atIndex:1];
-        [e setBuffer:pr.s offset:0 atIndex:2]; [e setBuffer:pr.b offset:0 atIndex:3];
-        [e setBuffer:y offset:0 atIndex:4]; [e setBytes:&lp length:sizeof(lp) atIndex:5];
-        [e dispatchThreadgroups:MTLSizeMake((pr.N + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-        return;
-    }
-    LP lp{M, pr.N, pr.K, pr.K >> 5};
-    [e setComputePipelineState:(M <= 4u) ? pso_m4 : pso_m8];
-    [e setBuffer:x offset:0 atIndex:0]; [e setBuffer:pr.w offset:0 atIndex:1];
-    [e setBuffer:pr.s offset:0 atIndex:2]; [e setBuffer:pr.b offset:0 atIndex:3];
-    [e setBuffer:y offset:0 atIndex:4]; [e setBytes:&lp length:sizeof(lp) atIndex:5];
-    [e dispatchThreadgroups:MTLSizeMake((pr.N + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 }
 
 // W7-T3: batched MTP draft forward. R rows (<=8) belong to different active slots; each
