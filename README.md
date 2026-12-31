@@ -15,6 +15,7 @@ Zero-dependency C++20 + Metal 4.1 inference engine for 27B ternary `Qwen3.5` / `
 - **`61.4 tok/s`** single-stream decode (`B=1 + Adaptive MTP`, `pos=2048`, `v2 Base-243`) in **`6.95 GiB`** max RSS across `512–8192` (`1.41×` faster and `>2.1 GiB` smaller than official `mlx_vlm`; up to **`1.61×`** at `pos=8192`, **`55.1` vs `34.2 tok/s`**).
 - **`103.9 tok/s`** aggregate decode at `B=8` (`pos=512`, `v1 2-bit`) via Wave 8 narrow `int2b_format` MPP (**`3.48×`** vs single-stream `mlx_vlm`, **`10.15 GiB`** max RSS; **`86.9 tok/s`** at `pos=8192`).
 - **`603.1` / `639.3 tok/s`** live HTTP serve aggregate throughput (prompt+gen) at **`4×16K`** (`11.24 GiB`) and **`8×8K`** (`12.26 GiB`) concurrent slots (Wave 9 adaptive `1024/256` serve slicing lifts `v2 8×8K`/`4×16K` prefill **`1.17–1.18×`** vs fixed 256).
+- **Native zero-copy [`AsyncReasoning`](#asyncreasoning-zero-copy-virtualkv):** concurrent **Thinker + Writer** decoding via unrotated-K + on-the-fly RoPE `VirtualKV` (`0 B` KV copied) with live mid-thought injection; on **27B `v2` + Solo Adaptive MTP + `DualB2` Batched MTP (`K=1`)**, the recorded `17×23 → 17×24` demo drops from `13.36 s` (`31.0 tok/s`) to **`9.05 s` (`45.8 tok/s`, `1.48×`, `TTFA 928 ms`)**, while `MATH-500` `n=25` (NO-MTP baseline) speeds up **`TTFA p50` by `60.4×` (`4B`) / `3.57×` (`27B`)**.
 - **`0.0208% / 0.0207%` NRMSE** vs FP32 exact reference (`v1` / `v2`), **`100%` greedy agreement** (`128/128` at `B=8`, `16/16` exact & zero NIAH bleeds at `B=16`), **`279` unit gates**, and `MTL_SHADER_VALIDATION=1` clean.
 
 ## Live Demos
@@ -24,6 +25,9 @@ Real-time (`1.0×`) recordings from live `bonsai2_llm --serve` on an Apple M5 Pr
 - **16-slot swarm `B=16` (`v1 2-bit`, Wave 9 `BM=16`, 16 slots):** [▶ `demo_16_xmas_final.mp4`](demo_16_xmas_final.mp4) — 13.6 s, 16 concurrent slots crafting 48 New Year ornaments & wishes in one stream per slot (3 ornaments each, live glyph trajectory links), `Avg 106.6 | Peak 176.0 tok/s`, `1,433` tokens, `RSS 11.36 GiB`.
 - **Single-stream `B=1` (27B, `v2 Base-243` + MTP, 1 slot):** [▶ `demo_1_chat_final.mp4`](demo_1_chat_final.mp4) — 12.9 s, `59.4 tok/s`, `TTFT 441 ms`, `RSS 6.91 GiB`; live `LazySegTree` C++20 generation.
 - **8-slot swarm `B=8` (`v1 2-bit`, `8×8K`, 8 slots):** [▶ `demo_8_sorts_final.mp4`](demo_8_sorts_final.mp4) — 20.7 s, 8 concurrent sorting algorithms, `8/8 PASS 50/50`, `Avg 69.5 | Peak 80.0 tok/s`, `RSS 10.86 GiB`.
+- **AsyncReasoning 27B (`v2 Base-243` + MTP+DMTP, live mid-thought injection):** [▶ `media/bonsai_async_realtime.mp4`](media/bonsai_async_realtime.mp4) — 9.05 s real-time compute (11.25 s w/ hold), 1920×1080 60 fps, `45.8 tok/s` (`1.48×` vs `13.36 s` / `31.0 tok/s` NO-MTP), `TTFA 928 ms`, mid-flight redirect `17×23 → 17×24` (`step 22`), `10` mode checks (`3 yes / 7 no`), `\boxed{408}`, **`kv_bytes_copied: 0 B`**, `RSS 7.90 GiB`.
+
+[![AsyncReasoning 27B MTP+DMTP live mid-thought injection demo](media/bonsai_async_realtime.gif)](media/bonsai_async_realtime.mp4)
 
 [![16-slot B=16 Wave 9 BM=16 live demo](demo_16_xmas_final.gif)](demo_16_xmas_final.mp4)
 
@@ -203,6 +207,54 @@ flowchart LR
 | **`v2 BQ350002`** (Base-243, `1.75 bpw`) | `5.94 GB` | `6.12 GiB` / `8.98 GiB` | `B=1`, `B=1 + MTP`, memory-tight serve (`4×16K`, `8×8K`) | No (W8A8 only) | `./build/bq35_to_v2` (CPU-only from `v1`) |
 | **`v1 BQ350001`** (2-bit `g128`, `2.125 bpw`) | `7.20 GB` | `7.23 GiB` / `10.15 GiB` | `B=4 + MTP`, `B=8` aggregate throughput | Yes | `scripts/convert_bonsai2.py` (default) |
 
+## AsyncReasoning (Zero-Copy VirtualKV)
+
+Native C++20 / Metal port of `yandex-research/AsyncReasoning` inside `bonsai2_llm` — no PyTorch, no KV copies, and no re-prefill hacks when switching between **Thinker** and **Writer** or injecting mid-thought user corrections.
+
+- **Zero-copy `VirtualKVView` (`include/ternary/virtual_kv.hpp`):** stores **unrotated (pre-RoPE) Keys** in a shared physical pool and applies partial RoPE at `virtual_pos` on the fly inside the Metal attention kernel (`kv_bytes_copied = 0 B`).
+- **Exact GDN affine composition & `O(1)` rollback:** slot-indexed SSM state pool (`9` slots without `--mtp`, `12` slots with `--mtp`) with exact full-model VirtualKV parity (`vkv_diff = 0.000e+00`, `kv_copied = 0` on `4B` and `27B`; `ctest` `2/2 PASS`).
+- **Solo Adaptive MTP + `DualB2` Batched MTP (`K=1`):** accelerates `T_ONLY` / `W_ONLY` (`k=1..2`, `--draft-k 0`) and `DualB2` (`M=4: [t0, t_draft, w0, w_draft]` via `q2_b243_m4`, `lm_arg_b243_m4`, and `run_mtp_batched(R, 2)`), plus fused VKV prefill (`gdn_wy`), keeping exact `T_eq / W_eq` greedy parity vs NO-MTP.
+
+#### Fair `MATH-500` (`n=25`, NO-MTP baseline)
+
+Measured via `scripts/bench_async_reasoning.py` (`check_interval=20`, Writer-only `\boxed{}`, isolated `os.wait4` peak RSS, `kv_bytes_copied = 0 B` across all runs; raw JSON in `results/bench_async_4b_25_b3072.json` and `results/bench_async_27b_25.json`):
+
+| Model (Budget / `max_seq`) | Mode | `TTFA p50` (Speedup) | `TTFA p90` (Speedup) | Wall p50 / mean | `tok/s` (Writer) | Acc (`ok\|boxed`) | `eos` | Peak RSS |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `4B` (`3072 / 4096`) | Sync CoT | `20,262 ms` | `21,272 ms` | `21.14 / 17.27 s` | `145.7` (`18.0`) | `44.0%` (`11/11`) | `11/25` | `1,410 MB` |
+| `4B` (`3072 / 4096`) | Async (NO-MTP)* | **`335.5 ms` (`60.39×`)** | **`4,524 ms` (`4.70×`)** | `15.03 / 16.30 s` | `154.5` (`63.2`) | `60.0%` (`15/15`) | `13/25` | `1,804 MB` |
+| `27B v2` (`1024 / 3072`) | Sync CoT | `14,323 ms` | `30,348 ms` | `24.67 / 22.24 s` | `34.2` (`13.1`) | `60.0%` (`15/15`) | `14/25` | `6,220 MB` |
+| `27B v2` (`1024 / 3072`) | Async (NO-MTP) | **`4,010 ms` (`3.57×`)** | **`22,613 ms` (`1.34×`)** | `35.80 / 30.23 s` | `32.7` (`17.1`) | `52.0%` (`13/13`) | `13/25` | `7,395 MB` |
+
+<sub>`*4B Async NO-MTP recorded 3 subprocess errors out of 25 runs; KV overhead is +288 MB on 4B and +864 MB on 27B with 0 B KV copied. Full-sweep n=25 benchmarks above are NO-MTP baseline runs.`</sub>
+
+#### `27B v2` `AsyncReasoning` + MTP + `DualB2` DMTP (`--draft-k 0`, exact parity)
+
+Single-task exact-parity timings (`T_eq=True / W_eq=True` vs NO-MTP, `kv_bytes_copied = 0 B`, `Peak RSS 7.90 GiB` with 12 GDN slots + `266 MB` MTP weights):
+
+| Task | NO-MTP → MTP+DMTP | Speedup | Throughput | `TTFA` | Parity |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `17×23 → 17×24` (`inject@22`) | `9.78 s → 7.84 s` | **`1.25×`** | `44.0 tok/s` | `989 ms` | `T_eq / W_eq` |
+| `precalculus/807` | `17.63 s → 13.64 s` | **`1.29×`** | `48.5 tok/s` | `989 ms` | `T_eq / W_eq` |
+| `algebra/2584` | `16.87 s → 11.90 s` | **`1.42×`** | `48.2 tok/s` | `1,017 ms` | `T_eq / W_eq` |
+| `number_theory/572` | `17.11 s → 12.54 s` | **`1.36×`** | `47.8 tok/s` | — | `T_eq / W_eq` |
+| Demo trace (`17×23 → 17×24`, `\boxed{408}`) | `13.36 s → 9.05 s` | **`1.48×`** | **`45.8 tok/s`** | **`928 ms`** | `0 B` KV copied |
+
+```bash
+# 27B v2 AsyncReasoning + MTP+DMTP with live mid-thought injection
+./build/bonsai2_llm --model models/bonsai-2.5-27b-v2.bq35 --mtp models/bonsai-2.5-27b-mtp.bm2 \
+  --draft-k 0 --tokenizer "$TOKENIZER" --async-reasoning \
+  --prompt 'What is 17 * 23? Put your final answer within \boxed{}.' \
+  --ar-inject "22:Wait, change the problem to 17 * 24 instead." --max-new 512 --max-seq 3072
+
+# Interactive Rich TUI, MATH-500 harness, and VirtualKV parity CTest suite
+python3 scripts/async_live_demo.py --profile 27b
+python3 scripts/bench_async_reasoning.py --profile 27b --limit 25 --budget 1024 --max-seq 3072
+ctest --test-dir build --output-on-failure --verbose
+```
+
+Design & protocol spec: [`docs/ASYNC_REASONING_DESIGN.md`](docs/ASYNC_REASONING_DESIGN.md).
+
 ## Correctness & Verification
 
 | Gate | Result | Source |
@@ -323,26 +375,32 @@ Short-prompt (`64–96` tok, `temp=0`) LOCT comparison on the same Apple M5 Pro:
 
 ```text
 CMakeLists.txt             # Release build (runtime Metal library compilation)
-include/ternary/           # packers, dual-linear, transformer block headers
+include/ternary/           # packers, dual-linear, transformer block headers, virtual_kv.hpp
 src/
-  bonsai2_main.mm          # bonsai2_llm (BQ35 v1/v2, MTP, W8A8/FP16 prefill, B=2..16, --serve)
+  bonsai2_main.mm          # bonsai2_llm (BQ35 v1/v2, MTP, W8A8/FP16 prefill, B=2..16, --serve, --async-reasoning)
+  async_reasoning.hpp      # AsyncReasoning runtime (Thinker/Writer, ModeChk, injection, MTP+DMTP)
+  async_oracle.hpp         # full-model VirtualKV parity & mid-prefix injection oracles
   batch_decode.hpp         # hybrid multi-slot scheduler (adaptive prefill chunks + solo/batch decode)
   bonsai2_mtp.hpp          # BM2MTP01 Q4 g32 draft head + tail-only MTP prefill
   convert_bq35_v2.cpp      # bq35_to_v2: BQ350001 -> BQ350002 Base-243 converter
   llm_main.mm              # ternary_llm (LOCT v1/v2, SpecDec)
   bench_main.cpp / block_bench_main.cpp   # 279 verification checks
+tests/                     # ctest suites: test_virtual_kv_parity, test_user_injection_parity
 shaders/
-  qwen35_ops.metal         # FWHT/NOSX, GDN, Split-KV attention, M=1..16 GEMV, batched MTP
+  qwen35_ops.metal         # FWHT/NOSX, GDN, Split-KV + VirtualKV attention, M=1..16 GEMV, batched MTP
   qwen35_gdn_wy.metal      # C=32 3-kernel pure-TG Chunkwise WY MPP GDN prefill
   qwen35_mpp.metal         # Metal 4.0 OTF ternary -> INT8/FP16 matmul2d
   qwen35_mpp_narrow.metal  # Metal 4.1 int2b_format M=8/M=16 decode & fused lm_head argmax
 scripts/
   convert_bonsai2.py / convert_bonsai2_mtp.py / convert_bonsai.py / convert_bitnet.py
+  async_live_demo.py / bench_async_reasoning.py / record_async_demo.py
   bench_vs_mlx_final.py    # Release Closure interleaved MLX A/B + serve concurrency
   bench_my_mac.sh          # one-command community benchmark
   test_wave8_batched.py / test_batch_mtp.py / test_serve_slots8.py / test_swarm_e2e.py
   generate_readme_charts.py
+docs/ASYNC_REASONING_DESIGN.md
 docs/assets/               # light/dark README charts
+media/                     # AsyncReasoning 1080p60 real-time demo MP4 + GIF
 ```
 
 Detailed reports: [`.research/FINAL_BENCH_VS_MLX.md`](.research/FINAL_BENCH_VS_MLX.md) · [`.research/wave8_mma_report.md`](.research/wave8_mma_report.md) · [`.research/exp_172_root_cause.md`](.research/exp_172_root_cause.md) · [`.research/serve_batch_mtp_parity_fix.md`](.research/serve_batch_mtp_parity_fix.md).
