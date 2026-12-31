@@ -60,7 +60,10 @@ static constexpr uint32_t kArGdnSlotModePrompt = 5u;
 static constexpr uint32_t kArGdnSlotModeQ      = 6u;
 static constexpr uint32_t kArGdnSlotTmp0       = 7u;
 static constexpr uint32_t kArGdnSlotTmp1       = 8u;
-static constexpr uint32_t kArGdnNumSlots       = 9u;
+static constexpr uint32_t kArGdnSlotMtp0       = 9u;
+static constexpr uint32_t kArGdnSlotMtp1       = 10u;
+static constexpr uint32_t kArGdnSlotMtp2       = 11u;
+static constexpr uint32_t kArGdnNumSlots       = 12u;
 
 enum ArBlockId : int {
     AR_BLK_PROMPT      = 0,
@@ -260,6 +263,8 @@ struct ArGdnSinglePlan {
     bool     accum_affine  = false;
     bool     lazy_affine   = false;            // buffer (k,v,a,b) instead of eager gdn_aff_accum
     bool     skip_store    = false;            // skip writing dead S_out (DualB2 Writer)
+    bool     snap_mode     = false;            // save post-token m GDN snapshots into snap_slots[m]
+    uint32_t snap_slots[4]{};
     uint32_t num_compose   = 0u;
     int      compose_blks[AR_BLK_COUNT]{};     // ordered blocks whose (A_hat, B_hat) are applied to s_in
 };
@@ -311,6 +316,31 @@ struct ArForwardOps {
         const ArGdnSinglePlan& gdn_thinker, const ArGdnSinglePlan& gdn_writer,
         const std::vector<uint32_t>& forb_t, const std::vector<uint32_t>& forb_w,
         double& gpu_ms_out)> forward_dual_argmax;
+    // Optional Adaptive MTP hooks for T_ONLY / W_ONLY single-stream speculative decode (exact parity).
+    std::function<bool()> mtp_enabled;
+    std::function<void()> mtp_reset;
+    std::function<void(uint32_t tok_id, double& gpu_ms_out)> mtp_seed_from_norm0;
+    std::function<uint32_t(uint32_t vpos, uint32_t max_k_allowed, uint32_t* drafts_out, double& gpu_ms_out)> mtp_prepare_drafts;
+    std::function<void(const uint32_t* toks_in, uint32_t Mv,
+                       const VirtualKVViewDesc& view,
+                       const ArGdnSinglePlan& gdn_plan,
+                       uint32_t (&out_ids)[4], double& gpu_ms_out)> forward_verify_argmax;
+    std::function<uint32_t(uint32_t row, const std::vector<uint32_t>& forbidden,
+                           double& gpu_ms_out)> fallback_verify_row;
+    std::function<void(int target_blk, bool lazy_aff, uint32_t accepted, uint32_t keep_n,
+                       const uint32_t* drafts, const uint32_t* y, bool need_next_seed,
+                       double& gpu_ms_out)> mtp_commit_verify;
+    // Optional Batched MTP K=1 hooks for DualB2 (THINKER_AND_WRITER, M=4: [t0, t_draft, w0, w_draft]).
+    std::function<bool()> dual_mtp_ready;
+    std::function<void()> dual_mtp_reset;
+    std::function<void(uint32_t& draft_t_out, uint32_t& draft_w_out)> dual_mtp_get_drafts;
+    std::function<void(const uint32_t (&toks_in)[4],
+                       const VirtualKVViewDesc& view_t, const VirtualKVViewDesc& view_w,
+                       const ArGdnSinglePlan& gdn_t, const ArGdnSinglePlan& gdn_w,
+                       uint32_t (&out_ids)[4], double& gpu_ms_out)> forward_dual_verify_argmax;
+    std::function<void(bool need_seed_t, bool need_seed_w, bool from_m2, bool reset_kv,
+                       uint32_t keep, uint32_t t0, uint32_t t1, uint32_t w0, uint32_t w1,
+                       bool commit_aff, double& gpu_ms_out)> dual_mtp_commit;
 };
 
 struct AsyncReasoningResult {
@@ -445,6 +475,29 @@ public:
         AsyncReasoningState state = AsyncReasoningState::THINKER_ONLY;
         std::vector<bool> sched_used(cfg_.scheduled_injections.size(), false);
         std::string thinker_utf8_pending, writer_utf8_pending;
+        const bool use_mtp = ops_.mtp_enabled && ops_.mtp_enabled() &&
+                             ops_.mtp_prepare_drafts && ops_.forward_verify_argmax && ops_.mtp_commit_verify;
+        const bool use_dual_mtp = use_mtp && ops_.dual_mtp_ready && ops_.dual_mtp_reset &&
+                                  ops_.dual_mtp_get_drafts && ops_.forward_dual_verify_argmax && ops_.dual_mtp_commit;
+        int mtp_active_blk = -1;
+        bool dual_mtp_warm = false;
+        uint32_t mtp_rounds = 0u, mtp_drafted = 0u, mtp_accepted = 0u;
+        uint32_t dmtp_rounds = 0u, dmtp_both_acc = 0u, dmtp_t_acc = 0u, dmtp_w_acc = 0u;
+        auto reset_mtp = [&]() {
+            if (use_mtp && ops_.mtp_reset) ops_.mtp_reset();
+            if (use_dual_mtp) ops_.dual_mtp_reset();
+            mtp_active_blk = -1;
+            dual_mtp_warm = false;
+        };
+        auto fill_free_snap_slots = [&](uint32_t (&out)[4], uint32_t cur_slot) {
+            const uint32_t pool5[5] = {kArGdnSlotThinker, kArGdnSlotWriter, kArGdnSlotMtp0, kArGdnSlotMtp1, kArGdnSlotMtp2};
+            const uint32_t used_t = blks_[AR_BLK_THINKER].gdn_slot;
+            const uint32_t used_w = blks_[AR_BLK_WRITER].gdn_slot;
+            // m=0 is always kept (keep_n >= 1), so cur_slot can safely hold snapshot 0 after regs load it.
+            out[0] = cur_slot;
+            uint32_t k = 1u;
+            for (uint32_t s : pool5) if (s != used_t && s != used_w && k < 4u) out[k++] = s;
+        };
 
         auto drain_complete_utf8 = [](std::string& pending) -> std::string {
             std::string out;
@@ -504,6 +557,7 @@ public:
             } else {
                 prefill_block(ids, {AR_BLK_PROMPT, AR_BLK_USER}, AR_BLK_USER, true, ims);
             }
+            reset_mtp();
             ms_inj += ims; tel.gpu_ms += ims;
             ++tel.injections;
             if (emit_json) {
@@ -536,49 +590,247 @@ public:
             }
             if (pool_.used_phys_tokens() + 16u >= pool_.capacity()) break;
 
-            if (state == AsyncReasoningState::THINKER_ONLY) {
-                const uint32_t in_tok = res.thinker_tokens.back();
-                double sm = 0.0;
-                const uint32_t t_next = step_single_argmax(
-                    in_tok, {AR_BLK_PROMPT, AR_BLK_USER, AR_BLK_THINKER},
-                    AR_BLK_THINKER, true, thinker_forbidden_, sm, true);
-                ms_t_only += sm; tel.gpu_ms += sm; ++cnt_t_only;
-                res.thinker_tokens.push_back(t_next);
-                ++tel.thinker_tokens;
-                const double ms = elapsed_ms();
-                if (tel.ttft_thinker_ms < 0.0) tel.ttft_thinker_ms = ms;
-                emit_tok("thinker", step, t_next, thinker_utf8_pending, ms);
-            } else if (state == AsyncReasoningState::WRITER_ONLY) {
-                const uint32_t in_tok = res.writer_tokens.back();
-                double sm = 0.0;
-                const bool w_lazy = cfg_.interactive || !cfg_.scheduled_injections.empty();
-                const uint32_t w_next = step_single_argmax(
-                    in_tok, {AR_BLK_PROMPT, AR_BLK_USER, AR_BLK_THINKER, AR_BLK_WRITER},
-                    AR_BLK_WRITER, w_lazy, writer_forbidden_, sm, w_lazy);
-                ms_w_only += sm; tel.gpu_ms += sm; ++cnt_w_only;
-                res.writer_tokens.push_back(w_next);
-                ++tel.writer_tokens;
-                const double ms = elapsed_ms();
-                if (tel.ttfa_ms < 0.0) tel.ttfa_ms = ms;
-                emit_tok("writer", step, w_next, writer_utf8_pending, ms);
+            if (state == AsyncReasoningState::THINKER_ONLY || state == AsyncReasoningState::WRITER_ONLY) {
+                const bool is_w = (state == AsyncReasoningState::WRITER_ONLY);
+                const int target = is_w ? AR_BLK_WRITER : AR_BLK_THINKER;
+                auto& seq = is_w ? res.writer_tokens : res.thinker_tokens;
+                const auto& forb = is_w ? writer_forbidden_ : thinker_forbidden_;
+                std::string& utf8_p = is_w ? writer_utf8_pending : thinker_utf8_pending;
+                const bool lazy_aff = is_w ? (cfg_.interactive || !cfg_.scheduled_injections.empty()) : true;
+                const std::vector<int> chain = is_w
+                    ? std::vector<int>{AR_BLK_PROMPT, AR_BLK_USER, AR_BLK_THINKER, AR_BLK_WRITER}
+                    : std::vector<int>{AR_BLK_PROMPT, AR_BLK_USER, AR_BLK_THINKER};
+                ArGdnSinglePlan base_gp = build_gdn_plan(chain, target, lazy_aff);
+                base_gp.lazy_affine = lazy_aff;
+                bool did_mtp = false;
+                if (use_mtp && mtp_active_blk == target && base_gp.num_compose == 0u &&
+                    pool_.used_phys_tokens() + 68u < pool_.capacity() &&
+                    (!live_queue || live_queue->empty())) {
+                    uint32_t max_k_allowed = 3u;
+                    if (step + 1 >= cfg_.budget) max_k_allowed = 0u;
+                    else max_k_allowed = std::min(max_k_allowed, uint32_t(cfg_.budget - step - 1));
+                    if (!is_w && cfg_.check_interval > 0) {
+                        const uint32_t steps_chk = uint32_t(cfg_.check_interval - (step % cfg_.check_interval));
+                        max_k_allowed = std::min(max_k_allowed, steps_chk - 1u);
+                    }
+                    // Never verify past a scheduled injection step.
+                    for (std::size_t si = 0; si < cfg_.scheduled_injections.size(); ++si) {
+                        if (!sched_used[si]) {
+                            const int st = cfg_.scheduled_injections[si].first;
+                            if (st > step) max_k_allowed = std::min(max_k_allowed, uint32_t(st - step - 1));
+                        }
+                    }
+                    uint32_t vpos_base = 0u;
+                    for (int bid : chain) vpos_base += blks_[bid].total_len;
+                    uint32_t drafts[4]{};
+                    double sm = 0.0;
+                    const uint32_t cur_k = (max_k_allowed >= 1u)
+                        ? ops_.mtp_prepare_drafts(vpos_base, max_k_allowed, drafts, sm) : 0u;
+                    const uint32_t Mv = cur_k + 1u;
+                    if (cur_k >= 1u) {
+                        base_gp.snap_mode = true;
+                        fill_free_snap_slots(base_gp.snap_slots, blks_[target].gdn_slot);
+                        uint32_t toks_in[4] = {seq.back(), drafts[0], drafts[1], drafts[2]};
+                        const uint32_t w_phys = pool_.alloc_for_block(blks_[target], Mv);
+                        const LogicalKVBlock* ptrs[AR_BLK_COUNT];
+                        for (std::size_t i = 0; i < chain.size(); ++i) ptrs[i] = &blks_[chain[i]];
+                        VirtualKVViewDesc view{};
+                        VirtualKVPool::build_view(view, ptrs, uint32_t(chain.size()), vpos_base, w_phys);
+                        uint32_t y[4]{};
+                        ops_.forward_verify_argmax(toks_in, Mv, view, base_gp, y, sm);
+                        auto is_f = [&](uint32_t id) { for (uint32_t fid : forb) if (id == fid) return true; return false; };
+                        uint32_t accepted = 0u;
+                        for (uint32_t j = 0u; j <= cur_k; ++j) {
+                            if (is_f(y[j]) && ops_.fallback_verify_row) y[j] = ops_.fallback_verify_row(j, forb, sm);
+                            if (j < cur_k && y[j] == drafts[j]) ++accepted; else break;
+                        }
+                        uint32_t keep_n = accepted + 1u;
+                        bool stop_round = false;
+                        for (uint32_t j = 0u; j < keep_n; ++j) {
+                            const uint32_t tk = (j < accepted) ? drafts[j] : y[j];
+                            seq.push_back(tk);
+                            if (is_w) ++tel.writer_tokens; else ++tel.thinker_tokens;
+                            const double ms = elapsed_ms();
+                            if (is_w) { if (tel.ttfa_ms < 0.0) tel.ttfa_ms = ms; }
+                            else if (tel.ttft_thinker_ms < 0.0) tel.ttft_thinker_ms = ms;
+                            emit_tok(is_w ? "writer" : "thinker", step + int(j), tk, utf8_p, ms);
+                            if (is_w ? is_eos(tk) : ((has_eot_ && tk == eot_id_) || is_end_of_step(seq))) {
+                                keep_n = j + 1u; stop_round = true; break;
+                            }
+                        }
+                        blks_[target].gdn_slot = base_gp.snap_slots[keep_n - 1u];
+                        if (keep_n < Mv) pool_.rollback_block(blks_[target], Mv - keep_n);
+                        cached_pred_ver_[target] = hash_versions(blks_.data(), chain.data(), uint32_t(chain.size() - 1u));
+                        const bool hit_end = (is_w && is_eos(seq.back())) || (step + int(keep_n) >= cfg_.budget);
+                        const bool need_seed = !stop_round && !hit_end;
+                        ops_.mtp_commit_verify(target, lazy_aff, accepted, keep_n, drafts, y, need_seed, sm);
+                        if (is_w) { ms_w_only += sm; cnt_w_only += keep_n; } else { ms_t_only += sm; cnt_t_only += keep_n; }
+                        tel.gpu_ms += sm; ++mtp_rounds; mtp_drafted += cur_k; mtp_accepted += accepted;
+                        if (!need_seed) mtp_active_blk = -1;
+                        step += int(keep_n) - 1;
+                        did_mtp = true;
+                    }
+                }
+                if (!did_mtp) {
+                    const uint32_t in_tok = seq.back();
+                    double sm = 0.0;
+                    const uint32_t nxt = step_single_argmax(in_tok, chain, target, lazy_aff, forb, sm, lazy_aff);
+                    if (is_w) { ms_w_only += sm; ++cnt_w_only; } else { ms_t_only += sm; ++cnt_t_only; }
+                    tel.gpu_ms += sm;
+                    seq.push_back(nxt);
+                    if (is_w) ++tel.writer_tokens; else ++tel.thinker_tokens;
+                    const double ms = elapsed_ms();
+                    if (is_w) { if (tel.ttfa_ms < 0.0) tel.ttfa_ms = ms; }
+                    else if (tel.ttft_thinker_ms < 0.0) tel.ttft_thinker_ms = ms;
+                    emit_tok(is_w ? "writer" : "thinker", step, nxt, utf8_p, ms);
+                    if (use_mtp && ops_.mtp_seed_from_norm0 && !is_eos(nxt) &&
+                        !(is_w == false && has_eot_ && nxt == eot_id_)) {
+                        if (mtp_active_blk != target) reset_mtp();
+                        double sms = 0.0;
+                        ops_.mtp_seed_from_norm0(nxt, sms);
+                        if (is_w) ms_w_only += sms; else ms_t_only += sms;
+                        tel.gpu_ms += sms;
+                        mtp_active_blk = target;
+                    }
+                }
             } else {
-                // THINKER_AND_WRITER: batched B=2 parallel decode (1 weight pass for both!).
+                // THINKER_AND_WRITER: batched B=2 parallel decode (or M=4 Batched MTP K=1!).
                 const uint32_t t_in = res.thinker_tokens.back();
                 const uint32_t w_in = res.writer_tokens.back();
-                double sm = 0.0;
-                auto [t_next, w_next] = step_dual_argmax(t_in, w_in, sm);
-                ms_dual += sm; tel.gpu_ms += sm; ++cnt_dual;
-                res.thinker_tokens.push_back(t_next);
-                res.writer_tokens.push_back(w_next);
-                ++tel.thinker_tokens;
-                ++tel.writer_tokens;
-                const double ms = elapsed_ms();
-                if (tel.ttft_thinker_ms < 0.0) tel.ttft_thinker_ms = ms;
-                if (tel.ttfa_ms < 0.0) tel.ttfa_ms = ms;
-                emit_tok("thinker", step, t_next, thinker_utf8_pending, ms);
-                emit_tok("writer", step, w_next, writer_utf8_pending, ms);
-                if (is_end_of_step(res.writer_tokens)) {
-                    state = AsyncReasoningState::THINKER_ONLY;
+                const std::vector<int> chain_t{AR_BLK_PROMPT, AR_BLK_USER, AR_BLK_THINKER};
+                const std::vector<int> chain_w{AR_BLK_PROMPT, AR_BLK_USER, AR_BLK_THINKER, AR_BLK_WRITER};
+                uint32_t steps_chk_d = (cfg_.check_interval > 0)
+                    ? uint32_t(cfg_.check_interval - (step % cfg_.check_interval)) : 2u;
+                bool inj_soon = false;
+                for (std::size_t si = 0; si < cfg_.scheduled_injections.size(); ++si) {
+                    if (!sched_used[si]) {
+                        const int st = cfg_.scheduled_injections[si].first;
+                        if (st > step && st <= step + 1) { inj_soon = true; break; }
+                    }
+                }
+                const bool can_dual_spec = use_dual_mtp && dual_mtp_warm && ops_.dual_mtp_ready() &&
+                    step + 2 <= cfg_.budget && steps_chk_d >= 2u && !inj_soon &&
+                    (!live_queue || live_queue->empty()) &&
+                    pool_.used_phys_tokens() + 68u < pool_.capacity();
+                bool did_dual_mtp = false;
+                if (can_dual_spec) {
+                    ArGdnSinglePlan gp_t = build_gdn_plan(chain_t, AR_BLK_THINKER, true);
+                    ArGdnSinglePlan gp_w = build_gdn_plan(chain_w, AR_BLK_WRITER, true);
+                    if (gp_t.num_compose == 0u && gp_w.num_compose <= 1u) {
+                        gp_t.lazy_affine = true; gp_w.lazy_affine = true; gp_w.skip_store = true;
+                        uint32_t st_slots[4]{}, sw_slots[4]{}, free_pool[3]{}, nf = 0u;
+                        const uint32_t used_t = blks_[AR_BLK_THINKER].gdn_slot;
+                        const uint32_t used_w = blks_[AR_BLK_WRITER].gdn_slot;
+                        const uint32_t pool5[5] = {kArGdnSlotThinker, kArGdnSlotWriter, kArGdnSlotMtp0, kArGdnSlotMtp1, kArGdnSlotMtp2};
+                        for (uint32_t s : pool5) if (s != used_t && s != used_w && nf < 3u) free_pool[nf++] = s;
+                        st_slots[0] = used_t; st_slots[1] = free_pool[0];
+                        sw_slots[0] = used_w; sw_slots[1] = free_pool[1];
+                        gp_t.snap_mode = true; gp_w.snap_mode = true;
+                        std::copy(st_slots, st_slots + 4, gp_t.snap_slots);
+                        std::copy(sw_slots, sw_slots + 4, gp_w.snap_slots);
+                        uint32_t dt = 0u, dw = 0u;
+                        ops_.dual_mtp_get_drafts(dt, dw);
+                        const uint32_t vpos_t = blks_[AR_BLK_PROMPT].total_len + blks_[AR_BLK_USER].total_len + blks_[AR_BLK_THINKER].total_len;
+                        const uint32_t vpos_w = vpos_t + blks_[AR_BLK_WRITER].total_len;
+                        const uint32_t w_phys_w = pool_.alloc_for_block(blks_[AR_BLK_WRITER], 2u);
+                        const LogicalKVBlock* ptrs_w[4] = {&blks_[AR_BLK_PROMPT], &blks_[AR_BLK_USER], &blks_[AR_BLK_THINKER], &blks_[AR_BLK_WRITER]};
+                        VirtualKVViewDesc view_t{}, view_w{};
+                        VirtualKVPool::build_view(view_w, ptrs_w, 4u, vpos_w, w_phys_w);
+                        const uint32_t w_phys_t = pool_.alloc_for_block(blks_[AR_BLK_THINKER], 2u);
+                        const LogicalKVBlock* ptrs_t[3] = {&blks_[AR_BLK_PROMPT], &blks_[AR_BLK_USER], &blks_[AR_BLK_THINKER]};
+                        VirtualKVPool::build_view(view_t, ptrs_t, 3u, vpos_t, w_phys_t);
+                        uint32_t toks_in[4] = {t_in, dt, w_in, dw};
+                        uint32_t y[4]{};
+                        double sm = 0.0;
+                        ops_.forward_dual_verify_argmax(toks_in, view_t, view_w, gp_t, gp_w, y, sm);
+                        auto is_f = [](uint32_t id, const std::vector<uint32_t>& fv) {
+                            for (uint32_t fid : fv) if (id == fid) return true;
+                            return false;
+                        };
+                        for (uint32_t r = 0u; r < 2u; ++r)
+                            if (is_f(y[r], thinker_forbidden_) && ops_.fallback_verify_row) y[r] = ops_.fallback_verify_row(r, thinker_forbidden_, sm);
+                        for (uint32_t r = 2u; r < 4u; ++r)
+                            if (is_f(y[r], writer_forbidden_) && ops_.fallback_verify_row) y[r] = ops_.fallback_verify_row(r, writer_forbidden_, sm);
+                        const bool t_acc = (y[0] == dt), w_acc = (y[2] == dw);
+                        uint32_t keep = (t_acc && w_acc) ? 2u : 1u;
+                        res.thinker_tokens.push_back(y[0]);
+                        res.writer_tokens.push_back(y[2]);
+                        ++tel.thinker_tokens; ++tel.writer_tokens;
+                        double ms0 = elapsed_ms();
+                        if (tel.ttft_thinker_ms < 0.0) tel.ttft_thinker_ms = ms0;
+                        if (tel.ttfa_ms < 0.0) tel.ttfa_ms = ms0;
+                        emit_tok("thinker", step, y[0], thinker_utf8_pending, ms0);
+                        emit_tok("writer",  step, y[2], writer_utf8_pending,  ms0);
+                        bool stop0 = is_eos(y[2]) || is_end_of_step(res.writer_tokens) ||
+                                     (has_eot_ && y[0] == eot_id_) || is_end_of_step(res.thinker_tokens);
+                        if (stop0) keep = 1u;
+                        if (is_end_of_step(res.writer_tokens)) state = AsyncReasoningState::THINKER_ONLY;
+                        if (keep == 2u) {
+                            res.thinker_tokens.push_back(y[1]);
+                            res.writer_tokens.push_back(y[3]);
+                            ++tel.thinker_tokens; ++tel.writer_tokens;
+                            double ms1 = elapsed_ms();
+                            emit_tok("thinker", step + 1, y[1], thinker_utf8_pending, ms1);
+                            emit_tok("writer",  step + 1, y[3], writer_utf8_pending,  ms1);
+                            if (is_end_of_step(res.writer_tokens)) state = AsyncReasoningState::THINKER_ONLY;
+                        }
+                        blks_[AR_BLK_THINKER].gdn_slot = st_slots[keep - 1u];
+                        blks_[AR_BLK_WRITER].gdn_slot  = sw_slots[keep - 1u];
+                        if (keep < 2u) {
+                            pool_.rollback_block(blks_[AR_BLK_THINKER], 1u);
+                            pool_.rollback_block(blks_[AR_BLK_WRITER],  1u);
+                        }
+                        cached_pred_ver_[AR_BLK_THINKER] = hash_versions(blks_.data(), chain_t.data(), 2u);
+                        cached_pred_ver_[AR_BLK_WRITER]  = 0ULL;
+                        const bool hit_eot = has_eot_ && res.thinker_tokens.back() == eot_id_;
+                        const bool hit_eos = is_eos(res.writer_tokens.back());
+                        const bool hit_end = (step + int(keep) >= cfg_.budget);
+                        const bool stay_dual = (state == AsyncReasoningState::THINKER_AND_WRITER) && !hit_eot && !hit_eos && !hit_end;
+                        const bool need_st = !hit_eot && !hit_eos && !hit_end;
+                        const bool need_sw = stay_dual;
+                        ops_.dual_mtp_commit(need_st, need_sw, false, false, keep, y[0], y[1], y[2], y[3], true, sm);
+                        dual_mtp_warm = stay_dual;
+                        mtp_active_blk = need_st ? AR_BLK_THINKER : -1;
+                        ms_dual += sm; tel.gpu_ms += sm; cnt_dual += keep;
+                        ++dmtp_rounds; if (keep == 2u) ++dmtp_both_acc;
+                        if (t_acc) ++dmtp_t_acc; if (w_acc) ++dmtp_w_acc;
+                        step += int(keep) - 1;
+                        did_dual_mtp = true;
+                    }
+                }
+                if (!did_dual_mtp) {
+                    const bool was_warm = dual_mtp_warm && use_dual_mtp && ops_.dual_mtp_ready();
+                    double sm = 0.0;
+                    auto [t_next, w_next] = step_dual_argmax(t_in, w_in, sm);
+                    ms_dual += sm; tel.gpu_ms += sm; ++cnt_dual;
+                    res.thinker_tokens.push_back(t_next);
+                    res.writer_tokens.push_back(w_next);
+                    ++tel.thinker_tokens;
+                    ++tel.writer_tokens;
+                    const double ms = elapsed_ms();
+                    if (tel.ttft_thinker_ms < 0.0) tel.ttft_thinker_ms = ms;
+                    if (tel.ttfa_ms < 0.0) tel.ttfa_ms = ms;
+                    emit_tok("thinker", step, t_next, thinker_utf8_pending, ms);
+                    emit_tok("writer", step, w_next, writer_utf8_pending, ms);
+                    if (is_end_of_step(res.writer_tokens)) state = AsyncReasoningState::THINKER_ONLY;
+                    if (use_dual_mtp) {
+                        const bool hit_eot = has_eot_ && t_next == eot_id_;
+                        const bool hit_eos = is_eos(w_next);
+                        const bool hit_end = (step + 1 >= cfg_.budget);
+                        const bool stay_dual = (state == AsyncReasoningState::THINKER_AND_WRITER) && !hit_eot && !hit_eos && !hit_end;
+                        const bool need_st = !hit_eot && !hit_eos && !hit_end;
+                        double sms = 0.0;
+                        if (need_st || stay_dual) {
+                            ops_.dual_mtp_commit(need_st, stay_dual, true, !was_warm, 1u, t_next, 0u, w_next, 0u, false, sms);
+                            ms_dual += sms; tel.gpu_ms += sms;
+                            dual_mtp_warm = stay_dual;
+                            mtp_active_blk = need_st ? AR_BLK_THINKER : -1;
+                        } else {
+                            reset_mtp();
+                        }
+                    } else {
+                        reset_mtp();
+                    }
                 }
             }
             tel.steps = uint32_t(step + 1);
@@ -617,12 +869,14 @@ public:
             std::fprintf(stderr,
                 "[AR_PROFILE] wall=%.1fms gpu=%.1fms host_oh=%.1fms | init_pf=%.1fms | "
                 "T_only=%ux%.2fms(%.1fms) | DualB2=%ux%.2fms(%.1fms) | W_only=%ux%.2fms(%.1fms) | "
-                "ModeChk=%ux%.2fms(%.1fms) | Inj=%.1fms\n",
+                "ModeChk=%ux%.2fms(%.1fms) | Inj=%.1fms | MTP=%urnd(%u/%u acc) | DMTP=%urnd(both=%u t=%u w=%u)\n",
                 tel.total_wall_ms, tel.gpu_ms, tel.total_wall_ms - tel.gpu_ms, pf_init_ms,
                 cnt_t_only, cnt_t_only ? ms_t_only / cnt_t_only : 0.0, ms_t_only,
                 cnt_dual,   cnt_dual   ? ms_dual   / cnt_dual   : 0.0, ms_dual,
                 cnt_w_only, cnt_w_only ? ms_w_only / cnt_w_only : 0.0, ms_w_only,
-                tel.mode_checks, tel.mode_checks ? ms_mode / tel.mode_checks : 0.0, ms_mode, ms_inj);
+                tel.mode_checks, tel.mode_checks ? ms_mode / tel.mode_checks : 0.0, ms_mode, ms_inj,
+                mtp_rounds, mtp_accepted, mtp_drafted,
+                dmtp_rounds, dmtp_both_acc, dmtp_t_acc, dmtp_w_acc);
         }
 
         std::vector<uint32_t> t_gen(res.thinker_tokens.begin() + std::min(thinker_prefix_n, res.thinker_tokens.size()),
@@ -714,7 +968,7 @@ private:
             blks_[AR_BLK_THINKER].total_len > 0u) {
             const int tu[2] = {AR_BLK_PROMPT, AR_BLK_USER};
             if (cached_pred_ver_[AR_BLK_THINKER] == hash_versions(blks_.data(), tu, 2u)) {
-                plan.s_in_slot = kArGdnSlotThinker;
+                plan.s_in_slot = blks_[AR_BLK_THINKER].gdn_slot;
                 start_idx = 3u;
             }
         }
@@ -723,7 +977,7 @@ private:
             chain[1] == AR_BLK_USER && blks_[AR_BLK_USER].total_len > 0u) {
             const int p0[1] = {AR_BLK_PROMPT};
             if (cached_pred_ver_[AR_BLK_USER] == hash_versions(blks_.data(), p0, 1u)) {
-                plan.s_in_slot = kArGdnSlotUser;
+                plan.s_in_slot = blks_[AR_BLK_USER].gdn_slot;
                 start_idx = 2u;
             }
         }

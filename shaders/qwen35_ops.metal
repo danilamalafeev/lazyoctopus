@@ -4304,11 +4304,11 @@ kernel void qwen35_vkv_prep(
     const uint q_tot = p.nh * 512u, kv_dim = p.nkv * 256u, qkv_stride = q_tot + 2u * kv_dim;
     const uint kv_group = p.nh / p.nkv, kv_h = h / kv_group;
     const bool is_k_leader = ((h % kv_group) == 0u);
-    const uint vi = (p.is_multi_worker != 0u) ? m : 0u;
-    const uint q_vpos = (p.is_multi_worker != 0u) ? views[vi].query_vpos_base : (views[0].query_vpos_base + m);
+    const uint vi = (p.is_multi_worker == 2u) ? (m >> 1) : ((p.is_multi_worker != 0u) ? m : 0u);
+    const uint sub = (p.is_multi_worker == 2u) ? (m & 1u) : ((p.is_multi_worker != 0u) ? 0u : m);
+    const uint q_vpos = views[vi].query_vpos_base + sub;
     const uint w_base = views[vi].write_phys_base;
-    const uint w_phys = (w_base == 0xFFFFFFFFu) ? 0xFFFFFFFFu
-                      : ((p.is_multi_worker != 0u) ? w_base : (w_base + m));
+    const uint w_phys = (w_base == 0xFFFFFFFFu) ? 0xFFFFFFFFu : (w_base + sub);
 
     threadgroup half q_tg[256];
     threadgroup float sg_qss[4], sg_kss[4];
@@ -4372,8 +4372,9 @@ kernel void qwen35_vkv_attn(
     const uint hd = 256u, kv_dim = p.nkv * 256u;
     const uint q_tot = p.nh * 512u, qkv_stride = q_tot + 2u * kv_dim;
     const uint kv_h = h / (p.nh / p.nkv);
-    const uint vi = (p.is_multi_worker != 0u) ? m : 0u;
-    const uint q_vpos = (p.is_multi_worker != 0u) ? views[vi].query_vpos_base : (views[0].query_vpos_base + m);
+    const uint vi = (p.is_multi_worker == 2u) ? (m >> 1) : ((p.is_multi_worker != 0u) ? m : 0u);
+    const uint sub = (p.is_multi_worker == 2u) ? (m & 1u) : ((p.is_multi_worker != 0u) ? 0u : m);
+    const uint q_vpos = views[vi].query_vpos_base + sub;
     const uint nsegs = views[vi].num_segs;
     const float scale_log2e = p.scale * 1.4426950408889634f;
     const float4 inv_f = vkv_precompute_inv_freq(lane, p.theta, p.rotary_dim);
@@ -4479,8 +4480,9 @@ kernel void qwen35_vkv_split_stage1(
         if (lane == 0u) { out_p[256u] = -INFINITY; out_p[257u] = 0.0f; }
         return;
     }
-    const uint vi = (p.is_multi_worker != 0u) ? m : 0u;
-    const uint q_vpos = (p.is_multi_worker != 0u) ? views[vi].query_vpos_base : (views[0].query_vpos_base + m);
+    const uint vi = (p.is_multi_worker == 2u) ? (m >> 1) : ((p.is_multi_worker != 0u) ? m : 0u);
+    const uint sub = (p.is_multi_worker == 2u) ? (m & 1u) : ((p.is_multi_worker != 0u) ? 0u : m);
+    const uint q_vpos = views[vi].query_vpos_base + sub;
     const uint seq_len = min(views[vi].total_len, q_vpos + 1u);
     const uint chunk = (seq_len + p.nsplits - 1u) / p.nsplits;
     const uint t_start = split_id * chunk;
@@ -5049,5 +5051,195 @@ kernel void gdn_affine_apply_rec_q35(
             pend_a[ulong(p.rec_idx) * p.nv + hv] = a_buf[hv];
             pend_b[ulong(p.rec_idx) * p.nv + hv] = b_buf[hv];
         }
+    }
+}
+
+// GDN-AFF-6: Fused affine apply + pending replay + 2 live tokens (DualB2 MTP Writer rows 2,3).
+//            Reads A_hat/B_hat and replays pend_M ONCE for both tokens; skips S_out store.
+struct GdnAffRecM2Params {
+    uint  nk, nv, s_in, has_affine;
+    uint  pend_M, rec_base, pend_cap, pad0;
+    float eps, p0, p1, p2;
+};
+
+kernel void gdn_affine_apply_rec_m2_q35(
+    device const half*         qkv_conv  [[buffer(0)]],
+    device const half*         z_buf     [[buffer(1)]],
+    device const half*         a_buf     [[buffer(2)]],
+    device const half*         b_buf     [[buffer(3)]],
+    device const float*        A_log     [[buffer(4)]],
+    device const float*        dt_bias   [[buffer(5)]],
+    device const half*         norm_w    [[buffer(6)]],
+    device float*              S_pool    [[buffer(7)]],
+    device half*               out       [[buffer(8)]],
+    device const float*        A_hat     [[buffer(9)]],
+    device const float*        B_hat     [[buffer(10)]],
+    device half*               pend_conv [[buffer(11)]],
+    device half*               pend_a    [[buffer(12)]],
+    device half*               pend_b    [[buffer(13)]],
+    constant GdnAffRecM2Params& p        [[buffer(14)]],
+    uint hv   [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    if (hv >= p.nv) return;
+    const uint kd = p.nk * 128u, vd = p.nv * 128u, conv_dim = 2u * kd + vd;
+    const uint h_per_k = p.nv / p.nk, hk = hv / h_per_k;
+    const float inv_s = rsqrt(128.0f), rms_eps = 1e-6f * (inv_s * inv_s);
+    const float A_exp = exp(A_log[hv]), dt_b = dt_bias[hv];
+    const ulong slot_st4 = ulong(p.nv) * 128ul * 32ul, hv_off4 = ulong(hv) * 128ul * 32ul;
+    device float4* pool4 = reinterpret_cast<device float4*>(S_pool);
+    device const float4* Si = pool4 + ulong(p.s_in) * slot_st4 + hv_off4;
+    const uint grp = lane >> 3, gl = lane & 7u;
+    float4 S0[4], S1[4], S2[4], S3[4];
+    if (p.has_affine != 0u) {
+        device const float4* A4 = reinterpret_cast<device const float4*>(A_hat) + hv_off4;
+        device const float4* B4 = reinterpret_cast<device const float4*>(B_hat) + hv_off4;
+        device const float4* sin4_ptrs[4];
+        #pragma clang loop unroll(full)
+        for (uint it = 0u; it < 4u; ++it) {
+            const uint r = ((it * 8u) + sgid) * 4u + grp;
+            const ulong br = ulong(r) * 32ul;
+            S0[it] = B4[br + gl]; S1[it] = B4[br + 8u + gl];
+            S2[it] = B4[br + 16u + gl]; S3[it] = B4[br + 24u + gl];
+            sin4_ptrs[it] = Si + br;
+        }
+        for (uint k4 = 0u; k4 < 32u; ++k4) {
+            const float4 sv0 = sin4_ptrs[0][k4], sv1 = sin4_ptrs[1][k4];
+            const float4 sv2 = sin4_ptrs[2][k4], sv3 = sin4_ptrs[3][k4];
+            const uint kb = k4 * 4u;
+            #pragma clang loop unroll(full)
+            for (uint sub = 0u; sub < 4u; ++sub) {
+                device const float4* ak = A4 + ulong(kb + sub) * 32ul;
+                const float4 a0 = ak[gl], a1 = ak[8u + gl], a2 = ak[16u + gl], a3 = ak[24u + gl];
+                const float s0 = sv0[sub], s1 = sv1[sub], s2 = sv2[sub], s3 = sv3[sub];
+                S0[0] = fma(s0, a0, S0[0]); S1[0] = fma(s0, a1, S1[0]); S2[0] = fma(s0, a2, S2[0]); S3[0] = fma(s0, a3, S3[0]);
+                S0[1] = fma(s1, a0, S0[1]); S1[1] = fma(s1, a1, S1[1]); S2[1] = fma(s1, a2, S2[1]); S3[1] = fma(s1, a3, S3[1]);
+                S0[2] = fma(s2, a0, S0[2]); S1[2] = fma(s2, a1, S1[2]); S2[2] = fma(s2, a2, S2[2]); S3[2] = fma(s2, a3, S3[2]);
+                S0[3] = fma(s3, a0, S0[3]); S1[3] = fma(s3, a1, S1[3]); S2[3] = fma(s3, a2, S2[3]); S3[3] = fma(s3, a3, S3[3]);
+            }
+        }
+    } else {
+        #pragma clang loop unroll(full)
+        for (uint it = 0u; it < 4u; ++it) {
+            const uint r = ((it * 8u) + sgid) * 4u + grp;
+            device const float4* sr = Si + ulong(r) * 32ul;
+            S0[it] = sr[gl]; S1[it] = sr[8u + gl]; S2[it] = sr[16u + gl]; S3[it] = sr[24u + gl];
+        }
+    }
+    threadgroup float qk_tg[256], y_tg[128], sg_ss[8];
+    threadgroup float4* qk_tg4 = reinterpret_cast<threadgroup float4*>(qk_tg);
+    for (uint m = 0u; m < p.pend_M; ++m) {
+        device const half* row = pend_conv + ulong(m) * conv_dim;
+        if (sgid == 0u) {
+            device const half4* h = reinterpret_cast<device const half4*>(row + kd + hk * 128u);
+            const float4 k0 = float4(h[gl]), k1 = float4(h[8u + gl]), k2 = float4(h[16u + gl]), k3 = float4(h[24u + gl]);
+            float ss = dot(k0, k0) + dot(k1, k1) + dot(k2, k2) + dot(k3, k3);
+            ss += simd_shuffle_xor(ss, 4u); ss += simd_shuffle_xor(ss, 2u); ss += simd_shuffle_xor(ss, 1u);
+            const float s = inv_s * rsqrt(ss / 128.0f + rms_eps);
+            if (grp == 0u) { qk_tg4[32u + gl] = k0 * s; qk_tg4[40u + gl] = k1 * s; qk_tg4[48u + gl] = k2 * s; qk_tg4[56u + gl] = k3 * s; }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float4 k0s = qk_tg4[32u + gl], k1s = qk_tg4[40u + gl], k2s = qk_tg4[48u + gl], k3s = qk_tg4[56u + gl];
+        const float ax = float(pend_a[ulong(m) * p.nv + hv]) + dt_b;
+        const float g = exp(-A_exp * ((ax > 20.0f) ? ax : log(1.0f + exp(ax))));
+        const float beta = 1.0f / (1.0f + exp(-float(pend_b[ulong(m) * p.nv + hv])));
+        device const half* v_row = row + 2u * kd + hv * 128u;
+        #pragma clang loop unroll(full)
+        for (uint it = 0u; it < 4u; ++it) {
+            const uint r = ((it * 8u) + sgid) * 4u + grp;
+            float4 s0 = S0[it] * g, s1 = S1[it] * g, s2 = S2[it] * g, s3 = S3[it] * g;
+            float kv_mem = dot(s0, k0s) + dot(s1, k1s) + dot(s2, k2s) + dot(s3, k3s);
+            kv_mem += simd_shuffle_xor(kv_mem, 4u); kv_mem += simd_shuffle_xor(kv_mem, 2u); kv_mem += simd_shuffle_xor(kv_mem, 1u);
+            const float delta = (float(v_row[r]) - kv_mem) * beta;
+            S0[it] = fma(k0s, delta, s0); S1[it] = fma(k1s, delta, s1);
+            S2[it] = fma(k2s, delta, s2); S3[it] = fma(k3s, delta, s3);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint lm = 0u; lm < 2u; ++lm) {
+        device const half* row = qkv_conv + ulong(lm) * conv_dim;
+        if (sgid < 2u) {
+            const bool isk = (sgid == 1u);
+            device const half4* h = reinterpret_cast<device const half4*>(row + (isk ? kd : 0u) + hk * 128u);
+            const float4 q0 = float4(h[gl]), q1 = float4(h[8u + gl]), q2 = float4(h[16u + gl]), q3 = float4(h[24u + gl]);
+            float ss = dot(q0, q0) + dot(q1, q1) + dot(q2, q2) + dot(q3, q3);
+            ss += simd_shuffle_xor(ss, 4u); ss += simd_shuffle_xor(ss, 2u); ss += simd_shuffle_xor(ss, 1u);
+            const float s = isk ? (inv_s * rsqrt(ss / 128.0f + rms_eps)) : ((inv_s * inv_s) * rsqrt(ss / 128.0f + rms_eps));
+            if (grp == 0u) {
+                threadgroup float4* dst = qk_tg4 + (isk ? 32u : 0u);
+                dst[gl] = q0 * s; dst[8u + gl] = q1 * s; dst[16u + gl] = q2 * s; dst[24u + gl] = q3 * s;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float4 q0s = qk_tg4[gl], q1s = qk_tg4[8u + gl], q2s = qk_tg4[16u + gl], q3s = qk_tg4[24u + gl];
+        const float4 k0s = qk_tg4[32u + gl], k1s = qk_tg4[40u + gl], k2s = qk_tg4[48u + gl], k3s = qk_tg4[56u + gl];
+        const float ax = float(a_buf[ulong(lm) * p.nv + hv]) + dt_b;
+        const float g = exp(-A_exp * ((ax > 20.0f) ? ax : log(1.0f + exp(ax))));
+        const float beta = 1.0f / (1.0f + exp(-float(b_buf[ulong(lm) * p.nv + hv])));
+        device const half* v_row = row + 2u * kd + hv * 128u;
+        float my_y_ss = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint it = 0u; it < 4u; ++it) {
+            const uint r = ((it * 8u) + sgid) * 4u + grp;
+            float4 s0 = S0[it] * g, s1 = S1[it] * g, s2 = S2[it] * g, s3 = S3[it] * g;
+            float kv_mem = dot(s0, k0s) + dot(s1, k1s) + dot(s2, k2s) + dot(s3, k3s);
+            kv_mem += simd_shuffle_xor(kv_mem, 4u); kv_mem += simd_shuffle_xor(kv_mem, 2u); kv_mem += simd_shuffle_xor(kv_mem, 1u);
+            const float delta = (float(v_row[r]) - kv_mem) * beta;
+            s0 = fma(k0s, delta, s0); s1 = fma(k1s, delta, s1); s2 = fma(k2s, delta, s2); s3 = fma(k3s, delta, s3);
+            S0[it] = s0; S1[it] = s1; S2[it] = s2; S3[it] = s3;
+            float yr = dot(s0, q0s) + dot(s1, q1s) + dot(s2, q2s) + dot(s3, q3s);
+            yr += simd_shuffle_xor(yr, 4u); yr += simd_shuffle_xor(yr, 2u); yr += simd_shuffle_xor(yr, 1u);
+            if (gl == 0u) { y_tg[r] = yr; my_y_ss += yr * yr; }
+        }
+        my_y_ss += simd_shuffle_xor(my_y_ss, 8u); my_y_ss += simd_shuffle_xor(my_y_ss, 16u);
+        if (lane == 0u) sg_ss[sgid] = my_y_ss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 128u) {
+            const float y_ir = rsqrt((((sg_ss[0] + sg_ss[4]) + (sg_ss[1] + sg_ss[5])) +
+                                      ((sg_ss[2] + sg_ss[6]) + (sg_ss[3] + sg_ss[7]))) / 128.0f + p.eps);
+            const float zv = float(z_buf[ulong(lm) * vd + hv * 128u + tid]);
+            out[ulong(lm) * vd + hv * 128u + tid] = half((y_tg[tid] * y_ir * float(norm_w[tid])) * (zv / (1.0f + exp(-zv))));
+        }
+        const uint ridx = p.rec_base + lm;
+        if (ridx < p.pend_cap && tid < 128u) {
+            device half* pdst = pend_conv + ulong(ridx) * conv_dim;
+            pdst[2u * kd + hv * 128u + tid] = v_row[tid];
+            if ((hv % h_per_k) == 0u) pdst[kd + hk * 128u + tid] = row[kd + hk * 128u + tid];
+            if (tid == 0u) {
+                pend_a[ulong(ridx) * p.nv + hv] = a_buf[ulong(lm) * p.nv + hv];
+                pend_b[ulong(ridx) * p.nv + hv] = b_buf[ulong(lm) * p.nv + hv];
+            }
+        }
+        if (lm == 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// GDN-AFF-5: Record M (<=4) rows of (k, v, a, b) into lazy affine pending ring buffer after MTP verify.
+//            grid = (nv, M, 1), tg = (128, 1, 1).
+kernel void gdn_aff_record_mv_q35(
+    device const half* qkv_conv  [[buffer(0)]],
+    device const half* a_buf     [[buffer(1)]],
+    device const half* b_buf     [[buffer(2)]],
+    device half*       pend_conv [[buffer(3)]],
+    device half*       pend_a    [[buffer(4)]],
+    device half*       pend_b    [[buffer(5)]],
+    constant uint4&    rp        [[buffer(6)]], // .x=nk, .y=nv, .z=rec_base, .w=pend_cap
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]]
+) {
+    const uint hv = tgid.x, m = tgid.y;
+    const uint nk = rp.x, nv = rp.y, dst_row = rp.z + m;
+    if (hv >= nv || tid >= 128u || dst_row >= rp.w) return;
+    const uint kd = nk * 128u, vd = nv * 128u, conv_dim = 2u * kd + vd;
+    const uint h_per_k = nv / nk, hk = hv / h_per_k;
+    device const half* src = qkv_conv + ulong(m) * conv_dim;
+    device half* dst = pend_conv + ulong(dst_row) * conv_dim;
+    dst[2u * kd + hv * 128u + tid] = src[2u * kd + hv * 128u + tid];
+    if ((hv % h_per_k) == 0u) dst[kd + hk * 128u + tid] = src[kd + hk * 128u + tid];
+    if (tid == 0u) {
+        pend_a[ulong(dst_row) * nv + hv] = a_buf[ulong(m) * nv + hv];
+        pend_b[ulong(dst_row) * nv + hv] = b_buf[ulong(m) * nv + hv];
     }
 }

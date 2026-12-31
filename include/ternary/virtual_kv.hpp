@@ -203,6 +203,23 @@ public:
         return pos;
     }
 
+    // Zero-copy rollback of the last `n_tokens` allocated onto `blk` (e.g. rejected MTP drafts).
+    // Only valid immediately after `alloc_for_block(blk, Mv)` with `n_tokens < Mv`.
+    void rollback_block(LogicalKVBlock& blk, uint32_t n_tokens) {
+        while (n_tokens > 0u && blk.num_spans > 0u) {
+            PhysSpan& tail = blk.spans[blk.num_spans - 1u];
+            const uint32_t d = std::min(n_tokens, tail.len);
+            tail.len -= d;
+            blk.total_len -= d;
+            n_tokens -= d;
+            if (tail.len == 0u && !blk.fixed_scratch) {
+                if (tail.phys_start + tail.cap == bump_) bump_ -= tail.cap;
+                --blk.num_spans;
+            }
+        }
+        ++blk.version;
+    }
+
     // Explicit physical placement helper (used by parity tests to scramble physical layout).
     void place_block_at(LogicalKVBlock& blk, uint32_t phys_start, uint32_t len) {
         if (phys_start + len > cap_) {

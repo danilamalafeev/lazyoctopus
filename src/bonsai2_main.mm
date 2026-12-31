@@ -476,7 +476,7 @@ struct Q35Psos {
     // AsyncReasoning: Zero-Copy Virtual-KV Attention & GDN Affine composition (Metal 3.1).
     id<MTLComputePipelineState> vkv_prep = nil, vkv_attn = nil, vkv_split_s1 = nil, vkv_attn_qtile = nil;
     id<MTLComputePipelineState> gdn_aff_init = nil, gdn_aff_accum = nil, gdn_aff_apply = nil;
-    id<MTLComputePipelineState> gdn_aff_apply_rec = nil;
+    id<MTLComputePipelineState> gdn_aff_apply_rec = nil, gdn_aff_apply_rec_m2 = nil, gdn_aff_record_mv = nil;
     id<MTLComputePipelineState> lm_subset_v1 = nil, lm_subset_v2 = nil;
 };
 
@@ -1389,7 +1389,7 @@ static void enc_q35_attn_batched_pair(id<MTLComputeCommandEncoder> e, const Q35P
 // Stores unrotated K in ly.k_cache and applies partial RoPE at virtual_pos on the fly.
 static void enc_q35_attn_vkv(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, const Bq35Header& hdr,
                              const Q35Layer& ly, id<MTLBuffer> qkv, id<MTLBuffer> attn_out,
-                             uint32_t M, uint32_t pool_cap, bool is_multi_worker,
+                             uint32_t M, uint32_t pool_cap, uint32_t multi_worker_mode,
                              uint32_t max_view_len, id<MTLBuffer> views_buf,
                              id<MTLBuffer> q_rot, id<MTLBuffer> part,
                              bool concurrent_enc = false) {
@@ -1399,7 +1399,7 @@ static void enc_q35_attn_vkv(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, 
     const uint32_t nsplits = use_split ? q35_split_n(max_view_len) : 1u;
     tme::Q35VirtualAttnParams vp{
         M, hdr.nh, hdr.nkv, hdr.hd,
-        hdr.rotary_dim, pool_cap, is_multi_worker ? 1u : 0u, nsplits,
+        hdr.rotary_dim, pool_cap, multi_worker_mode, nsplits,
         hdr.eps, hdr.rope_theta, 1.0f / std::sqrt(float(hdr.hd)), 0.0f
     };
     [e setComputePipelineState:ps.vkv_prep];
@@ -1434,7 +1434,7 @@ static void enc_q35_attn_vkv(id<MTLComputeCommandEncoder> e, const Q35Psos& ps, 
         [e setBytes:&mv length:sizeof(mv) atIndex:4];
         [e setBytes:&stride length:sizeof(stride) atIndex:5];
         [e dispatchThreadgroups:MTLSizeMake(hdr.nh, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-    } else if (M > 4u && !is_multi_worker && ps.vkv_attn_qtile != nil) {
+    } else if (M > 4u && multi_worker_mode == 0u && ps.vkv_attn_qtile != nil) {
         [e setComputePipelineState:ps.vkv_attn_qtile];
         [e setBuffer:q_rot offset:0 atIndex:0];
         [e setBuffer:ly.k_cache offset:0 atIndex:1];
@@ -3380,6 +3380,8 @@ int main(int argc, char** argv) { @autoreleasepool {
         ps.gdn_aff_accum = make_pso(dev, lib, "gdn_affine_accum_q35");
         ps.gdn_aff_apply = make_pso(dev, lib, "gdn_affine_apply_q35");
         ps.gdn_aff_apply_rec = make_pso(dev, lib, "gdn_affine_apply_rec_q35");
+        ps.gdn_aff_apply_rec_m2 = make_pso(dev, lib, "gdn_affine_apply_rec_m2_q35");
+        ps.gdn_aff_record_mv = make_pso(dev, lib, "gdn_aff_record_mv_q35");
         ps.lm_subset_v1 = make_pso(dev, lib, "lm_head_subset_q35");
         ps.lm_subset_v2 = make_pso(dev, lib, "lm_head_subset_b243_q35");
         g_b243_lut = make_b243_lut(dev);
@@ -3547,9 +3549,10 @@ int main(int argc, char** argv) { @autoreleasepool {
         const uint32_t n_resident_slots = (serve_port > 0) ? std::max(serve_n_slots, batch_n_slots) : batch_n_slots;
         const uint32_t gdn_alt_base = n_resident_slots + (mtp_path.empty() ? 0u : (max_k + 1u));
         const bool ar_need_state = async_reasoning || !vkv_oracle.empty();
+        const uint32_t ar_gdn_slots_need = mtp_path.empty() ? (tme::kArGdnSlotTmp1 + 1u) : tme::kArGdnNumSlots;
         const uint32_t n_gdn_slots_base = gdn_alt_base + ((batch_mtp && !mtp_path.empty()) ? n_resident_slots : 0u);
         const uint32_t n_gdn_slots = ar_need_state
-            ? std::max<uint32_t>(n_gdn_slots_base, tme::kArGdnNumSlots)
+            ? std::max<uint32_t>(n_gdn_slots_base, ar_gdn_slots_need)
             : n_gdn_slots_base;
         // W7-T3 / W8-T3 auto-gate: --batch-mtp only speculates when the measured batched
         // K=1 net tok/s strictly beats plain M=B batched decode for this active batch size
@@ -3724,25 +3727,33 @@ int main(int argc, char** argv) { @autoreleasepool {
                                                    mtp_path.empty() ? 1u : (max_k + 1u))
                               : (mtp_path.empty() ? 1u : (max_k + 1u)),
                 batch_mtp ? std::max<uint32_t>(8u, batch_max_m) : 1u),
-            ar_need_state ? 2u : 1u);
+            ar_need_state ? (mtp_path.empty() ? 2u : 4u) : 1u);
         id<MTLBuffer> tg_v = mk(std::size_t(lm_mt_mult) * lm_tgs * 4);
         id<MTLBuffer> tg_i = mk(std::size_t(lm_mt_mult) * lm_tgs * 4);
         id<MTLBuffer> logits_m2 = (!mtp_path.empty() && temp > 0.0f) ? mk(std::size_t(2u) * V * 4) : nil;
         // AsyncReasoning lazy/eager GPU buffer allocation (0 bytes overhead when unused).
         id<MTLBuffer> vkv_views_buf = nil, ar_sub_ids_buf = nil, ar_sub_out_buf = nil;
+        id<MTLBuffer> ar_mtp_w_k = nil, ar_mtp_w_v = nil, ar_mtp_w_seed_h = nil;
+        uint32_t ar_mtp_w_pos = 0u, ar_mtp_w_seed_tok = 0u;
+        bool ar_mtp_w_has_seed = false;
         std::array<uint32_t, tme::AR_BLK_COUNT> ar_aff_pend{};
         std::array<bool, tme::AR_BLK_COUNT> ar_aff_flushed{};
-        static constexpr uint32_t kArAffPendCap = 32u;
+        static constexpr uint32_t kArAffPendCap = 36u;
         bool ar_buffers_ready = false;
         auto ensure_ar_buffers = [&]() {
             if (ar_buffers_ready) return;
             vkv_views_buf = mk(std::size_t(2u) * sizeof(tme::VirtualKVViewDesc));
             ar_sub_ids_buf = mk(std::size_t(32u) * 4u);
             ar_sub_out_buf = mk(std::size_t(32u) * 4u);
+            if (!mtp_path.empty()) {
+                ar_mtp_w_k = mk(std::size_t(max_seq) * hdr.nkv * hdr.hd * 2u);
+                ar_mtp_w_v = mk(std::size_t(max_seq) * hdr.nkv * hdr.hd * 2u);
+                ar_mtp_w_seed_h = mk(std::size_t(D) * 2u);
+            }
             if (logits_m2 == nil) logits_m2 = mk(std::size_t(2u) * V * 4);
             const std::size_t aff_bytes = std::size_t(hdr.nv) * 128u * 128u * 4u;
-            const std::size_t req_conv = std::size_t(tme::kArGdnNumSlots) * 3ULL * conv_dim * 2u;
-            const std::size_t req_ssm  = std::size_t(tme::kArGdnNumSlots) * hdr.nv * hdr.dv * hdr.dk * 4u;
+            const std::size_t req_conv = std::size_t(ar_gdn_slots_need) * 3ULL * conv_dim * 2u;
+            const std::size_t req_ssm  = std::size_t(ar_gdn_slots_need) * hdr.nv * hdr.dv * hdr.dk * 4u;
             const int aff_blks[3] = {tme::AR_BLK_USER, tme::AR_BLK_THINKER, tme::AR_BLK_WRITER};
             const int pend_blks[2] = {tme::AR_BLK_THINKER, tme::AR_BLK_WRITER};
             for (auto& ly : layers) {
@@ -4558,14 +4569,14 @@ int main(int argc, char** argv) { @autoreleasepool {
         };
 
         // AsyncReasoning: layer forward over segmented VirtualKV pool + GDN affine state composition.
-        auto enc_layers_vkv = [&](id<MTLComputeCommandEncoder> e, uint32_t M, bool is_multi_worker,
+        auto enc_layers_vkv = [&](id<MTLComputeCommandEncoder> e, uint32_t M, uint32_t multi_worker_mode,
                                   uint32_t max_view_len, const tme::ArGdnSinglePlan* gdn0,
                                   const tme::ArGdnSinglePlan* gdn1, bool force_exact_linear,
                                   bool conc = false) {
             auto bar = [&]() { if (conc) [e memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
             const float inv_sqrt_had = 1.0f / std::sqrt(float(hdr.had_block));
             const uint32_t pool_cap = max_seq + 128u;
-            const bool exact_r = force_exact_linear || is_multi_worker;
+            const bool exact_r = force_exact_linear || (multi_worker_mode != 0u);
             auto lin = [&](const Q2Proj& pr, id<MTLBuffer> y) {
                 if (force_exact_linear && M > 1u) {
                     for (uint32_t r = 0u; r < M; ++r)
@@ -4602,9 +4613,9 @@ int main(int argc, char** argv) { @autoreleasepool {
                                    uint32_t m_row, uint32_t m_len) {
                 const int tb = plan.target_blk_id;
                 const bool fuse_compose = (tb >= 0 && plan.num_compose == 1u && plan.compose_blks[0] == tb);
-                const bool use_aff_rec = (m_len == 1u && !force_exact_linear && ps.gdn_aff_apply_rec != nil &&
-                                          tb >= 0 && ly.gdn_pc[tb] != nil &&
-                                          (plan.lazy_affine || fuse_compose));
+                const bool use_aff_rec = (m_len == 1u && !plan.snap_mode && fuse_compose &&
+                                          !force_exact_linear && ps.gdn_aff_apply_rec != nil &&
+                                          tb >= 0 && ly.gdn_pc[tb] != nil);
                 if (use_aff_rec) {
                     const uint32_t has_aff = (fuse_compose && ar_aff_flushed[tb]) ? 1u : 0u;
                     const uint32_t pm = fuse_compose ? ar_aff_pend[tb] : 0u;
@@ -4629,10 +4640,43 @@ int main(int argc, char** argv) { @autoreleasepool {
                 }
                 const uint32_t cur_s = compose_gdn(ly, plan);
                 uint32_t so[4] = {plan.s_out_slot, plan.s_out_slot, plan.s_out_slot, plan.s_out_slot};
-                const bool rec_split = (!force_exact_linear && m_row == 0u && m_len >= 32u &&
+                if (plan.snap_mode) {
+                    for (int k = 0; k < 4; ++k) so[k] = plan.snap_slots[k];
+                }
+                const bool rec_split = (!plan.snap_mode && !force_exact_linear && m_row == 0u && m_len >= 32u &&
                     m_len <= gdn_split_cap && ps.gdn_rec_split != nil && ps.gdn_gate_norm != nil &&
                     uint64_t(m_len) * uint64_t(vd) * 4u <= uint64_t(rot_buf.length));
-                if (rec_split) {
+                const uint32_t wy_mb_tok = gdn_wy_mb_ch * 32u;
+                const bool rec_wy = (rec_split && gdn_wy_ready && m_len >= 64u &&
+                    gdn_wy_ws != nil && hdr.dk == 128u && hdr.dv == 128u);
+                if (rec_wy) {
+                    struct Q35GdnWy32Params { uint32_t M, m_off, mb_len, n_ch, nk, nv, s_in, s_out; };
+                    for (uint32_t mb0 = 0u; mb0 < m_len; mb0 += wy_mb_tok) {
+                        const uint32_t mb_len = std::min<uint32_t>(wy_mb_tok, m_len - mb0);
+                        const uint32_t n_ch = (mb_len + 31u) / 32u;
+                        Q35GdnWy32Params wp{m_len, mb0, mb_len, n_ch, hdr.nk, hdr.nv, (mb0 == 0u) ? cur_s : so[0], so[0]};
+                        [e setComputePipelineState:ps.gdn_wy_prep_qk];
+                        [e setBuffer:conv_out offset:0 atIndex:0]; [e setBuffer:gdn_wy_ws offset:0 atIndex:1];
+                        [e setBytes:&wp length:sizeof(wp) atIndex:2];
+                        [e dispatchThreadgroups:MTLSizeMake(hdr.nk, n_ch, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        [e setComputePipelineState:ps.gdn_wy_wu];
+                        [e setBuffer:conv_out offset:0 atIndex:0]; [e setBuffer:a_buf offset:0 atIndex:1];
+                        [e setBuffer:b_buf offset:0 atIndex:2]; [e setBuffer:ly.A_log offset:0 atIndex:3];
+                        [e setBuffer:ly.dt_bias offset:0 atIndex:4]; [e setBuffer:gdn_wy_ws offset:0 atIndex:5];
+                        [e setBytes:&wp length:sizeof(wp) atIndex:6];
+                        [e dispatchThreadgroups:MTLSizeMake(hdr.nv, n_ch, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        [e setComputePipelineState:ps.gdn_wy_rec];
+                        [e setBuffer:gdn_wy_ws offset:0 atIndex:0]; [e setBuffer:rot_buf offset:0 atIndex:1];
+                        [e setBuffer:ly.ssm_pool offset:0 atIndex:2]; [e setBytes:&wp length:sizeof(wp) atIndex:3];
+                        [e dispatchThreadgroups:MTLSizeMake(hdr.nv * 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    }
+                    Q35GdnParams gp{m_len, hdr.nk, hdr.nv, hdr.dk, hdr.dv, hdr.conv_k, hdr.eps, cur_s};
+                    [e setComputePipelineState:ps.gdn_gate_norm];
+                    [e setBuffer:rot_buf offset:0 atIndex:0]; [e setBuffer:z_buf offset:0 atIndex:1];
+                    [e setBuffer:ly.gdn_norm offset:0 atIndex:2]; [e setBuffer:attn_out offset:0 atIndex:3];
+                    [e setBytes:&gp length:sizeof(gp) atIndex:4];
+                    [e dispatchThreadgroups:MTLSizeMake(hdr.nv, m_len, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                } else if (rec_split) {
                     Q35GdnParams gp{m_len, hdr.nk, hdr.nv, hdr.dk, hdr.dv, hdr.conv_k, hdr.eps, cur_s};
                     [e setComputePipelineState:ps.gdn_rec_split];
                     [e setBuffer:conv_out offset:0 atIndex:0]; [e setBuffer:a_buf offset:0 atIndex:1];
@@ -4647,7 +4691,8 @@ int main(int argc, char** argv) { @autoreleasepool {
                     [e setBytes:&gp length:sizeof(gp) atIndex:4];
                     [e dispatchThreadgroups:MTLSizeMake(hdr.nv, m_len, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 } else {
-                    Q35GdnParams gp{m_len, hdr.nk, hdr.nv, hdr.dk, hdr.dv, hdr.conv_k, hdr.eps, cur_s};
+                    const uint32_t pad_s = cur_s | (plan.snap_mode ? (1u << 16) : 0u);
+                    Q35GdnParams gp{m_len, hdr.nk, hdr.nv, hdr.dk, hdr.dv, hdr.conv_k, hdr.eps, pad_s};
                     [e setComputePipelineState:ps.gdn_rec];
                     [e setBuffer:conv_out offset:NSUInteger(m_row) * conv_dim * 2 atIndex:0];
                     [e setBuffer:z_buf offset:NSUInteger(m_row) * vd * 2 atIndex:1];
@@ -4659,7 +4704,40 @@ int main(int argc, char** argv) { @autoreleasepool {
                     [e setBytes:&gp length:sizeof(gp) atIndex:9]; [e setBytes:so length:sizeof(so) atIndex:10];
                     [e dispatchThreadgroups:MTLSizeMake(hdr.nv, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 }
-                if (plan.accum_affine && (!plan.lazy_affine || fuse_compose == false && plan.num_compose >= 2u) &&
+                if (m_len == 2u && plan.snap_mode && fuse_compose && !force_exact_linear &&
+                    ps.gdn_aff_apply_rec_m2 != nil && tb >= 0 && ly.gdn_pc[tb] != nil) {
+                    const uint32_t has_aff = ar_aff_flushed[tb] ? 1u : 0u;
+                    const uint32_t pm = ar_aff_pend[tb];
+                    struct { uint32_t nk, nv, s_in, has_aff, pend_M, rec_base, pend_cap, pad0; float eps, p0, p1, p2; } arp2{
+                        hdr.nk, hdr.nv, plan.s_in_slot, has_aff, pm, pm, kArAffPendCap, 0u, hdr.eps, 0.0f, 0.0f, 0.0f
+                    };
+                    [e setComputePipelineState:ps.gdn_aff_apply_rec_m2];
+                    [e setBuffer:conv_out offset:NSUInteger(m_row) * conv_dim * 2 atIndex:0];
+                    [e setBuffer:z_buf offset:NSUInteger(m_row) * vd * 2 atIndex:1];
+                    [e setBuffer:a_buf offset:NSUInteger(m_row) * hdr.nv * 2 atIndex:2];
+                    [e setBuffer:b_buf offset:NSUInteger(m_row) * hdr.nv * 2 atIndex:3];
+                    [e setBuffer:ly.A_log offset:0 atIndex:4]; [e setBuffer:ly.dt_bias offset:0 atIndex:5];
+                    [e setBuffer:ly.gdn_norm offset:0 atIndex:6]; [e setBuffer:ly.ssm_pool offset:0 atIndex:7];
+                    [e setBuffer:attn_out offset:NSUInteger(m_row) * vd * 2 atIndex:8];
+                    [e setBuffer:ly.gdn_A[tb] offset:0 atIndex:9]; [e setBuffer:ly.gdn_B[tb] offset:0 atIndex:10];
+                    [e setBuffer:ly.gdn_pc[tb] offset:0 atIndex:11]; [e setBuffer:ly.gdn_pa[tb] offset:0 atIndex:12];
+                    [e setBuffer:ly.gdn_pb[tb] offset:0 atIndex:13]; [e setBytes:&arp2 length:sizeof(arp2) atIndex:14];
+                    [e dispatchThreadgroups:MTLSizeMake(hdr.nv, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    return;
+                }
+                if ((plan.snap_mode || (m_len == 1u && !force_exact_linear)) && plan.lazy_affine &&
+                    tb >= 0 && ly.gdn_pc[tb] != nil && ps.gdn_aff_record_mv != nil) {
+                    const uint32_t rp[4] = {hdr.nk, hdr.nv, ar_aff_pend[tb], kArAffPendCap};
+                    [e setComputePipelineState:ps.gdn_aff_record_mv];
+                    [e setBuffer:conv_out offset:NSUInteger(m_row) * conv_dim * 2 atIndex:0];
+                    [e setBuffer:a_buf offset:NSUInteger(m_row) * hdr.nv * 2 atIndex:1];
+                    [e setBuffer:b_buf offset:NSUInteger(m_row) * hdr.nv * 2 atIndex:2];
+                    [e setBuffer:ly.gdn_pc[tb] offset:0 atIndex:3];
+                    [e setBuffer:ly.gdn_pa[tb] offset:0 atIndex:4];
+                    [e setBuffer:ly.gdn_pb[tb] offset:0 atIndex:5];
+                    [e setBytes:rp length:sizeof(rp) atIndex:6];
+                    [e dispatchThreadgroups:MTLSizeMake(hdr.nv, m_len, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                } else if (plan.accum_affine && (!plan.lazy_affine || fuse_compose == false && plan.num_compose >= 2u) &&
                     plan.target_blk_id >= 0 && ly.gdn_A[plan.target_blk_id] != nil) {
                     Q35GdnParams gpa{m_len, hdr.nk, hdr.nv, hdr.dk, hdr.dv, hdr.conv_k, hdr.eps, 0u};
                     [e setComputePipelineState:ps.gdn_aff_accum];
@@ -4673,35 +4751,98 @@ int main(int argc, char** argv) { @autoreleasepool {
                     [e dispatchThreadgroups:MTLSizeMake(hdr.nv * 2u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 }
             };
+            const bool fuse_base = (M >= 8u) && !prefill_fp16 && !force_exact_linear && (multi_worker_mode == 0u) &&
+                ps.fused_norm_nb5 != nil && ps.fused_fwht_nb5 != nil && ps.fused_fwht_nb6 != nil &&
+                ps.fused_swiglu_nb17 != nil && ps.q2_int8_mpp != nil && hdr.had_block == 1024u &&
+                D == 5120u && vd == 6144u && (hdr.nh * hdr.hd) == 6144u && Dff == 17408u;
+            auto q8ok = [](const Q2Proj& pr, uint32_t Kexp) -> bool {
+                return pr.sma != nil && pr.N > 0u && pr.K == Kexp && (((pr.K >> 7) & 1u) == 0u);
+            };
+            auto do_ab_vkv = [&](const Q35Layer& ly) {
+                Q35LinearParams lp_ab{M, hdr.nv, D, 0};
+                const bool ab_mpp = (!force_exact_linear && ps.f16_dense_ab != nil &&
+                                     ly.in_ab_pad != nil && M >= 32u && (M % 32u) == 0u);
+                const bool ab_b4 = (!ab_mpp && ps.dense_mv2_b4 != nil && (hdr.nv % 16u) == 0u);
+                [e setComputePipelineState:ab_mpp ? ps.f16_dense_ab : (ab_b4 ? ps.dense_mv2_b4 : ps.dense_mv2)];
+                [e setBuffer:norm_buf offset:0 atIndex:0];
+                if (ab_mpp) {
+                    [e setBuffer:ly.in_ab_pad offset:0 atIndex:1];
+                    [e setBuffer:a_buf offset:0 atIndex:2]; [e setBuffer:b_buf offset:0 atIndex:3];
+                    [e setBytes:&lp_ab length:sizeof(lp_ab) atIndex:4];
+                    [e dispatchThreadgroups:MTLSizeMake(2u, (M + 31u) / 32u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                } else {
+                    [e setBuffer:ly.in_a offset:0 atIndex:1]; [e setBuffer:ly.in_b offset:0 atIndex:2];
+                    [e setBuffer:a_buf offset:0 atIndex:3]; [e setBuffer:b_buf offset:0 atIndex:4];
+                    [e setBytes:&lp_ab length:sizeof(lp_ab) atIndex:5];
+                    [e dispatchThreadgroups:(ab_b4 ? MTLSizeMake((hdr.nv + 15u) / 16u, M, 2) : MTLSizeMake((hdr.nv + 3u) / 4u, M, 2)) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                }
+            };
             for (uint32_t i = 0u; i < hdr.num_layers; ++i) {
                 const auto& ly = layers[i];
+                const bool fuse_q = fuse_base && q8ok(ly.gu_proj, D) && q8ok(ly.down_proj, Dff) &&
+                    (ly.is_linear ? (q8ok(ly.in_qkv, D) && q8ok(ly.in_z, D) && q8ok(ly.out_proj, vd))
+                                  : (q8ok(ly.qkv_proj, D) && q8ok(ly.o_proj, hdr.nh * hdr.hd)));
+                if (fuse_q) {
+                    const uint32_t flags = ((i != 0u) ? 1u : 0u) | (ly.is_linear ? 2u : 0u);
+                    enc_fused_norm_q(e, ps, x_buf, (i != 0u) ? proj_out : x_buf, ly.in_norm,
+                                     ly.is_linear ? ly.gdn_signs : ly.qkv_signs,
+                                     xq_buf, sx_buf, gs_buf, norm_buf, M, D, flags, hdr.eps, inv_sqrt_had);
+                    if (ly.is_linear) {
+                        enc_q2_preq(e, ps, xq_buf, sx_buf, ly.in_qkv, qkv_buf, M);
+                        enc_q2_preq(e, ps, xq_buf, sx_buf, ly.in_z, z_buf, M);
+                        do_ab_vkv(ly);
+                        uint32_t cp[4] = {M, conv_dim, gdn0->snap_mode ? 1u : 0u, gdn0->conv_in_slot};
+                        uint32_t so[4] = {gdn0->s_out_slot, gdn0->s_out_slot, gdn0->s_out_slot, gdn0->s_out_slot};
+                        if (gdn0->snap_mode) for (int k = 0; k < 4; ++k) so[k] = gdn0->snap_slots[k];
+                        const bool conv_par = (!gdn0->snap_mode && M >= 8u && ps.gdn_conv_par != nil);
+                        [e setComputePipelineState:conv_par ? ps.gdn_conv_par : ps.gdn_conv];
+                        [e setBuffer:qkv_buf offset:0 atIndex:0]; [e setBuffer:ly.conv_w offset:0 atIndex:1];
+                        [e setBuffer:ly.conv_pool offset:0 atIndex:2]; [e setBuffer:conv_out offset:0 atIndex:3];
+                        [e setBytes:cp length:sizeof(cp) atIndex:4]; [e setBytes:so length:sizeof(so) atIndex:5];
+                        [e dispatchThreadgroups:MTLSizeMake((conv_dim + 255u) / 256u, conv_par ? (M + 3u) / 4u : 1u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        run_gdn_row(ly, *gdn0, 0u, M);
+                        enc_fused_fwht_q(e, ps, attn_out, ly.out_signs, xq_buf, sx_buf, gs_buf, M, vd, inv_sqrt_had);
+                        enc_q2_preq(e, ps, xq_buf, sx_buf, ly.out_proj, proj_out, M);
+                    } else {
+                        enc_q2_preq(e, ps, xq_buf, sx_buf, ly.qkv_proj, qkv_buf, M);
+                        enc_q35_attn_vkv(e, ps, hdr, ly, qkv_buf, attn_out, M, pool_cap,
+                                         0u, max_view_len, vkv_views_buf, attn_qrot, attn_part, false);
+                        enc_fused_fwht_q(e, ps, attn_out, ly.o_signs, xq_buf, sx_buf, gs_buf, M, hdr.nh * hdr.hd, inv_sqrt_had);
+                        enc_q2_preq(e, ps, xq_buf, sx_buf, ly.o_proj, proj_out, M);
+                    }
+                    enc_fused_norm_q(e, ps, x_buf, proj_out, ly.post_norm, ly.gu_signs,
+                                     xq_buf, sx_buf, gs_buf, norm_buf, M, D, 1u, hdr.eps, inv_sqrt_had);
+                    enc_q2_preq(e, ps, xq_buf, sx_buf, ly.gu_proj, gu_buf, M);
+                    enc_fused_swiglu_q(e, ps, gu_buf, ly.down_signs, xq_buf, sx_buf, gs_buf, M, Dff, inv_sqrt_had);
+                    enc_q2_preq(e, ps, xq_buf, sx_buf, ly.down_proj, proj_out, M);
+                    continue;
+                }
                 enc_norm(e, ps, x_buf, (i == 0u) ? nil : proj_out, ly.in_norm, norm_buf, M, D, hdr.eps);
                 bar();
                 if (ly.is_linear) {
                     enc_fwht(e, ps, norm_buf, ly.gdn_signs, rot_buf, gs_buf, M, D, hdr.had_block, 0u);
                     bar();
                     lin_pair(ly.in_qkv, qkv_buf, ly.in_z, z_buf);
-                    {
-                        Q35LinearParams lp_ab{M, hdr.nv, D, 0};
-                        const bool ab_mpp = (!force_exact_linear && ps.f16_dense_ab != nil &&
-                                             ly.in_ab_pad != nil && M >= 32u && (M % 32u) == 0u);
-                        const bool ab_b4 = (!ab_mpp && ps.dense_mv2_b4 != nil && (hdr.nv % 16u) == 0u);
-                        [e setComputePipelineState:ab_mpp ? ps.f16_dense_ab : (ab_b4 ? ps.dense_mv2_b4 : ps.dense_mv2)];
-                        [e setBuffer:norm_buf offset:0 atIndex:0];
-                        if (ab_mpp) {
-                            [e setBuffer:ly.in_ab_pad offset:0 atIndex:1];
-                            [e setBuffer:a_buf offset:0 atIndex:2]; [e setBuffer:b_buf offset:0 atIndex:3];
-                            [e setBytes:&lp_ab length:sizeof(lp_ab) atIndex:4];
-                            [e dispatchThreadgroups:MTLSizeMake(2u, (M + 31u) / 32u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                        } else {
-                            [e setBuffer:ly.in_a offset:0 atIndex:1]; [e setBuffer:ly.in_b offset:0 atIndex:2];
-                            [e setBuffer:a_buf offset:0 atIndex:3]; [e setBuffer:b_buf offset:0 atIndex:4];
-                            [e setBytes:&lp_ab length:sizeof(lp_ab) atIndex:5];
-                            [e dispatchThreadgroups:(ab_b4 ? MTLSizeMake((hdr.nv + 15u) / 16u, M, 2) : MTLSizeMake((hdr.nv + 3u) / 4u, M, 2)) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                        }
-                    }
+                    do_ab_vkv(ly);
                     bar();
-                    if (is_multi_worker) {
+                    if (multi_worker_mode == 2u) {
+                        const tme::ArGdnSinglePlan* ps2[2] = {gdn0, gdn1};
+                        for (uint32_t w = 0u; w < 2u; ++w) {
+                            const uint32_t r0 = w * 2u;
+                            uint32_t cp[4] = {2u, conv_dim, 1u, ps2[w]->conv_in_slot};
+                            uint32_t so[4] = {ps2[w]->snap_slots[0], ps2[w]->snap_slots[1], ps2[w]->snap_slots[1], ps2[w]->snap_slots[1]};
+                            [e setComputePipelineState:ps.gdn_conv];
+                            [e setBuffer:qkv_buf offset:NSUInteger(r0) * conv_dim * 2 atIndex:0];
+                            [e setBuffer:ly.conv_w offset:0 atIndex:1]; [e setBuffer:ly.conv_pool offset:0 atIndex:2];
+                            [e setBuffer:conv_out offset:NSUInteger(r0) * conv_dim * 2 atIndex:3];
+                            [e setBytes:cp length:sizeof(cp) atIndex:4]; [e setBytes:so length:sizeof(so) atIndex:5];
+                            [e dispatchThreadgroups:MTLSizeMake((conv_dim + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        }
+                        bar();
+                        run_gdn_row(ly, *gdn1, 2u, 2u);
+                        bar();
+                        run_gdn_row(ly, *gdn0, 0u, 2u);
+                    } else if (multi_worker_mode == 1u) {
                         if (gdn0->conv_in_slot == gdn0->s_out_slot && gdn1->conv_in_slot == gdn1->s_out_slot) {
                             uint32_t sl16[16] = {gdn0->conv_in_slot, gdn1->conv_in_slot};
                             uint32_t cpb[4] = {2u, conv_dim, 0u, 0u};
@@ -4729,9 +4870,10 @@ int main(int argc, char** argv) { @autoreleasepool {
                         bar();
                         run_gdn_row(ly, *gdn0, 0u, 1u);
                     } else {
-                        uint32_t cp[4] = {M, conv_dim, 0u, gdn0->conv_in_slot};
+                        uint32_t cp[4] = {M, conv_dim, gdn0->snap_mode ? 1u : 0u, gdn0->conv_in_slot};
                         uint32_t so[4] = {gdn0->s_out_slot, gdn0->s_out_slot, gdn0->s_out_slot, gdn0->s_out_slot};
-                        const bool conv_par = (M >= 8u && ps.gdn_conv_par != nil);
+                        if (gdn0->snap_mode) for (int k = 0; k < 4; ++k) so[k] = gdn0->snap_slots[k];
+                        const bool conv_par = (!gdn0->snap_mode && M >= 8u && ps.gdn_conv_par != nil);
                         [e setComputePipelineState:conv_par ? ps.gdn_conv_par : ps.gdn_conv];
                         [e setBuffer:qkv_buf offset:0 atIndex:0]; [e setBuffer:ly.conv_w offset:0 atIndex:1];
                         [e setBuffer:ly.conv_pool offset:0 atIndex:2]; [e setBuffer:conv_out offset:0 atIndex:3];
@@ -4750,7 +4892,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                     lin(ly.qkv_proj, qkv_buf);
                     bar();
                     enc_q35_attn_vkv(e, ps, hdr, ly, qkv_buf, attn_out, M, pool_cap,
-                                     is_multi_worker, max_view_len, vkv_views_buf, attn_qrot, attn_part, conc);
+                                     multi_worker_mode, max_view_len, vkv_views_buf, attn_qrot, attn_part, conc);
                     bar();
                     enc_fwht(e, ps, attn_out, ly.o_signs, rot_buf, gs_buf, M, hdr.nh * hdr.hd, hdr.had_block, 0u);
                     bar();
@@ -4981,7 +5123,7 @@ int main(int argc, char** argv) { @autoreleasepool {
                     best = static_cast<const uint32_t*>(out_tok.contents)[0];
                 }
                 if (gdn_plan.lazy_affine && gdn_plan.num_compose <= 1u && gdn_plan.target_blk_id >= 0) {
-                    if (++ar_aff_pend[gdn_plan.target_blk_id] >= kArAffPendCap)
+                    if (++ar_aff_pend[gdn_plan.target_blk_id] >= 32u)
                         ops.flush_block_affine(gdn_plan.target_blk_id, gpu_ms_out);
                 } else if (gdn_plan.accum_affine && gdn_plan.target_blk_id >= 0) {
                     ar_aff_flushed[gdn_plan.target_blk_id] = true;
@@ -5022,11 +5164,11 @@ int main(int argc, char** argv) { @autoreleasepool {
                     const uint32_t* ot = static_cast<const uint32_t*>(out_tok.contents);
                     bt = ot[0]; bw = ot[1];
                 }
-                if (gdn_t.lazy_affine && gdn_t.num_compose <= 1u && gdn_t.target_blk_id >= 0 && ++ar_aff_pend[gdn_t.target_blk_id] >= kArAffPendCap)
+                if (gdn_t.lazy_affine && gdn_t.num_compose <= 1u && gdn_t.target_blk_id >= 0 && ++ar_aff_pend[gdn_t.target_blk_id] >= 32u)
                     ops.flush_block_affine(gdn_t.target_blk_id, gpu_ms_out);
                 else if (gdn_t.accum_affine && gdn_t.num_compose >= 2u && gdn_t.target_blk_id >= 0)
                     ar_aff_flushed[gdn_t.target_blk_id] = true;
-                if (gdn_w.lazy_affine && gdn_w.num_compose <= 1u && gdn_w.target_blk_id >= 0 && ++ar_aff_pend[gdn_w.target_blk_id] >= kArAffPendCap)
+                if (gdn_w.lazy_affine && gdn_w.num_compose <= 1u && gdn_w.target_blk_id >= 0 && ++ar_aff_pend[gdn_w.target_blk_id] >= 32u)
                     ops.flush_block_affine(gdn_w.target_blk_id, gpu_ms_out);
                 else if (gdn_w.accum_affine && gdn_w.num_compose >= 2u && gdn_w.target_blk_id >= 0)
                     ar_aff_flushed[gdn_w.target_blk_id] = true;
@@ -5097,6 +5239,207 @@ int main(int argc, char** argv) { @autoreleasepool {
                 }
                 return static_cast<const float*>(ar_sub_out_buf.contents);
             };
+            // Optional Adaptive MTP (k=1..2) for T_ONLY and W_ONLY (O(1) slot-indexed GDN rollback).
+            if (mtp.loaded && temp == 0.0f && max_k >= 1u) {
+                ops.mtp_enabled = [&]() { return mtp.loaded && temp == 0.0f && max_k >= 1u; };
+                ops.mtp_reset = [&]() {
+                    mtp.mtp_pos = 0u; mtp.has_seed = false;
+                    mtp.seed_token = 0u; mtp.seed_margin = 0.0f; mtp.round_appended = 0u;
+                };
+                ops.mtp_seed_from_norm0 = [&](uint32_t tok_id, double& gpu_ms_out) {
+                    if (mtp.mtp_pos + 8u >= max_seq) { mtp.mtp_pos = 0u; mtp.has_seed = false; }
+                    std::memcpy(mtp.tok_buf.contents, &tok_id, 4u);
+                    std::memcpy(mtp.h_in_buf.contents, norm_buf.contents, std::size_t(D) * 2u);
+                    run_mtp(1u, gpu_ms_out);
+                };
+                ops.mtp_prepare_drafts = [&](uint32_t vpos, uint32_t max_k_allowed, uint32_t* drafts_out, double& gpu_ms_out) -> uint32_t {
+                    if (!mtp.has_seed) return 0u;
+                    const uint32_t cap_k = std::min<uint32_t>(max_k_allowed, 3u);
+                    const uint32_t raw_k = adaptive_k ? adapt_cur_k(mtp.seed_margin, vpos) : draft_k;
+                    const uint32_t cur_k = std::min<uint32_t>(raw_k, cap_k);
+                    if (cur_k == 0u || mtp.mtp_pos + cur_k + 4u >= max_seq) return 0u;
+                    drafts_out[0] = mtp.seed_token;
+                    mtp.round_appended = 0u;
+                    for (uint32_t j = 1u; j < cur_k; ++j) {
+                        std::memcpy(mtp.tok_buf.contents, &drafts_out[j - 1u], 4u);
+                        const void* hsrc = (j == 1u) ? mtp.seed_hidden.contents : mtp.out_buf.contents;
+                        std::memcpy(mtp.h_in_buf.contents, hsrc, std::size_t(D) * 2u);
+                        drafts_out[j] = run_mtp(1u, gpu_ms_out);
+                        ++mtp.round_appended;
+                    }
+                    return cur_k;
+                };
+                ops.forward_verify_argmax = [&](const uint32_t* toks_in, uint32_t Mv,
+                                                const tme::VirtualKVViewDesc& view,
+                                                const tme::ArGdnSinglePlan& gdn_plan,
+                                                uint32_t (&out_ids)[4], double& gpu_ms_out) {
+                    if (gdn_plan.lazy_affine && gdn_plan.target_blk_id >= 0 &&
+                        ar_aff_pend[gdn_plan.target_blk_id] + Mv > kArAffPendCap) {
+                        ops.flush_block_affine(gdn_plan.target_blk_id, gpu_ms_out);
+                    }
+                    std::memcpy(tok_buf.contents, toks_in, std::size_t(Mv) * 4u);
+                    std::memcpy(vkv_views_buf.contents, &view, sizeof(view));
+                    @autoreleasepool {
+                        id<MTLCommandBuffer> cb = [q commandBuffer];
+                        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+                        enc_embed(e, tok_buf, 0, Mv);
+                        enc_fwht(e, ps, x_buf, emb_signs, x_buf, gs_buf, Mv, D, hdr.had_block, 1u);
+                        enc_layers_vkv(e, Mv, false, view.total_len, &gdn_plan, nullptr, false, false);
+                        enc_norm(e, ps, x_buf, proj_out, final_norm, norm_buf, Mv, D, hdr.eps);
+                        enc_lm_arg_mt(e, Mv, false);
+                        [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                        gpu_ms_out += ([cb GPUEndTime] - [cb GPUStartTime]) * 1e3;
+                        const uint32_t* ot = static_cast<const uint32_t*>(out_tok.contents);
+                        for (uint32_t j = 0u; j < Mv; ++j) out_ids[j] = ot[j];
+                    }
+                };
+                ops.fallback_verify_row = [&](uint32_t row, const std::vector<uint32_t>& forb, double& gpu_ms_out) -> uint32_t {
+                    return fallback_masked_row(NSUInteger(row) * D * 2u, 0, forb, gpu_ms_out);
+                };
+                ops.mtp_commit_verify = [&](int target_blk, bool lazy_aff, uint32_t accepted, uint32_t keep_n,
+                                            const uint32_t* drafts, const uint32_t* y, bool need_next_seed,
+                                            double& gpu_ms_out) {
+                    if (lazy_aff && target_blk >= 0) {
+                        ar_aff_pend[target_blk] += keep_n;
+                        if (ar_aff_pend[target_blk] >= 32u) ops.flush_block_affine(target_blk, gpu_ms_out);
+                    }
+                    if (!need_next_seed) {
+                        mtp.mtp_pos = 0u; mtp.has_seed = false; mtp.round_appended = 0u;
+                        return;
+                    }
+                    const uint32_t keep = std::min(accepted, mtp.round_appended);
+                    mtp.mtp_pos -= (mtp.round_appended - keep);
+                    mtp.round_appended = 0u;
+                    uint32_t n_up = 0u;
+                    uint32_t* mt = static_cast<uint32_t*>(mtp.tok_buf.contents);
+                    char* mh = static_cast<char*>(mtp.h_in_buf.contents);
+                    const char* vh = static_cast<const char*>(norm_buf.contents);
+                    for (uint32_t j = keep; j < accepted; ++j) {
+                        mt[n_up] = drafts[j];
+                        std::memcpy(mh + std::size_t(n_up) * D * 2u, vh + std::size_t(j) * D * 2u, std::size_t(D) * 2u);
+                        ++n_up;
+                    }
+                    mt[n_up] = y[accepted];
+                    std::memcpy(mh + std::size_t(n_up) * D * 2u, vh + std::size_t(accepted) * D * 2u, std::size_t(D) * 2u);
+                    ++n_up;
+                    if (mtp.mtp_pos + n_up + 4u >= max_seq) {
+                        mtp.mtp_pos = 0u;
+                        std::memcpy(mtp.tok_buf.contents, &y[accepted], 4u);
+                        std::memcpy(mtp.h_in_buf.contents, vh + std::size_t(accepted) * D * 2u, std::size_t(D) * 2u);
+                        run_mtp(1u, gpu_ms_out);
+                    } else {
+                        run_mtp(n_up, gpu_ms_out);
+                    }
+                };
+                ops.dual_mtp_ready = [&]() {
+                    return mtp.loaded && ar_mtp_w_k != nil && mtp.has_seed && ar_mtp_w_has_seed;
+                };
+                ops.dual_mtp_reset = [&]() {
+                    ar_mtp_w_pos = 0u; ar_mtp_w_seed_tok = 0u; ar_mtp_w_has_seed = false;
+                };
+                ops.dual_mtp_get_drafts = [&](uint32_t& dt, uint32_t& dw) {
+                    dt = mtp.seed_token; dw = ar_mtp_w_seed_tok;
+                };
+                ops.forward_dual_verify_argmax = [&](const uint32_t (&toks_in)[4],
+                                                     const tme::VirtualKVViewDesc& view_t,
+                                                     const tme::VirtualKVViewDesc& view_w,
+                                                     const tme::ArGdnSinglePlan& gdn_t,
+                                                     const tme::ArGdnSinglePlan& gdn_w,
+                                                     uint32_t (&out_ids)[4], double& gpu_ms_out) {
+                    if (ar_aff_pend[tme::AR_BLK_THINKER] + 2u > kArAffPendCap)
+                        ops.flush_block_affine(tme::AR_BLK_THINKER, gpu_ms_out);
+                    if (ar_aff_pend[tme::AR_BLK_WRITER] + 2u > kArAffPendCap)
+                        ops.flush_block_affine(tme::AR_BLK_WRITER, gpu_ms_out);
+                    std::memcpy(tok_buf.contents, toks_in, 16u);
+                    auto* vd_ptr = static_cast<tme::VirtualKVViewDesc*>(vkv_views_buf.contents);
+                    vd_ptr[0] = view_t; vd_ptr[1] = view_w;
+                    @autoreleasepool {
+                        id<MTLCommandBuffer> cb = [q commandBuffer];
+                        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+                        enc_embed(e, tok_buf, 0, 4u);
+                        enc_fwht(e, ps, x_buf, emb_signs, x_buf, gs_buf, 4u, D, hdr.had_block, 1u);
+                        enc_layers_vkv(e, 4u, 2u, std::max(view_t.total_len, view_w.total_len), &gdn_t, &gdn_w, false, false);
+                        enc_norm(e, ps, x_buf, proj_out, final_norm, norm_buf, 4u, D, hdr.eps);
+                        enc_lm_arg_mt(e, 4u, false);
+                        [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                        gpu_ms_out += ([cb GPUEndTime] - [cb GPUStartTime]) * 1e3;
+                        const uint32_t* ot = static_cast<const uint32_t*>(out_tok.contents);
+                        for (uint32_t j = 0u; j < 4u; ++j) out_ids[j] = ot[j];
+                    }
+                };
+                ops.dual_mtp_commit = [&](bool need_st, bool need_sw, bool from_m2, bool reset_kv,
+                                          uint32_t keep, uint32_t t0, uint32_t t1, uint32_t w0, uint32_t w1,
+                                          bool commit_aff, double& gpu_ms_out) {
+                    if (commit_aff) {
+                        ar_aff_pend[tme::AR_BLK_THINKER] += keep;
+                        ar_aff_pend[tme::AR_BLK_WRITER] += keep;
+                        if (ar_aff_pend[tme::AR_BLK_THINKER] >= 32u) ops.flush_block_affine(tme::AR_BLK_THINKER, gpu_ms_out);
+                        if (ar_aff_pend[tme::AR_BLK_WRITER] >= 32u) ops.flush_block_affine(tme::AR_BLK_WRITER, gpu_ms_out);
+                    }
+                    if (reset_kv) {
+                        mtp.mtp_pos = 0u; mtp.has_seed = false; mtp.round_appended = 0u;
+                        ar_mtp_w_pos = 0u; ar_mtp_w_has_seed = false;
+                    }
+                    const char* vh = static_cast<const char*>(norm_buf.contents);
+                    const uint32_t hrow_w0 = from_m2 ? 1u : 2u;
+                    if (need_st && !need_sw) {
+                        ar_mtp_w_pos = 0u; ar_mtp_w_has_seed = false;
+                        uint32_t nt = keep;
+                        if (mtp.mtp_pos + nt + 4u >= max_seq) { mtp.mtp_pos = 0u; nt = 1u; }
+                        uint32_t* mt = static_cast<uint32_t*>(mtp.tok_buf.contents);
+                        char* mh = static_cast<char*>(mtp.h_in_buf.contents);
+                        if (nt == 1u) {
+                            const uint32_t lk = (keep == 2u) ? t1 : t0;
+                            const uint32_t lr = (keep == 2u) ? 1u : 0u;
+                            mt[0] = lk; std::memcpy(mh, vh + std::size_t(lr) * D * 2u, std::size_t(D) * 2u);
+                        } else {
+                            mt[0] = t0; mt[1] = t1;
+                            std::memcpy(mh, vh, std::size_t(2u) * D * 2u);
+                        }
+                        run_mtp(nt, gpu_ms_out);
+                        return;
+                    }
+                    if (!need_st && !need_sw) {
+                        mtp.mtp_pos = 0u; mtp.has_seed = false; mtp.round_appended = 0u;
+                        ar_mtp_w_pos = 0u; ar_mtp_w_has_seed = false;
+                        return;
+                    }
+                    uint32_t nt = keep, nw = keep;
+                    if (mtp.mtp_pos + nt + 4u >= max_seq) { mtp.mtp_pos = 0u; nt = 1u; }
+                    if (ar_mtp_w_pos + nw + 4u >= max_seq) { ar_mtp_w_pos = 0u; nw = 1u; }
+                    uint32_t* mt = static_cast<uint32_t*>(mtp.tok_buf.contents);
+                    char* mh = static_cast<char*>(mtp.h_in_buf.contents);
+                    std::vector<id<MTLBuffer>> rk, rv;
+                    std::vector<uint32_t> rp;
+                    uint32_t R = 0u;
+                    if (nt == 1u) {
+                        mt[R] = (keep == 2u) ? t1 : t0;
+                        std::memcpy(mh + std::size_t(R) * D * 2u, vh + std::size_t(keep == 2u ? 1u : 0u) * D * 2u, std::size_t(D) * 2u);
+                        rk.push_back(mtp.k_cache); rv.push_back(mtp.v_cache); rp.push_back(mtp.mtp_pos++); ++R;
+                    } else {
+                        mt[R] = t0; std::memcpy(mh + std::size_t(R) * D * 2u, vh, std::size_t(D) * 2u);
+                        rk.push_back(mtp.k_cache); rv.push_back(mtp.v_cache); rp.push_back(mtp.mtp_pos++); ++R;
+                        mt[R] = t1; std::memcpy(mh + std::size_t(R) * D * 2u, vh + std::size_t(D) * 2u, std::size_t(D) * 2u);
+                        rk.push_back(mtp.k_cache); rv.push_back(mtp.v_cache); rp.push_back(mtp.mtp_pos++); ++R;
+                    }
+                    const int last_t = int(R) - 1;
+                    if (nw == 1u) {
+                        mt[R] = (keep == 2u) ? w1 : w0;
+                        std::memcpy(mh + std::size_t(R) * D * 2u, vh + std::size_t(hrow_w0 + (keep == 2u ? 1u : 0u)) * D * 2u, std::size_t(D) * 2u);
+                        rk.push_back(ar_mtp_w_k); rv.push_back(ar_mtp_w_v); rp.push_back(ar_mtp_w_pos++); ++R;
+                    } else {
+                        mt[R] = w0; std::memcpy(mh + std::size_t(R) * D * 2u, vh + std::size_t(hrow_w0) * D * 2u, std::size_t(D) * 2u);
+                        rk.push_back(ar_mtp_w_k); rv.push_back(ar_mtp_w_v); rp.push_back(ar_mtp_w_pos++); ++R;
+                        mt[R] = w1; std::memcpy(mh + std::size_t(R) * D * 2u, vh + std::size_t(hrow_w0 + 1u) * D * 2u, std::size_t(D) * 2u);
+                        rk.push_back(ar_mtp_w_k); rv.push_back(ar_mtp_w_v); rp.push_back(ar_mtp_w_pos++); ++R;
+                    }
+                    const int last_w = int(R) - 1;
+                    std::vector<uint32_t> drafts2;
+                    run_mtp_batched(R, 2u, rk, rv, rp, {last_t, last_w}, {mtp.seed_hidden, ar_mtp_w_seed_h}, drafts2, gpu_ms_out);
+                    mtp.seed_token = drafts2[0]; mtp.seed_margin = 0.0f; mtp.has_seed = true; mtp.round_appended = 0u;
+                    ar_mtp_w_seed_tok = drafts2[1]; ar_mtp_w_has_seed = true;
+                };
+            }
             return ops;
         };
 
