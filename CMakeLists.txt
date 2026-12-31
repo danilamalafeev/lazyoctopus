@@ -104,6 +104,10 @@ add_executable(bonsai2_llm
     src/bonsai2_main.mm
 )
 
+target_include_directories(bonsai2_llm PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+)
+
 set_source_files_properties(src/bonsai2_main.mm PROPERTIES
     COMPILE_FLAGS "-fobjc-arc"
 )
@@ -111,6 +115,30 @@ set_source_files_properties(src/bonsai2_main.mm PROPERTIES
 target_link_libraries(bonsai2_llm PRIVATE
     "-framework Metal"
     "-framework Foundation"
+)
+
+enable_testing()
+
+add_executable(test_virtual_kv_parity
+    tests/test_virtual_kv_parity.mm
+)
+target_include_directories(test_virtual_kv_parity PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+set_source_files_properties(tests/test_virtual_kv_parity.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+target_link_libraries(test_virtual_kv_parity PRIVATE "-framework Metal" "-framework Foundation")
+add_test(NAME test_virtual_kv_parity
+    COMMAND test_virtual_kv_parity
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+)
+
+add_executable(test_user_injection_parity
+    tests/test_user_injection_parity.mm
+)
+target_include_directories(test_user_injection_parity PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+set_source_files_properties(tests/test_user_injection_parity.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+target_link_libraries(test_user_injection_parity PRIVATE "-framework Metal" "-framework Foundation")
+add_test(NAME test_user_injection_parity
+    COMMAND test_user_injection_parity
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
 )
 
 add_executable(ternary_llm
